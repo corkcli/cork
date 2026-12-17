@@ -1,8 +1,21 @@
 {
   "mcpServers": {
     "cork": {
-      "type": "http",
-      "url": "https://mcp.corkcli.com"
+      "url": "https://mcp.corkcli.com",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://mcp.corkcli.com/authorize",
+            "tokenUrl": "https://mcp.corkcli.com/token",
+            "registrationUrl": "https://mcp.corkcli.com/register",
+            "oidcUserinfoEndpoint": "https://mcp.corkcli.com/userinfo",
+            "client": {
+              "mode": "dcr"
+            }
+          }
+        }
+      }
     }
   }
 }
