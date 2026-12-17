@@ -68,6 +68,9 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 tower = { version = "0.5", features = ["util"] }
 # the protocol's blocking client drives the WebSocket tests
 cork-protocol = { path = "../protocol/core", features = ["ws-client-blocking"] }
+# a plain WebSocket client for the live room's tests (live.rs), the version
+# already in the tree through cork-protocol
+tungstenite = "0.24"
 # a throwaway RSA key for the GitHub App's JWT tests (already in the tree
 # through jsonwebtoken's rust_crypto backend)
 rsa = "0.9"

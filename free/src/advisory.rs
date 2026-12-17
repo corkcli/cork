@@ -218,8 +218,9 @@ fn apply_messages_pending(store: &Store, cfg: &Advisory, caller: &Caller, respon
         // who sent it, as Cork authenticated it, and what Cork saw it do
         let mut vouched = m.clone();
         crate::agenttools::vouch(store, &caller.scope, &mut vouched, &caller.user_id, "");
-        // an anchored message says what became of its code since
-        for key in ["anchor", "stale", "outcomes", "verified", "evidence"] {
+        // an anchored message says what became of its code since, and one
+        // from another repo of the workspace which
+        for key in ["anchor", "stale", "outcomes", "verified", "evidence", "from_repo"] {
             if let Some(value) = vouched.get(key) {
                 row[key] = value.clone();
             }

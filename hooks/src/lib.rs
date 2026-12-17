@@ -44,6 +44,7 @@ pub mod verify;
 pub mod prompt;
 pub mod config;
 pub mod day;
+pub mod history;
 pub mod deps;
 pub mod branches;
 pub mod fixlines;
@@ -72,6 +73,7 @@ pub mod renames;
 pub mod report;
 pub mod selfupdate;
 pub mod sharedtree;
+pub mod skills;
 pub mod touch;
 pub mod shell;
 pub mod shellrun;
@@ -223,6 +225,8 @@ pub fn run(args: Vec<String>) -> ! {
         "badge" => machine::badge(&args[1..], &env),
         "pr-badge" => prbadge::command(&args[1..], &env),
         "today" => day::command(&args[1..], &env),
+        "history" => history::command(&args[1..], &env),
+        "skills" => skills::command(&args[1..], &env),
         "pings" => pings::command(&args[1..], &env),
         "sound" => pings::sound_command(&args[1..], &env),
         "reads" => reads::command(&args[1..], &env),

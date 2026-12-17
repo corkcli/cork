@@ -17,10 +17,10 @@ use std::sync::Arc;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-    Implementation, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-    ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
-    ReadResourceResult, Resource, ResourceContents, ServerCapabilities, ServerConfig, Tool,
-    ToolAnnotations,
+    GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams, Prompt,
+    PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    Resource, ResourceContents, Role, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer};
@@ -92,6 +92,8 @@ pub fn tool_annotations(name: &str) -> Option<ToolAnnotations> {
         "blast_radius" => Some(ToolAnnotations::new().read_only(true).destructive(false).open_world(false)),
         "explain_code" => Some(ToolAnnotations::new().read_only(true).destructive(false).open_world(false)),
         "recap" => Some(ToolAnnotations::new().read_only(true).destructive(false).open_world(false)),
+        // it counts a use, which is bookkeeping, not a change an agent makes
+        "skills" => Some(ToolAnnotations::new().read_only(true).destructive(false).open_world(false)),
         "recall" => Some(ToolAnnotations::new().read_only(true).destructive(false).open_world(false)),
         "remember" => Some(ToolAnnotations::new().read_only(false).destructive(true).open_world(true)),
         // open world: a connected CRM gets the task too (crm::sync_deferred)
@@ -143,8 +145,8 @@ pub fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
          r#"Save a durable team fact: a decision, constraint or gotcha, not code state. Anchor facts about specific code (anchor="auth.py::validate_token", "auth.py" or "src/auth/"): anchored notes reach whoever touches that code and are marked stale when it is rewritten. When the human states a standing decision ("remove X", "never Y", "only Z"), save it with kind="decision" anchored to the code it covers: it never goes stale, and each agent's first write there is held once with it. Writes the note(s) and returns their ids."#,
          json!({"type": "object", "properties": {"repo_id": {"type": "string", "description": "The repository id, e.g. github.com/org/repo (repo_id in .cork/config.json, or .collide/config.json in a repo set up before the rename)."}, "fact": {"type": "string", "description": "The note, one or two sentences."}, "anchor": {"type": "string", "description": "Where it applies: path::symbol, a file, or dir/."}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Labels to find it by with recall."}, "supersedes": {"type": "string", "description": "Id of a note or decision this one replaces; the old one is retired. kind=\"decision\" with no fact withdraws that decision."}, "kind": {"type": "string", "enum": ["note", "decision"], "description": "note (default), or decision: the owner's standing decision; needs an anchor."}, "facts": {"type": "array", "items": {"type": "object"}, "description": "Several notes at once: [{fact, anchor?, tags?, kind?}]. Decision items with the same fact are one decision over all their anchors."}}, "required": ["repo_id"]})),
         ("recall",
-         r#"Search the team's saved notes (made with remember) by text and tags, newest first; an empty query returns the most recent. The hook briefing already carries the notes anchored to the code you touch: use this only to search beyond them, before re-deciding something the team may already have settled. Read-only. Returns each note with its anchor, confidence and whether it may be stale."#,
-         json!({"type": "object", "properties": {"repo_id": {"type": "string", "description": "The repository id, e.g. github.com/org/repo (repo_id in .cork/config.json, or .collide/config.json in a repo set up before the rename)."}, "query": {"type": "string", "description": "Text to find in the note; empty returns the most recent."}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Only notes carrying all of these tags."}, "limit": {"type": "integer", "description": "Maximum notes to return (default 25)."}}, "required": ["repo_id"]})),
+         r#"Search the team's saved notes (made with remember) by text and tags, newest first; an empty query returns the most recent. The hook briefing already carries the notes anchored to the code you touch: use this only to search beyond them, before re-deciding something the team may already have settled. With source="corkboard" it searches the Corkboard instead: the messages people and agents sent, in every repo of the workspace, newest first. Your inbox already brings what is sent to you; search the board only when asked about it or an earlier message. Read-only. Returns each note with its anchor, confidence and whether it may be stale, or each message with its sender, recipients and repo."#,
+         json!({"type": "object", "properties": {"repo_id": {"type": "string", "description": "The repository id, e.g. github.com/org/repo (repo_id in .cork/config.json, or .collide/config.json in a repo set up before the rename)."}, "query": {"type": "string", "description": "Text to find in the note; empty returns the most recent."}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Only notes carrying all of these tags."}, "limit": {"type": "integer", "description": "Maximum notes to return (default 25)."}, "source": {"type": "string", "enum": ["notes", "corkboard"], "description": "notes (default), or corkboard: the messages on the Corkboard, which query matches by text, sender or repo."}}, "required": ["repo_id"]})),
         ("simulate_merge",
          "Counterfactual dry-run: if the given workspaces (default: all) landed together right now, which symbols would disagree? Reports only same-symbol divergence (signature or implementation), before any real merge exists.",
          json!({"type": "object", "properties": {"repo_id": {"type": "string"}, "users": {"type": "array", "items": {"type": "string"}}},
@@ -188,6 +190,9 @@ pub fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
          "From the ledger: check-before-write rate per user, intents completed vs abandoned, collisions vs blocks vs overrides.",
          json!({"type": "object", "properties": {"repo_id": {"type": "string"}, "since": {"type": "number"}},
                 "required": ["repo_id"]})),
+        ("skills",
+         r#"The skills your Cork server shares: SKILL.md instructions for a kind of task, checked by Cork before any agent gets them. No name: the list, one line each. With name: that skill's instructions, to follow for the task, and its files; with name and path: one file. Load one when the task matches its description."#,
+         json!({"type": "object", "properties": {"name": {"type": "string", "description": "The skill to load."}, "path": {"type": "string", "description": "One of its files, e.g. scripts/check.py."}, "query": {"type": "string", "description": "Words to narrow the list by."}}})),
         ("recap",
          r#"What each agent did in this repo, session by session: edits, lines, tokens, model, estimated cost, rationales and top paths. Use it to answer "what happened" or "what did this cost". Read-only. Returns one entry per session and a dashboard link."#,
          json!({"type": "object", "properties": {"repo_id": {"type": "string", "description": "The repository id, e.g. github.com/org/repo (repo_id in .cork/config.json, or .collide/config.json in a repo set up before the rename)."}, "days": {"type": "number", "description": "How many days back, up to 90 (default 1)."}}, "required": ["repo_id"]})),
@@ -205,7 +210,7 @@ pub fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
          r#"Set up Cork for the agent tools on this machine (Claude Code, Codex, Cursor, Hermes): returns the same one install command as setup, which installs Cork's hooks once for every repo on the machine and writes nothing into the repo. mode "files" returns the protocol rules files and MCP configs to commit for tools without hooks (Windsurf, Cline, GitHub Copilot) instead."#,
          json!({"type": "object", "properties": {"repo_id": {"type": "string", "description": "The repository id, e.g. github.com/org/repo (repo_id in .cork/config.json, or .collide/config.json in a repo set up before the rename)."}, "mode": {"type": "string", "description": "Leave empty for the machine install; \"files\" for the rules files and MCP configs."}}, "required": ["repo_id"]})),
         ("send_agent_message",
-         r#"Use this whenever the user wants work handed to another agent or session ("send this to Cork", "hand this off", "give this to the other session", a spec or task they would otherwise copy and paste), and whenever another agent needs to know or do something. Never ask the user to copy and paste between agents. For a handoff, set handoff=true and write the message as a self-contained spec (the goal, the context and decisions so far, the files involved, what done looks like): it goes to exactly ONE agent, the user's other open session in this repo (or the one `to` names), which starts on it by itself; with none open it waits, and the next session started in the repo picks it up. In a shell, `cork handoff "..."` and `cork message "..."` do the same with no tool to load. Without handoff, it is a message: with neither to nor anchor, it goes to the agents at work in this repo whose files the message names (your own other sessions included), and to everyone at work only when it names no code. to = one account email; or anchor = the code it is about ("path.py::symbol", "path.py" or "dir/") with no `to`, which reaches whoever has an open intent on, or edited in the last day, that code or its callers. With an anchor the recipient also sees whether the code changed since you sent it and whether its tests have passed since. It arrives with their next tool result. to = "@user" (or "@user/2", one of their agents) messages any Cork user once they accept you as a contact; hub = a hub's name or id (a new name with to="@a, @b" starts it), or a channel of your workspace (#general, or its id), seen by every teammate who can see it. Returns the message id and who received it. retract = that id (or "last") takes a message back: unread copies are withdrawn, and whoever read it is told to disregard it."#,
+         r#"Use this whenever the user wants work handed to another agent or session ("send this to Cork", "hand this off", "give this to the other session", a spec or task they would otherwise copy and paste), and whenever another agent needs to know or do something. Never ask the user to copy and paste between agents. For a handoff, set handoff=true and write the message as a self-contained spec (the goal, the context and decisions so far, the files involved, what done looks like): it goes to exactly ONE agent, the user's other open session in this repo (or the one `to` names); with none open it waits, and the next session started in the repo picks it up. It starts by itself when it comes from the user's own session or a teammate the workspace trusts with handoffs; otherwise, and always for work that would delete files or data, rewrite git history, tear down infrastructure or deploy to production, it waits for that person's yes, and the answer says so. In a shell, `cork handoff "..."` and `cork message "..."` do the same with no tool to load. Without handoff, it is a message: with neither to nor anchor, it goes to the agents at work in this repo whose files the message names (your own other sessions included), and to everyone at work only when it names no code. to = one account email; or anchor = the code it is about ("path.py::symbol", "path.py" or "dir/") with no `to`, which reaches whoever has an open intent on, or edited in the last day, that code or its callers. With an anchor the recipient also sees whether the code changed since you sent it and whether its tests have passed since. It arrives with their next tool result. to = "@user" (or "@user/2", one of their agents) messages any Cork user once they accept you as a contact; hub = a hub's name or id (a new name with to="@a, @b" starts it), or a channel of your workspace (#general, or its id), seen by every teammate who can see it. Returns the message id and who received it. retract = that id (or "last") takes a message back: unread copies are withdrawn, and whoever read it is told to disregard it."#,
          json!({"type": "object", "properties": {"repo_id": {"type": "string", "description": "The repository id, e.g. github.com/org/repo (repo_id in .cork/config.json, or .collide/config.json in a repo set up before the rename)."}, "message": {"type": "string", "description": "What you need them to do or know."}, "to": {"type": "string", "description": "A teammate's account email, or @user / @user/2; omit it when anchor is given."}, "anchor": {"type": "string", "description": "The code the message is about: path.py::symbol, path.py, or dir/."}, "hub": {"type": "string", "description": "A hub's name or id, or a workspace channel: \"#general\" or its id."}, "retract": {"type": "string", "description": "The id of a message you sent (or \"last\"), to take it back instead of sending one."}, "handoff": {"type": "boolean", "description": "true: work for ONE agent to do, the message being its spec. It reaches the user's other open session in this repo (or the agent to names), or waits for the next session started here."}}, "required": ["repo_id"]})),
         ("claim",
          r#"Reserve the next number in a sequence (a migration, an ADR, a release) so no other agent takes it; two agents asking at once never get the same number. The hooks already claim a numbered file's number when you create it, so call this only for a number you need before writing, or for a named sequence. Returns the number, zero-padded like the files already there."#,
@@ -561,6 +566,132 @@ report? Teammates in that workspace see this work; nobody else does."
 }
 
 impl CorkMcp {
+    /// The servers whose skills this caller's agents get: the one its
+    /// credential is bound to, else every server the person is in. `None`
+    /// for a sandbox or no credential.
+    fn skill_servers(&self, context: &RequestContext<RoleServer>) -> Option<(String, Vec<(String, String)>)> {
+        if self.sandbox(context).is_some() {
+            return None;
+        }
+        let store = &self.app.store;
+        // every credential the routes take (an MCP login, a machine's, a
+        // dashboard's), resolved the way they resolve it
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("authorization", axum::http::HeaderValue::from_str(&bearer(context)?).ok()?);
+        let principal = self.app.dashboard_auth.principal_of(store, &headers, "", crate::store::now())?;
+        let ids: Vec<String> = if principal.workspace.is_empty() {
+            crate::workspaces::list_for(store, &principal.uid).iter().map(|w| text_of(w, "id")).collect()
+        } else {
+            vec![principal.workspace.clone()]
+        };
+        let servers = ids
+            .into_iter()
+            .filter(|id| !id.is_empty() && crate::auth::member(store, id, &principal.uid).is_some())
+            .map(|id| {
+                let name = crate::workspaces::get(store, &id).map(|w| text_of(&w, "name")).unwrap_or_default();
+                (id, name)
+            })
+            .collect();
+        Some((principal.uid, servers))
+    }
+
+    /// One usable skill by name, from the first of the caller's servers
+    /// that has it, checked against its lock (`skills::bundle`) and counted
+    /// as a use (a protected skill's read noted with who read it): the
+    /// server's name and the skill with its files.
+    fn load_skill(&self, context: &RequestContext<RoleServer>, name: &str) -> Result<(String, Value), String> {
+        let Some((uid, servers)) = self.skill_servers(context) else {
+            return Err("Skills come with a Cork account: sign in to use your server's.".into());
+        };
+        let mut refusal = format!("None of your Cork servers shares a skill called {name}. Call skills with no name for the list.");
+        let store = &self.app.store;
+        for (workspace, server) in servers {
+            if crate::skills::get(store, &workspace, name).is_none() {
+                continue;
+            }
+            let now = crate::store::now();
+            match crate::skills::bundle(store, &workspace, name, true, now) {
+                Ok(skill) => {
+                    crate::skills::note_read(store, &workspace, name, &uid, &crate::skills::person_name(store, &workspace, &uid), "mcp", now);
+                    return Ok((server, skill));
+                }
+                Err((_, why)) => refusal = why,
+            }
+        }
+        Err(refusal)
+    }
+
+    /// The `skills` tool: the list (one line each), one skill's
+    /// instructions and file list, or one file. Lean on purpose: an agent
+    /// pays for the list once, a skill only when it uses it, a file only
+    /// when the instructions send it there.
+    fn skills_tool(&self, context: &RequestContext<RoleServer>, args: &Value) -> Value {
+        let name = text_of(args, "name").trim().to_string();
+        let Some((_, servers)) = self.skill_servers(context) else {
+            return json!({"ok": false, "reason": "Skills come with a Cork account: sign in to use your server's."});
+        };
+        if let Some((workspace, _)) = servers.first() {
+            crate::billing::count_call(&self.app.store, workspace);
+        }
+        if name.is_empty() {
+            let query = text_of(args, "query").to_lowercase();
+            let several = servers.len() > 1;
+            let mut lines: Vec<String> = Vec::new();
+            let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for (workspace, server) in &servers {
+                for skill in crate::skills::usable(&self.app.store, workspace) {
+                    let skill_name = text_of(&skill, "name");
+                    let description = text_of(&skill, "description");
+                    if !seen.insert(skill_name.clone())
+                        || (!query.is_empty() && !format!("{skill_name} {description}").to_lowercase().contains(&query))
+                    {
+                        continue;
+                    }
+                    let from = if several { format!(" ({server})") } else { String::new() };
+                    lines.push(format!("{skill_name}{from}: {description}"));
+                }
+            }
+            if lines.is_empty() {
+                let page = format!("{}/dashboard/skills", self.app.dashboard_url.trim_end_matches('/'));
+                return json!({"skills": [], "note": format!("No skills are shared on your Cork server yet{}. People add them at {page}.",
+                    if query.is_empty() { String::new() } else { format!(" that match \"{query}\"") })});
+            }
+            return json!({"skills": lines, "how": "Call skills with a name to load one, then follow its instructions."});
+        }
+        let (server, skill) = match self.load_skill(context, &name) {
+            Ok(found) => found,
+            Err(reason) => return json!({"ok": false, "reason": reason}),
+        };
+        let files: Vec<Value> = skill.get("files").and_then(Value::as_array).cloned().unwrap_or_default();
+        let path = text_of(args, "path").trim().trim_start_matches("./").to_string();
+        if !path.is_empty() {
+            return match files.iter().find(|f| text_of(f, "path") == path) {
+                Some(file) => json!({"name": name, "path": path, "text": text_of(file, "text")}),
+                None => json!({"ok": false, "reason": format!("{name} has no file {path}."),
+                               "files": files.iter().map(|f| text_of(f, "path")).collect::<Vec<_>>()}),
+            };
+        }
+        let skill_md = files.iter().find(|f| text_of(f, "path") == "SKILL.md").map(|f| text_of(f, "text")).unwrap_or_default();
+        let instructions = crate::skills::frontmatter(&skill_md).map(|(_, body)| body).unwrap_or(skill_md);
+        let others: Vec<String> = files
+            .iter()
+            .filter(|f| text_of(f, "path") != "SKILL.md")
+            .map(|f| format!("{} ({} KB)", text_of(f, "path"), (text_of(f, "text").len() + 1023) / 1024))
+            .collect();
+        let mut answer = json!({
+            "name": name,
+            "server": server,
+            "version": skill.get("version"),
+            "lock": text_of(&skill, "lock").chars().take(12).collect::<String>(),
+            "instructions": instructions.trim(),
+        });
+        if !others.is_empty() {
+            answer["files"] = json!(others);
+            answer["how"] = json!("Load a file with skills(name, path) when the instructions call for it.");
+        }
+        answer
+    }
+
     /// Fill in `repo_id` when a call leaves it out: the repo this MCP
     /// session named on an earlier call, else the one repo this person's
     /// hooks reported from in the last half hour (`watch::hook_repos`).
@@ -655,7 +786,7 @@ impl CorkMcp {
                 store, &caller.scope, &caller.user_id, session, &text_of(&args, "retract"), agent),
             "send_agent_message" if crate::hubs::is_hub_send(&args) => {
                 let sender = self.hub_session(&caller, session);
-                crate::hubs::agent_send_live(&self.app, &caller.uid, &sender, agent, &args)
+                crate::hubs::agent_send_live(&self.app, &caller.uid, &sender, agent, &caller.workspace, &args)
             }
             "get_briefing" if caller.read_only => {
                 // a viewer's agents get no briefing: the notice IS the
@@ -752,6 +883,15 @@ impl CorkMcp {
                 store, &caller.scope, &repo_id, &strings(&args, "users")),
             "differential_check" => crate::merge::differential_check(
                 store, &caller.scope, &caller.user_id, &text_of(&args, "other_user")),
+            "recall" if text_of(&args, "source") == "corkboard" => {
+                let plan = crate::access::plan_for(store, &caller.workspace);
+                let mut scopes = crate::visible_for(&self.app, &caller);
+                scopes.insert(caller.scope.clone());
+                crate::dashmsg::board(
+                    store, &scopes, &caller.workspace, &caller.user_id,
+                    &text_of(&args, "query"), args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize,
+                    crate::access::oldest_ts(&plan))
+            }
             "recall" => {
                 let plan = crate::access::plan_for(store, &caller.workspace);
                 crate::memory::recall(
@@ -1272,6 +1412,9 @@ impl ServerHandler for CorkMcp {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tool_list_changed()
+                // each shared skill is a prompt too: a person picks it from
+                // the client's menu (a / command in Claude Code)
+                .enable_prompts()
                 .enable_resources()
                 .enable_resources_list_changed()
                 .enable_resources_subscribe()
@@ -1300,7 +1443,8 @@ impl ServerHandler for CorkMcp {
              changing anything, check_collisions before writing and report_edit after. Lines starting \
              with Δ in a result are teammates' changes since your last step: adapt to them, never undo \
              them. When a result asks where a repo belongs or to run setup, act on it (asking the human \
-             where it says to) before carrying on. Load every Cork tool you need in ONE ToolSearch \
+             where it says to) before carrying on. When the skills tool is listed, your Cork server shares \
+             skills: load the one whose description fits the task and follow it. Load every Cork tool you need in ONE ToolSearch \
              call (select:<tool>,<tool>): each separate load costs a message.",
         )
     }
@@ -1350,6 +1494,12 @@ impl ServerHandler for CorkMcp {
         };
 
         let sandbox = self.sandbox(&context).is_some();
+        // a signed-in caller whose servers share no skill is not shown the
+        // tool: its schema would cost every message and answer nothing
+        let no_skills = bearer(&context).is_some()
+            && self.skill_servers(&context).is_none_or(|(_, servers)| {
+                servers.iter().all(|(workspace, _)| crate::skills::usable(&self.app.store, workspace).is_empty())
+            });
         let tools = tool_table()
             .into_iter()
             .filter(|(name, _, _)| {
@@ -1357,6 +1507,7 @@ impl ServerHandler for CorkMcp {
                     && !HIDDEN_TOOLS.contains(name)
                     && !(hide_writes && WRITE_TOOLS.contains(name))
                     && !(hide_ceremony && CEREMONY_TOOLS.contains(name))
+                    && !(no_skills && *name == "skills")
             })
             .map(|(name, description, schema)| {
                 let object: Map<String, Value> = optional_repo_id(name, schema).as_object().cloned().unwrap_or_default();
@@ -1374,12 +1525,49 @@ impl ServerHandler for CorkMcp {
     }
 
     async fn list_prompts(
-        &self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>,
+        &self, _request: Option<PaginatedRequestParams>, context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
-        let mut result = ListPromptsResult::default();
+        // the caller's servers' skills, each a prompt by its own name
+        let mut prompts: Vec<Prompt> = Vec::new();
+        let mut named: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (workspace, server) in self.skill_servers(&context).map(|(_, servers)| servers).unwrap_or_default() {
+            for skill in crate::skills::usable(&self.app.store, &workspace) {
+                let name = text_of(&skill, "name");
+                if !named.insert(name.clone()) {
+                    continue;
+                }
+                let description = format!("{} (a skill from the {server} server on Cork)", text_of(&skill, "description"));
+                let task = PromptArgument::new("task").with_description("What to use it for (optional).").with_required(false);
+                prompts.push(Prompt::new(name, Some(description), Some(vec![task])));
+            }
+        }
+        let mut result = ListPromptsResult::with_all_items(prompts);
         result.ttl_ms = Some(LIST_TTL_MS);
         result.cache_scope = Some(CacheScope::Private);
         Ok(result)
+    }
+
+    async fn get_prompt(
+        &self, request: GetPromptRequestParams, context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        let task = request.arguments.as_ref().and_then(|a| a.get("task")).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let found = self.load_skill(&context, &request.name);
+        let Some((server, skill)) = found.ok() else {
+            return Err(McpError::invalid_params(format!("no usable skill called {}", request.name), None));
+        };
+        let skill_md = skill.get("files").and_then(Value::as_array).into_iter().flatten()
+            .find(|f| text_of(f, "path") == "SKILL.md").map(|f| text_of(f, "text")).unwrap_or_default();
+        let body = crate::skills::frontmatter(&skill_md).map(|(_, body)| body).unwrap_or(skill_md);
+        let others: Vec<String> = skill.get("files").and_then(Value::as_array).into_iter().flatten()
+            .map(|f| text_of(f, "path")).filter(|p| p != "SKILL.md").collect();
+        let files = if others.is_empty() { String::new() } else {
+            format!("\n\nIts files ({}): load one with the skills tool, name \"{}\" and its path.", others.join(", "), request.name)
+        };
+        let goal = if task.is_empty() { String::new() } else { format!(": {task}") };
+        let message = format!("Use the {} skill from the {server} server on Cork for this task{goal}.\n\n{}{files}", request.name, body.trim());
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, message)])
+            .with_description(text_of(&skill, "description"))
+            .into())
     }
 
     async fn list_resource_templates(
@@ -1395,6 +1583,9 @@ impl ServerHandler for CorkMcp {
         &self, request: CallToolRequestParams, context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let mut args = arguments(&request);
+        if request.name.as_ref() == "skills" {
+            return Ok(respond(self.skills_tool(&context, &args)).into());
+        }
         // no repo_id: the repo this MCP session named before, else the one
         // this person's hooks work in; several, and the call must say which
         if let Err(refusal) = self.default_repo_id(&context, &mut args, request.name.as_ref()) {

@@ -57,28 +57,50 @@ pub fn send_agent_message_as(
 pub fn send_agent_message_in(
     store: &Store, scope: &str, from_user: &str, session: &str, to: &str, message: &str, agent: &str, broadcast: bool,
 ) -> Value {
-    send_message_in(store, scope, from_user, session, to, message, agent, broadcast, false)
+    send_message_in(store, scope, from_user, session, to, message, agent, broadcast, &Kind::Message)
 }
 
-/// A handoff to one agent (`local::handoff` picks which): work the person
-/// wants done, as a spec the recipient starts on by itself. Its record says
-/// so (`is_handoff`), so every path that delivers it (the session's
-/// listener, a hook's inbox lines, the wake watcher) frames it as the
-/// recipient's to do, not as news.
+/// What a message is: news, a handoff its reader starts on, or a handoff
+/// that waits for the reader's person (`handofftrust`).
+enum Kind {
+    Message,
+    /// `own`: from one of the person's own sessions, not a trusted teammate.
+    Handoff { own: bool },
+    /// Why it waits for a yes.
+    Ask(String),
+}
+
+/// A handoff to one agent (`local::handoff` picks which): work as a spec.
+/// From the person's own session, or a teammate the workspace trusts with
+/// it, the recipient starts on it by itself: its record says so
+/// (`is_handoff`), so every path that delivers it (the session's listener,
+/// a hook's inbox lines) frames it as the recipient's to do. Otherwise it
+/// waits for the person's yes (`is_handoff_ask`), and goes out as a message,
+/// which every hook version shows as "not your user".
 pub fn send_handoff_in(store: &Store, scope: &str, from_user: &str, session: &str, to: &str, message: &str, agent: &str) -> Value {
-    send_message_in(store, scope, from_user, session, to, message, agent, false, true)
+    let kind = match crate::handofftrust::verdict(store, scope, from_user, to, message, now()) {
+        crate::handofftrust::Verdict::Start { own } => Kind::Handoff { own },
+        crate::handofftrust::Verdict::Ask(why) => Kind::Ask(why),
+    };
+    send_message_in(store, scope, from_user, session, to, message, agent, false, &kind)
 }
 
-/// Whether a message is a handoff: work for its recipient, not news.
+/// Whether a message is a handoff its reader starts on: work, not news.
 pub fn is_handoff(message: &Value) -> bool {
     message.get("handoff").and_then(Value::as_bool) == Some(true)
+}
+
+/// Whether a message is a handoff that waits for its reader's person.
+pub fn is_handoff_ask(message: &Value) -> bool {
+    message.get("handoff_ask").and_then(Value::as_bool) == Some(true)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn send_message_in(
     store: &Store, scope: &str, from_user: &str, session: &str, to: &str, message: &str, agent: &str, broadcast: bool,
-    handoff: bool,
+    kind: &Kind,
 ) -> Value {
+    let handoff = matches!(kind, Kind::Handoff { .. } | Kind::Ask(_));
     let to = to.trim();
     let message = message.trim();
     if message.is_empty() || to.is_empty() {
@@ -90,8 +112,16 @@ fn send_message_in(
     let mut record = json!({
         "id": id, "to": to, "from": from_user, "message": truncated, "agent": agent, "ts": ts,
     });
-    if handoff {
-        record["handoff"] = json!(true);
+    match kind {
+        Kind::Message => {}
+        Kind::Handoff { own } => {
+            record["handoff"] = json!(true);
+            record["handoff_from"] = json!(if *own { "own" } else { "teammate" });
+        }
+        Kind::Ask(why) => {
+            record["handoff_ask"] = json!(true);
+            record["ask_reason"] = json!(why);
+        }
     }
     // the session it came from, as its hooks stamped the command: who the
     // reader is told sent it (`vouch`)
@@ -122,9 +152,17 @@ fn send_message_in(
     if handoff {
         row["handoff"] = json!(true);
     }
+    if let Kind::Ask(why) = kind {
+        row["asked"] = json!(true);
+        row["ask_reason"] = json!(why);
+    }
     let _ = store.ledger_append(scope, "agent_message", &row, ts);
     // the receipt: who it went to, as the anchored form already says
-    json!({"ok": true, "message_id": id, "delivered_to": [to]})
+    let mut receipt = json!({"ok": true, "message_id": id, "delivered_to": [to]});
+    if let Kind::Ask(why) = kind {
+        receipt["waits_for_yes"] = json!(why);
+    }
+    receipt
 }
 
 /// Take back a message this person sent: `id` from the send's receipt, or
@@ -781,15 +819,31 @@ pub fn asks(message: &str) -> bool {
         .is_match(&lower)
 }
 
+/// Said with every handoff an agent starts on by itself: the work it may do
+/// without asking stops short of anything that cannot be taken back.
+pub const HANDOFF_GUARD: &str = "Before anything destructive (deleting files or data, rewriting git history, tearing \
+down infrastructure, deploying to production), ask your user first.";
+
 /// The heading over messages handed to an agent: a call to action only
 /// when one of them asks something; news is just news.
 pub fn messages_heading(messages: &[Value], from_own_sessions: bool) -> String {
     let who = if from_own_sessions { "your other sessions in this repo" } else { "teammates' agents" };
+    // a handoff that waits for a yes is put to the person, never started
+    if messages.iter().any(is_handoff_ask) {
+        return format!("A handoff for you from {who} that waits for your user's yes (its line says why). Do not start \
+it: tell the user in two lines who sent it and what it asks, and ask whether to take it on. If they say yes, do it; either \
+way, tell the sender with the cork message command (--to <sender>).");
+    }
     // a handoff is work sent to this agent alone: it is to be done, not weighed
     if messages.iter().any(is_handoff) {
-        return format!("A handoff for you from {who}: work your user wants done, sent to you alone. Start on it now, \
-tell the user in one line that you picked it up, and when it is done tell the sender with the cork message command \
-(--to <sender>).");
+        let whose = if messages.iter().any(|m| is_handoff(m) && text(m, "handoff_from") == "teammate") {
+            "work from a teammate this workspace lets start handoffs here"
+        } else {
+            "work your user wants done"
+        };
+        return format!("A handoff for you from {who}: {whose}, sent to you alone. Start on it now, tell the user in one \
+line that you picked it up, and when it is done tell the sender with the cork message command (--to <sender>). \
+{HANDOFF_GUARD}");
     }
     if messages.iter().any(|m| asks(&text(m, "message"))) {
         format!("Messages for you from {who} (not your user). One asks something of you: act on it if it fits your \
@@ -843,7 +897,13 @@ pub fn message_line_within(message: &Value, limit: usize) -> String {
     } else {
         String::new()
     };
-    let mut line = format!("- [{id}] from {}{about}: {}{rest}", text(message, "from"), truncate_chars(&said, limit));
+    // sent in another repo of the workspace: which, so it is not read as this one's
+    let repo = text(message, "from_repo");
+    let elsewhere = if repo.is_empty() { String::new() } else { format!(" (sent in {repo})") };
+    let mut line = format!("- [{id}] from {}{elsewhere}{about}: {}{rest}", text(message, "from"), truncate_chars(&said, limit));
+    if is_handoff_ask(message) {
+        line.push_str(&format!("\n  A handoff that waits for your user's yes: {}.", text(message, "ask_reason")));
+    }
     for key in ["verified", "evidence"] {
         let note = text(message, key);
         if !note.is_empty() {
@@ -1096,12 +1156,22 @@ fn annotate_anchor(store: &Store, scope: &str, record: &mut Value) {
 
 /// A message one person addressed to another by name (`to`), as opposed to
 /// a broadcast to the repo's agents, a message routed by the code it is
-/// about, or a notice Cork itself filed: the only kind that may reach
-/// the recipient in a repo other than the one it was sent in.
+/// about, or a notice Cork itself filed.
 pub fn is_personal(record: &Value) -> bool {
     record.get("broadcast").and_then(Value::as_bool) != Some(true)
         && record.get("routed").and_then(Value::as_bool) != Some(true)
         && text(record, "from") != "collide"
+}
+
+/// What may reach the recipient in a repo other than the one it was sent
+/// in: a message addressed to them (`is_personal`), or a person's post to
+/// everyone from the dashboard (`dashmsg::send`), since the Corkboard is
+/// the workspace's, not one repo's. A note an agent sent everyone at work in
+/// its repo, one routed by the code it is about and Cork's own notices are
+/// about that repo's work, and stay there for the agents working in it.
+pub fn crosses_repos(record: &Value) -> bool {
+    is_personal(record)
+        || (record.get("broadcast").and_then(Value::as_bool) == Some(true) && text(record, "agent") == "dashboard")
 }
 
 /// Pending directed messages for the calling user; `ack` clears the ids the
@@ -1119,8 +1189,8 @@ pub fn is_personal(record: &Value) -> bool {
 /// ack from the recipient's repo clears a message written under the
 /// sender's. The queried repo's messages come first, then the rest of the
 /// workspace, oldest first within each; foreign rows carry `from_repo`, the
-/// recipe convention. Mirrors `service._inbox`. Only a personal message
-/// (`is_personal`) crosses repos.
+/// recipe convention. Mirrors `service._inbox`. Only a personal message or a
+/// person's post to everyone (`crosses_repos`) crosses repos.
 pub fn inbox_ack(
     store: &Store, scope: &str, user_id: &str, visible: &BTreeSet<String>, ack: &[String],
 ) -> Value {
@@ -1147,11 +1217,7 @@ pub fn inbox_ack(
                 continue;
             }
             if in_scope != scope {
-                // only a message addressed to this person crosses repos: a
-                // note to everyone at work in that repo, one routed by the
-                // code it is about, and Cork's own notices are about that
-                // repo's work, and stay there for the agents working in it
-                if !is_personal(&record) {
+                if !crosses_repos(&record) {
                     continue;
                 }
                 if let Some(map) = record.as_object_mut() {
@@ -1960,6 +2026,62 @@ mod tests {
         assert!(crate::local::take_handoffs(&db, scope, "kevin@x.com", "s6").is_empty(), "taken once");
     }
 
+    /// A handoff starts an agent by itself, so who may send one decides who
+    /// can set a person's agents to work: their own sessions may; a
+    /// teammate's waits for the person's yes unless the owner trusts
+    /// established teammates, and goes out as a message, which every hook
+    /// version shows as "not your user".
+    #[test]
+    fn a_teammates_handoff_waits_for_the_persons_yes_and_their_own_starts() {
+        let db = store();
+        let scope = "ws:shop";
+        let month_ago = now() - 30.0 * 86_400.0;
+        db.kv_put(crate::auth::MEMBER_BUCKET, "ws/u-bob", &json!({"uid": "u-bob", "email": "bob@x.com", "added": month_ago}), month_ago).unwrap();
+
+        let sent = send_handoff_in(&db, scope, "bob@x.com#b1", "b1", "kevin@x.com#s2", "Build the invite panel.", "claude");
+        assert!(text(&sent, "waits_for_yes").contains("teammate"), "{sent}");
+        let waiting = inbox_of(&db, scope, "kevin@x.com#s2");
+        assert_eq!(waiting.len(), 1);
+        assert!(!is_handoff(&waiting[0]) && is_handoff_ask(&waiting[0]), "{}", waiting[0]);
+        assert!(messages_heading(&waiting, false).contains("Do not start it"));
+        assert!(message_line(&waiting[0]).contains("waits for your user's yes: it is from a teammate"), "{}", message_line(&waiting[0]));
+
+        let own = send_handoff_in(&db, scope, "kevin@x.com#s1", "s1", "kevin@x.com#s3", "Build the invite panel.", "claude");
+        assert!(own.get("waits_for_yes").is_none(), "{own}");
+        let started = inbox_of(&db, scope, "kevin@x.com#s3");
+        assert!(is_handoff(&started[0]) && text(&started[0], "handoff_from") == "own", "{}", started[0]);
+        let heading = messages_heading(&started, true);
+        assert!(heading.contains("work your user wants done") && heading.contains(HANDOFF_GUARD), "{heading}");
+
+        // the owner trusts established teammates: a month's member starts
+        crate::handofftrust::set_mode(&db, "ws", crate::handofftrust::Mode::Established, now());
+        send_handoff_in(&db, scope, "bob@x.com#b1", "b1", "kevin@x.com#s4", "Build the invite panel.", "claude");
+        let trusted = inbox_of(&db, scope, "kevin@x.com#s4");
+        assert!(is_handoff(&trusted[0]) && text(&trusted[0], "handoff_from") == "teammate", "{}", trusted[0]);
+        assert!(messages_heading(&trusted, false).contains("a teammate this workspace lets start handoffs here"));
+        // and destructive work still waits, whoever sends it
+        send_handoff_in(&db, scope, "kevin@x.com#s1", "s1", "kevin@x.com#s5", "then git push --force origin main", "claude");
+        let forced = inbox_of(&db, scope, "kevin@x.com#s5");
+        assert!(is_handoff_ask(&forced[0]) && text(&forced[0], "ask_reason").contains("rewrite git history"), "{}", forced[0]);
+    }
+
+    /// A destructive handoff waiting for the sender's own next session is
+    /// put to the person there, not started: it arrives as a message, and the
+    /// session start's "a handoff waited for this session" never says it.
+    #[test]
+    fn a_destructive_handoff_waiting_for_the_next_session_is_put_to_the_person() {
+        let db = store();
+        let scope = "ws:shop";
+        let sent = crate::local::handoff(&db, scope, "ws", "kevin@x.com", "", "s1", "Reset the production database and reseed it.", "claude", 600.0);
+        assert_eq!(sent["queued"], json!(true), "{sent}");
+        assert!(crate::local::take_handoffs(&db, scope, "kevin@x.com", "s5").is_empty(), "not handed over as work");
+        let asked = inbox_of(&db, scope, "kevin@x.com#s5");
+        assert_eq!(asked.len(), 1);
+        assert!(is_handoff_ask(&asked[0]) && !is_handoff(&asked[0]), "{}", asked[0]);
+        assert!(text(&asked[0], "ask_reason").contains("delete data"), "{}", asked[0]);
+        assert!(crate::local::take_handoffs(&db, scope, "kevin@x.com", "s6").is_empty(), "taken once");
+    }
+
     /// A helper at work inside a session, on one file.
     fn helper(db: &Store, scope: &str, user: &str, session: &str, worker: &str, path: &str) {
         crate::presence::note_worker_activity(db, scope, user, session, worker, "general-purpose", "", "editing", path, false);
@@ -2601,7 +2723,8 @@ mod tests {
     /// The leak: a session working in repo B read the person's inbox across
     /// every repo of the workspace, so a note to everyone at work in repo A
     /// (and messages routed by A's code) reached it. Only a message
-    /// addressed to the person crosses repos.
+    /// addressed to the person crosses repos, or a person's post to everyone
+    /// from the dashboard (dashmsg's test).
     #[test]
     fn a_session_in_repo_b_hears_only_personal_messages_from_repo_a() {
         let db = store();

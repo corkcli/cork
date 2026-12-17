@@ -52,6 +52,10 @@ pub struct Config {
     pub max_payload_bytes: usize,
     pub max_batch_ops: usize,
     pub max_drift_ms: u64,
+    /// How long a draft whose session is gone still counts as work in its
+    /// author's checkout (see `live_draft`). A connected session's drafts
+    /// always do.
+    pub draft_ttl_ms: u64,
 }
 
 impl Default for Config {
@@ -63,6 +67,7 @@ impl Default for Config {
             max_payload_bytes: 1 << 20,
             max_batch_ops: 1_000,
             max_drift_ms: 60_000,
+            draft_ttl_ms: 7 * 24 * 3_600_000,
         }
     }
 }
@@ -389,7 +394,7 @@ impl Engine {
             ClientFrame::Release(r) => self.on_release(&sid, r, &mut out),
             ClientFrame::Subscribe(s) => self.on_subscribe(&sid, s, &mut out),
             ClientFrame::Unsubscribe(u) => self.on_unsubscribe(&sid, u),
-            ClientFrame::Check(c) => self.on_check(&sid, c, &mut out),
+            ClientFrame::Check(c) => self.on_check(&sid, c, now_ms, &mut out),
             ClientFrame::Promote(p) => self.on_promote(&sid, p, now_ms, &mut out),
             ClientFrame::Message(m) => self.on_message(&sid, m, now_ms, &mut out),
         }
@@ -604,14 +609,33 @@ impl Engine {
 
     /// For a base named by content or hash alone that the server has never
     /// seen on a key with history: the other sessions' unpromoted ops there
-    /// (what the writer's copy may be missing). `None` for every other base.
-    fn unknown_base(&self, scope: &str, sid: &str, key: &str, base: &Base) -> Option<Vec<TheirOp>> {
+    /// that may still be in their checkouts (what the writer's copy may be
+    /// missing). `None` for every other base.
+    fn unknown_base(&self, scope: &str, sid: &str, key: &str, base: &Base, now_ms: u64) -> Option<Vec<TheirOp>> {
         KeyState::named_hash(base)?;
         let st = self.store.get(scope, key)?;
         match st.base_start(base) {
             Some(_) => None,
-            None => Some(st.history.iter().filter(|e| e.author.session != sid && !e.promoted).map(|e| e.their_op(key)).collect()),
+            None => Some(
+                st.history
+                    .iter()
+                    .filter(|e| e.author.session != sid && !e.promoted && self.live_draft(st, e, now_ms))
+                    .map(|e| e.their_op(key))
+                    .collect(),
+            ),
         }
+    }
+
+    /// Whether a draft may still be in its author's checkout: its session
+    /// is connected, or it ended under `draft_ttl_ms` after the draft and
+    /// nothing was promoted over it since. A draft a commit landed over,
+    /// from a session that ended, was in that commit or left behind; one
+    /// older than that was walked away from. Both used to be listed as a
+    /// teammate's unpushed work to every copy, months after the session
+    /// that wrote them ended.
+    fn live_draft(&self, st: &KeyState, e: &HistoryEntry, now_ms: u64) -> bool {
+        self.sessions.contains_key(&e.author.session)
+            || (e.version > st.promoted_version && now_ms.saturating_sub(e.hlc.w) < self.cfg.draft_ttl_ms)
     }
 
     /// The accept/rebase/reject walk (SPEC.md, "Resolving an op"). Pure.
@@ -729,7 +753,7 @@ impl Engine {
     }
 
     /// Validate and resolve one op without applying anything.
-    fn prepare(&self, sid: &str, scope: &str, mut op: Op) -> Result<Decision, Box<Reject>> {
+    fn prepare(&self, sid: &str, scope: &str, mut op: Op, now: u64) -> Result<Decision, Box<Reject>> {
         let named_key = op.key.clone();
         let reject = |op: &Op, reason, current, msg: String| {
             Box::new(Reject {
@@ -760,7 +784,7 @@ impl Engine {
                 return Err(reject(&op, RejectReason::StaleLease, cur, "you no longer hold a lease on this key".into()));
             }
         }
-        if let Some(theirs) = self.unknown_base(scope, sid, &op.key, &op.base).filter(|_| !landed) {
+        if let Some(theirs) = self.unknown_base(scope, sid, &op.key, &op.base, now).filter(|_| !landed) {
             let holder = theirs.first().map(|t| t.author.clone());
             return Err(Box::new(Reject {
                 op_id: op.op_id.clone(),
@@ -844,7 +868,7 @@ impl Engine {
         }
         let scope = self.scope_of(sid);
         self.clock.observe(op.hlc, now);
-        match self.prepare(sid, &scope, op) {
+        match self.prepare(sid, &scope, op, now) {
             Err(r) => self.send(sid, ServerFrame::Reject(*r), out),
             Ok(Decision::Already(ack)) => self.send(sid, ServerFrame::Ack(ack), out),
             Ok(Decision::Apply(p)) => self.commit(sid, &scope, vec![p], None, now, out),
@@ -878,7 +902,7 @@ impl Engine {
                     continue;
                 }
                 let batch_id = Some(b.batch_id.clone());
-                match self.prepare(sid, &scope, std::mem::take(&mut op)) {
+                match self.prepare(sid, &scope, std::mem::take(&mut op), now) {
                     Err(mut r) => {
                         r.batch_id = batch_id;
                         self.send(sid, ServerFrame::Reject(*r), out)
@@ -901,7 +925,7 @@ impl Engine {
         for op in &b.ops {
             let id = op.op_id.clone();
             let key = op.key.clone();
-            match self.prepare(sid, &scope, op.clone()) {
+            match self.prepare(sid, &scope, op.clone(), now) {
                 Err(r) => failed.push(*r),
                 Ok(Decision::Already(ack)) if ids.insert(id.clone()) && touched.insert(ack.key.clone()) => already.push(ack),
                 Ok(Decision::Already(ack)) => failed.push(Reject {
@@ -1505,7 +1529,7 @@ impl Engine {
         (out, key)
     }
 
-    fn on_check(&mut self, sid: &str, c: Check, out: &mut Out) {
+    fn on_check(&mut self, sid: &str, c: Check, now_ms: u64, out: &mut Out) {
         let scope = self.scope_of(sid);
         let mut results = Vec::with_capacity(c.keys.len());
         for ck in c.keys {
@@ -1528,7 +1552,7 @@ impl Engine {
                 intent: None,
             };
             let base = ck.base.clone().unwrap_or(Base { version: current.version, ..Default::default() });
-            let unknown = self.unknown_base(&scope, sid, &key, &base);
+            let unknown = self.unknown_base(&scope, sid, &key, &base, now_ms);
             let from = self.store.get(&scope, &key).and_then(|st| st.base_start(&base)).unwrap_or(base.version);
             if unknown.is_none() && from < current.version {
                 e.status = CheckStatus::Stale;

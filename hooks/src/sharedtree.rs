@@ -198,6 +198,11 @@ fn others(root: &Path, session: &str, env: &Env) -> Vec<Other> {
         if text(&state, "root") != root.to_string_lossy() {
             continue;
         }
+        // a session that closed and has written nothing since holds nothing
+        let ended = state.get("ended").and_then(Value::as_f64).unwrap_or(0.0);
+        if ended > 0.0 && now - age <= ended + 5.0 {
+            continue;
+        }
         let paths = paths_of(&state);
         if !paths.is_empty() {
             let tag = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
@@ -478,6 +483,16 @@ mod tests {
         assert!(commit_guard(&input("aaaaaaaa-1", &repo, "git commit -m 'Remove the old view' -- old_view.js"), &env).is_none());
         // and the user can say so
         assert!(commit_guard(&input("bbbbbbbb-2", &repo, "CORK_SHARED_TREE=0 git commit -m x"), &env).is_none());
+
+        // A's window closed: what it left no longer holds B's commit
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        crate::check::mark_ended("aaaaaaaa-1", &env);
+        assert!(commit_guard(&input("bbbbbbbb-2", &repo, "git commit -m 'Ship it'"), &env).is_none(), "an ended session holds nothing");
+        // A picked up again, and writing: its work holds again
+        std::thread::sleep(std::time::Duration::from_millis(6_100));
+        note(&serde_json::from_str(&input("aaaaaaaa-1", &repo, "git rm app.js")).unwrap(), &repo, &env);
+        let again = commit_guard(&input("bbbbbbbb-2", &repo, "git commit -m 'Ship it'"), &env);
+        assert!(again.is_some_and(|held| held.contains("session aaaaaaaa")), "a session resumed is live again");
         let _ = std::fs::remove_dir_all(&base);
     }
 

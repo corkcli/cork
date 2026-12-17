@@ -80,6 +80,7 @@ const FOOTER: &str = "<sub>Catch these before you push: `npx corkcli`</sub>\n\n\
 const PRS: &str = "prcheck";
 const SEEDED: &str = "prcheck_seeded";
 const MODE: &str = "prchecks_mode";
+const SWEEPS: &str = "prsweep";
 const MAPS: &str = "prmap";
 const BADGES: &str = "prbadge";
 
@@ -102,6 +103,8 @@ const MAX_MAP_FILES: usize = 20_000;
 const MAP_BATCH: usize = 200;
 /// Open PRs read (their file lists only) the first time a repo is checked.
 const MAX_SEEDED: usize = 30;
+/// Open PRs a sweep checks in one repo: the most recently updated.
+const MAX_SWEEP: usize = 30;
 /// `id` or `run` matches everything; a name this long means something.
 const MIN_NAME: usize = 4;
 /// The longest GitHub's rate limit is waited out in place.
@@ -247,6 +250,11 @@ pub enum Job {
     Rerun { repo: Repo, sha: String, numbers: Vec<u64> },
     /// The default branch moved: the map follows when code reading is on.
     Push { repo: Repo, before: String, after: String },
+    /// Every open PR of a repo, checked now (the install pass): when the App
+    /// is linked to a workspace, when a repo is added to it, and when the
+    /// owner turns code reading on. Day one has findings without waiting for
+    /// each PR to be pushed again.
+    Sweep { repo: Repo },
 }
 
 impl Job {
@@ -256,6 +264,7 @@ impl Job {
             Job::Badge { repo, number } => format!("badge:{}", pr_key(&repo.id(), *number)),
             Job::Rerun { repo, sha, .. } => format!("rerun:{}@{sha}", repo.id()),
             Job::Push { repo, .. } => format!("push:{}", repo.id()),
+            Job::Sweep { repo } => format!("sweep:{}", repo.id()),
         }
     }
 }
@@ -360,8 +369,24 @@ fn queue() -> &'static Mutex<Queue> {
 }
 
 /// A verified delivery: true when PR checks took it (queued to run behind
-/// the answer), false for the App's other events.
+/// the answer), false for the App's other events. Repos added to an
+/// installation are swept, and the delivery still goes on to bind them
+/// (false): the sweep waits out the debounce behind that.
 pub fn on_delivery(app: &Arc<crate::App>, cfg: &Config, event: &str, body: &Value) -> bool {
+    if event == "installation_repositories" && text(body, "action") == "added" {
+        let installation = id_of(body.pointer("/installation/id"));
+        for full_name in body
+            .get("repositories_added")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|repo| text(repo, "full_name"))
+            .filter(|name| !name.is_empty())
+        {
+            enqueue(app, cfg, Job::Sweep { repo: unread_repo(&installation, &full_name) });
+        }
+        return false;
+    }
     if !matches!(event, "pull_request" | "check_run" | "check_suite" | "push") {
         return false;
     }
@@ -369,6 +394,36 @@ pub fn on_delivery(app: &Arc<crate::App>, cfg: &Config, event: &str, body: &Valu
         enqueue(app, cfg, job);
     }
     true
+}
+
+/// A repo known only by name: private until GitHub says otherwise (nothing
+/// written is shown to strangers), its default branch read with its PRs.
+fn unread_repo(installation: &str, full_name: &str) -> Repo {
+    Repo { installation: installation.to_string(), full_name: full_name.to_string(), private: true, default_branch: String::new() }
+}
+
+/// The install pass for one installation: a sweep of each repo it holds.
+/// Returns how many repos it queued.
+pub fn sweep_installation(app: &Arc<crate::App>, cfg: &Config, installation_id: &str) -> usize {
+    let Some(rec) = crate::github_app::record(&app.store, installation_id) else { return 0 };
+    let names = strings(rec.get("repos"));
+    for full_name in &names {
+        enqueue(app, cfg, Job::Sweep { repo: unread_repo(installation_id, full_name) });
+    }
+    names.len()
+}
+
+/// The install pass for every installation linked to a workspace (the App
+/// can be on several accounts that feed one workspace).
+pub fn sweep_workspace(app: &Arc<crate::App>, cfg: &Config, workspace_id: &str) -> usize {
+    let ids: Vec<String> = app
+        .store
+        .kv_list(crate::github_app::BUCKET, "")
+        .into_iter()
+        .filter(|(_, rec)| text(rec, "workspace_id") == workspace_id)
+        .map(|(id, _)| id)
+        .collect();
+    ids.iter().map(|id| sweep_installation(app, cfg, id)).sum()
 }
 
 fn enqueue(app: &Arc<crate::App>, cfg: &Config, job: Job) {
@@ -424,6 +479,7 @@ pub fn run(store: &Store, aliases: &Aliases, cfg: &Config, ctx: &Ctx, job: Job) 
             pushed(store, aliases, cfg, ctx, &repo, &before, &after);
             Vec::new()
         }
+        Job::Sweep { repo } => sweep(store, aliases, cfg, ctx, &repo),
     }
 }
 
@@ -951,6 +1007,25 @@ fn what(change: &Value) -> String {
     }
 }
 
+/// What a PR that calls a changed symbol has to do once the change lands:
+/// "call `b` instead of `a`", "stop calling `a`", "match `a`'s new
+/// signature, `a(x, y)`".
+fn fix_for(change: &Value) -> String {
+    let symbol = text(change, "symbol");
+    match text(change, "kind").as_str() {
+        "renamed" => format!("call `{}` instead of `{symbol}`", text(change, "new_name")),
+        "removed" => format!("stop calling `{symbol}`"),
+        _ => {
+            let signature = squash(&text(change, "signature"));
+            if signature.is_empty() {
+                format!("match `{symbol}`'s new signature")
+            } else {
+                format!("match `{symbol}`'s new signature, `{signature}`")
+            }
+        }
+    }
+}
+
 fn change_node(change: &Value) -> String {
     format!("{}::{}", text(change, "path"), text(change, "symbol"))
 }
@@ -969,7 +1044,10 @@ fn breaks<'s>(changes: &'s [Value], calls: &'s BTreeMap<String, String>, theirs_
 
 /// What this PR and one other open PR do to each other, the most pressing
 /// first: a break either way, then the same symbols, then the same lines of
-/// a file whose symbols neither knows. `None`: they do not meet.
+/// a file whose symbols neither knows. `None`: they do not meet. Each says
+/// which to merge first and exactly what the other then has to change: the
+/// PR that renames, removes or re-signatures goes first (its callers move
+/// to it, not the other way round), and the PR that calls it follows.
 pub fn against(mine: &Shape, theirs: &Shape, other: &Value) -> Option<Value> {
     let number = num(other, "number");
     let who = text(other, "author");
@@ -978,13 +1056,13 @@ pub fn against(mine: &Shape, theirs: &Shape, other: &Value) -> Option<Value> {
     if let Some((change, at)) = breaks(&mine.changes, &theirs.calls, &theirs.touched) {
         return finding(
             what(change),
-            format!("This {}; {pr} calls it in `{at}`. Rebase one onto the other, or coordinate.", what(change)),
+            format!("This {}; {pr} calls it in `{at}`. Merge this first; then {pr} has to {} in `{at}`.", what(change), fix_for(change)),
         );
     }
     if let Some((change, at)) = breaks(&theirs.changes, &mine.calls, &mine.touched) {
         return finding(
             what(change),
-            format!("{pr} {}, and this PR calls it in `{at}`. Rebase onto #{number} once it merges, or coordinate.", what(change)),
+            format!("{pr} {}, and this PR calls it in `{at}`. Merge #{number} first; then rebase this PR onto it and {} in `{at}`.", what(change), fix_for(change)),
         );
     }
     let same: Vec<&String> = mine.touched.intersection(&theirs.touched).collect();
@@ -993,7 +1071,7 @@ pub fn against(mine: &Shape, theirs: &Shape, other: &Value) -> Option<Value> {
         let more = if same.len() > 1 { format!(" and {} more", same.len() - 1) } else { String::new() };
         return finding(
             format!("also changes `{symbol}`"),
-            format!("{pr} also changes `{symbol}` in `{path}`{more}. Whichever merges second needs a rebase; agree on the order."),
+            format!("{pr} also changes `{symbol}` in `{path}`{more}. Merge whichever is ready first; the other rebases onto it and keeps both changes to `{symbol}`."),
         );
     }
     for (path, ranges) in &mine.ranges {
@@ -1005,7 +1083,7 @@ pub fn against(mine: &Shape, theirs: &Shape, other: &Value) -> Option<Value> {
             let lines = if from == to { format!("line {from}") } else { format!("lines {from}-{to}") };
             return finding(
                 format!("same lines of `{path}`"),
-                format!("{pr} also changes {lines} of `{path}`. Expect a merge conflict; agree on the order."),
+                format!("{pr} also changes {lines} of `{path}`, so the second to merge will conflict there. Merge whichever is ready first; the other rebases and resolves {lines}."),
             );
         }
     }
@@ -1550,6 +1628,13 @@ fn analyze(store: &Store, aliases: &Aliases, cfg: &Config, ctx: &Ctx, repo: &Rep
     let catches = tally_catches(store, &scope, &head_ref, &mut rec);
     let now_flagged: BTreeSet<u64> = findings.iter().map(|f| num(f, "number")).filter(|n| *n > 0).collect();
     rec["flagged"] = json!(now_flagged);
+    // what the check said, for the dashboard's report (GET …/pr-report)
+    rec["findings"] = json!(findings
+        .iter()
+        .take(MAX_LINES)
+        .map(|f| json!({"kind": text(f, "kind"), "number": num(f, "number"), "short": text(f, "short"), "line": text(f, "line")}))
+        .collect::<Vec<_>>());
+    rec["checked"] = json!(now());
 
     let payload = check_payload(&head_sha, &findings, catches, others.len(), &details, None);
     if let Err(problem) = post_check(&gh, &repo.full_name, &payload) {
@@ -1567,6 +1652,44 @@ fn analyze(store: &Store, aliases: &Aliases, cfg: &Config, ctx: &Ctx, repo: &Rep
         .iter()
         .filter(|other| now_flagged.contains(&num(other, "number")) != flagged(other).contains(&number))
         .map(|other| Job::Pr { repo: repo.clone(), number: num(other, "number"), pull: None })
+        .collect()
+}
+
+/// The install pass for one repo: its open PRs, the most recently updated
+/// first (up to MAX_SWEEP), each queued as if it had just been pushed, so
+/// each is compared with all the others and gets its check, and a comment
+/// only where something overlaps. With code reading on, the default
+/// branch's map is built once here first, so the PRs do not each fetch it.
+fn sweep(store: &Store, aliases: &Aliases, cfg: &Config, ctx: &Ctx, repo: &Repo) -> Vec<Job> {
+    let gh = match Gh::new(store, cfg, &repo.installation) {
+        Ok(gh) => gh,
+        Err(problem) => {
+            tracing::warn!("pr sweep {}: {problem}", repo.full_name);
+            return Vec::new();
+        }
+    };
+    let path = format!("/repos/{}/pulls?state=open&sort=updated&direction=desc&per_page={MAX_SWEEP}", repo.full_name);
+    let Ok((200, list)) = gh.json("GET", &path, None) else {
+        tracing::warn!("pr sweep {}: could not list open PRs", repo.full_name);
+        return Vec::new();
+    };
+    let pulls = list.as_array().cloned().unwrap_or_default();
+    let base = pulls.first().and_then(|pull| pull.pointer("/base/repo")).cloned().unwrap_or(json!({}));
+    let repo = Repo {
+        private: base.get("private").and_then(Value::as_bool).unwrap_or(repo.private),
+        default_branch: text(&base, "default_branch"),
+        ..repo.clone()
+    };
+    let _ = store.kv_put(SWEEPS, &repo.id(), &json!({"ts": now(), "open": pulls.len(), "full_name": repo.full_name}), now());
+    let workspace = workspace_of(store, &repo.installation);
+    if !workspace.is_empty() && mode(store, &workspace).read_code && !pulls.is_empty() {
+        let scope = aliases.scope_for(&workspace, &repo.id());
+        ensure_map(store, &gh, &repo, &scope, ctx.hot_ttl_s);
+    }
+    pulls
+        .into_iter()
+        .filter(|pull| num(pull, "number") > 0)
+        .map(|pull| Job::Pr { repo: repo.clone(), number: num(&pull, "number"), pull: Some(pull) })
         .collect()
 }
 
@@ -1834,7 +1957,70 @@ fn pushed(store: &Store, aliases: &Aliases, cfg: &Config, ctx: &Ctx, repo: &Repo
 // ----------------------------------------------------------------- routes
 
 pub fn router() -> Router<Arc<crate::App>> {
-    Router::new().route("/api/workspaces/:workspace_id/pr-checks", get(api_mode).put(api_set_mode))
+    Router::new()
+        .route("/api/workspaces/:workspace_id/pr-checks", get(api_mode).put(api_set_mode))
+        .route("/api/workspaces/:workspace_id/pr-report", get(api_report))
+}
+
+/// Every repo the workspace's installations hold, as (installation, owner/name).
+fn workspace_repos(store: &Store, workspace_id: &str) -> Vec<(String, String)> {
+    store
+        .kv_list(crate::github_app::BUCKET, "")
+        .into_iter()
+        .filter(|(_, rec)| text(rec, "workspace_id") == workspace_id)
+        .flat_map(|(id, rec)| strings(rec.get("repos")).into_iter().map(move |name| (id.clone(), name)))
+        .collect()
+}
+
+/// What the install pass found so far: the repos, the open PRs it saw in
+/// them, and when it last ran. What turning code reading on would check.
+fn sweep_summary(store: &Store, workspace_id: &str) -> Value {
+    let repos = workspace_repos(store, workspace_id);
+    let mut open = 0u64;
+    let mut swept = 0usize;
+    let mut last = 0.0f64;
+    for (installation, full_name) in &repos {
+        if let Some(rec) = store.kv_get(SWEEPS, &unread_repo(installation, full_name).id()) {
+            swept += 1;
+            open += num(&rec, "open");
+            last = last.max(rec.get("ts").and_then(Value::as_f64).unwrap_or(0.0));
+        }
+    }
+    json!({"repos": repos.len(), "swept": swept, "open_prs": open, "ts": last})
+}
+
+/// `GET /api/workspaces/{id}/pr-report`: the open PRs PR checks have seen in
+/// the workspace's repos, the ones with something to look at first, each
+/// with what its check said ("#12 renames `charge` to `charge_card`, which
+/// #15 calls…"). Every member may read it; it is what the setup shows right
+/// after the install pass, and what Settings shows after that.
+async fn api_report(State(app): State<Arc<crate::App>>, Path(workspace_id): Path<String>, headers: HeaderMap) -> (StatusCode, Json<Value>) {
+    let principal = app.dashboard_auth.principal_of(&app.store, &headers, "", now());
+    let auth = match crate::auth::workspace_auth(&app.store, principal, &workspace_id) {
+        Ok(auth) => auth,
+        Err((status, body)) => return (StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN), Json(body)),
+    };
+    let mut prs: Vec<Value> = Vec::new();
+    for (installation, full_name) in workspace_repos(&app.store, &auth.workspace) {
+        let repo_id = unread_repo(&installation, &full_name).id();
+        for (_, rec) in app.store.kv_list(PRS, &format!("{repo_id}#")) {
+            if rec.get("checked").is_none() {
+                continue; // read for comparison only, never checked itself
+            }
+            prs.push(json!({
+                "repo": full_name, "number": num(&rec, "number"), "title": text(&rec, "title"), "author": text(&rec, "author"),
+                "findings": rec.get("findings").cloned().unwrap_or(json!([])), "checked": rec.get("checked").cloned().unwrap_or(json!(0)),
+            }));
+        }
+    }
+    let count = |pr: &Value| pr.get("findings").and_then(Value::as_array).map_or(0, Vec::len);
+    prs.sort_by(|a, b| count(b).cmp(&count(a)).then(num(b, "number").cmp(&num(a, "number"))));
+    let with = prs.iter().filter(|pr| count(pr) > 0).count();
+    prs.truncate(100);
+    (
+        StatusCode::OK,
+        Json(json!({"sweep": sweep_summary(&app.store, &auth.workspace), "checked": prs.len(), "with_findings": with, "prs": prs})),
+    )
 }
 
 fn is_owner(store: &Store, workspace_id: &str, uid: &str) -> bool {
@@ -1854,7 +2040,9 @@ async fn api_mode(State(app): State<Arc<crate::App>>, Path(workspace_id): Path<S
     (
         StatusCode::OK,
         Json(json!({"read_code": chosen.read_code, "asked": chosen.asked, "badge": chosen.badge,
-                    "can_configure": is_owner(&app.store, &auth.workspace, &auth.uid)})),
+                    "can_configure": is_owner(&app.store, &auth.workspace, &auth.uid),
+                    // what the install pass saw: what turning code reading on checks now
+                    "sweep": sweep_summary(&app.store, &auth.workspace)})),
     )
 }
 
@@ -1887,8 +2075,15 @@ async fn api_set_mode(
     }
     let mut chosen = mode(&app.store, &auth.workspace);
     if let Some(read_code) = read_code {
+        let was = chosen.read_code;
         chosen = set_mode(&app.store, &auth.workspace, read_code, &auth.user_id);
         crate::analytics::capture(&auth.uid, "pr_checks_mode", &auth.workspace, json!({"read_code": read_code}));
+        // turned on: every open PR is checked again, now with the code read
+        if read_code && !was {
+            if let Some(cfg) = Config::from_env() {
+                sweep_workspace(&app, &cfg, &auth.workspace);
+            }
+        }
     }
     if let Some(badge) = badge {
         chosen = set_badge(&app.store, &auth.workspace, badge, &auth.user_id);
@@ -1999,6 +2194,53 @@ mod tests {
     }
 
     #[test]
+    fn the_install_pass_queues_every_open_pr_and_says_what_it_saw() {
+        let s = store();
+        linked(&s, "77", "ws1");
+        with_token(&s, "77");
+        let pull = |number: u64| json!({"number": number, "title": format!("PR {number}"), "user": {"login": "dana"},
+                                         "base": {"ref": "main", "repo": {"private": false, "default_branch": "trunk"}}});
+        let answer: Arc<Answer> = Arc::new(move |key: &str, _: &str| {
+            if key.starts_with("GET /repos/acme/api/pulls?state=open") {
+                (200, said(json!([pull(12), pull(15)])))
+            } else {
+                (404, said("{}"))
+            }
+        });
+        let gh = fake(answer);
+        let unread = unread_repo("77", "acme/api");
+        assert!(unread.private && unread.default_branch.is_empty(), "a repo known by name only is private until GitHub says");
+        let jobs = sweep(&s, &Aliases::default(), &config(&gh.base), &ctx(), &unread);
+        let numbers: Vec<u64> = jobs
+            .iter()
+            .map(|job| match job {
+                Job::Pr { repo, number, pull } => {
+                    assert!(!repo.private && repo.default_branch == "trunk", "what GitHub said of the repo: {repo:?}");
+                    assert!(pull.is_some(), "the sweep hands each PR on as read");
+                    *number
+                }
+                other => panic!("a sweep queues PR checks only: {other:?}"),
+            })
+            .collect();
+        assert_eq!(numbers, vec![12, 15]);
+        // code reading is off: no map is fetched, only the list
+        assert!(gh.seen.lock().unwrap().iter().all(|(key, _)| key.contains("/pulls?state=open")), "{:?}", gh.seen.lock().unwrap());
+        // what turning code reading on would check now
+        assert_eq!(sweep_summary(&s, "ws1"), json!({"repos": 1, "swept": 1, "open_prs": 2, "ts": s.kv_get(SWEEPS, "github.com/acme/api").unwrap()["ts"]}));
+        assert_eq!(sweep_summary(&s, "ws2")["repos"], 0, "another workspace's installations are not counted");
+    }
+
+    #[test]
+    fn a_break_says_which_merges_first_and_what_the_other_changes() {
+        let removed = json!({"kind": "removed", "symbol": "legacy_charge", "path": "billing.py"});
+        let resigned = json!({"kind": "signature", "symbol": "charge", "path": "billing.py", "signature": "def charge(account,  amount, *, currency)"});
+        assert_eq!(fix_for(&removed), "stop calling `legacy_charge`");
+        assert_eq!(fix_for(&resigned), "match `charge`'s new signature, `def charge(account, amount, *, currency)`");
+        let renamed = json!({"kind": "renamed", "symbol": "user_id", "new_name": "account_id", "path": "users.py"});
+        assert_eq!(fix_for(&renamed), "call `account_id` instead of `user_id`");
+    }
+
+    #[test]
     fn hunk_ranges_come_from_the_headers_alone() {
         let patch = "@@ -10,4 +10,6 @@ def charge(user_id):\n-    old line\n+    new line\n@@ -40 +42,0 @@\n-gone\n@@ not a hunk\n";
         let (old, new) = hunks_of(patch);
@@ -2030,9 +2272,9 @@ mod tests {
         let seen_by_a = against(&a, &b, &rec_b).expect("#41 is told about #42");
         let seen_by_b = against(&b, &a, &rec_a).expect("#42 is told about #41");
         assert_eq!(text(&seen_by_a, "line"),
-            "This renames `user_id` to `account_id`; #42 (shira) calls it in `billing/charge.py`. Rebase one onto the other, or coordinate.");
-        assert!(text(&seen_by_b, "line").starts_with("#41 (kevin) renames `user_id` to `account_id`, and this PR calls it in `billing/charge.py`"),
-            "{seen_by_b}");
+            "This renames `user_id` to `account_id`; #42 (shira) calls it in `billing/charge.py`. Merge this first; then #42 (shira) has to call `account_id` instead of `user_id` in `billing/charge.py`.");
+        assert_eq!(text(&seen_by_b, "line"),
+            "#41 (kevin) renames `user_id` to `account_id`, and this PR calls it in `billing/charge.py`. Merge #41 first; then rebase this PR onto it and call `account_id` instead of `user_id` in `billing/charge.py`.");
         assert_eq!(headline(&[seen_by_a.clone()], 3), "⚠ overlaps #42 (renames `user_id` to `account_id`)");
 
         // a third PR on unrelated code meets neither

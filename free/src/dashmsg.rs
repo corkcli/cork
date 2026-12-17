@@ -158,6 +158,90 @@ pub fn thread(store: &Store, scope: &str, workspace: &str, reader: &str, since: 
     json!({"ok": true, "messages": rows})
 }
 
+// ------------------------------------------------- the board, when asked
+
+/// A board message's text past this many characters is cut, unless no more
+/// than `BOARD_WHOLE` match.
+pub const BOARD_CHARS: usize = 600;
+const BOARD_WHOLE: usize = 3;
+
+/// The Corkboard for an agent that asks for it (`recall` with source
+/// "corkboard"): what people and agents sent in every repo of the workspace
+/// the reader may see (`scopes`), newest first, at most `limit`, back to
+/// `oldest`. `query`'s words must each be in the text, the sender, whom it
+/// was for or the repo. Never handed to an agent unasked: the inbox brings
+/// what is addressed to it. On a plan that keeps messages to one's own
+/// agents, only the reader's own conversation.
+pub fn board(
+    store: &Store, scopes: &std::collections::BTreeSet<String>, workspace: &str, reader: &str, query: &str,
+    limit: usize, oldest: f64,
+) -> Value {
+    let own_only = crate::access::plan_for(store, workspace).word("messaging", "team") == "own";
+    let me = reader.trim().to_lowercase();
+    let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+    let mut rows: Vec<(String, Value)> = Vec::new();
+    for scope in scopes {
+        let repo = crate::presence::split_scope(scope).1.to_string();
+        for (_, record) in store.kv_list(THREAD_BUCKET, &format!("{scope}:")) {
+            if record.get("ts").and_then(Value::as_f64).unwrap_or(0.0) < oldest || record.get("retracted").is_some() {
+                continue;
+            }
+            let from = person_and_session(&text(&record, "from")).0;
+            let mut to: Vec<String> = vec![person_and_session(&text(&record, "to")).0];
+            to.extend(record.get("to_list").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(Value::as_str).map(|p| person_and_session(p).0));
+            to.retain(|p| !p.is_empty() && p != "*");
+            if own_only && from.to_lowercase() != me && !to.iter().any(|p| p.to_lowercase() == me) {
+                continue;
+            }
+            if !words.is_empty() {
+                let names = crate::access::display_names(store, reader, std::slice::from_ref(&from));
+                let hay = format!("{} {from} {} {} {repo}", text(&record, "message"), names.join(" "), to.join(" ")).to_lowercase();
+                if !words.iter().all(|w| hay.contains(w.as_str())) {
+                    continue;
+                }
+            }
+            rows.push((repo.clone(), record));
+        }
+    }
+    let ts = |record: &Value| record.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
+    rows.sort_by(|a, b| ts(&b.1).partial_cmp(&ts(&a.1)).unwrap_or(std::cmp::Ordering::Equal));
+    let found = rows.len();
+    rows.truncate(limit.clamp(1, 100));
+    let cut = if found <= BOARD_WHOLE { MAX_CHARS } else { BOARD_CHARS };
+    let messages: Vec<Value> = rows
+        .iter()
+        .map(|(repo, record)| {
+            let said = text(record, "message");
+            let everyone = record.get("broadcast").and_then(Value::as_bool) == Some(true) || text(record, "to") == "*";
+            let mut to: Vec<String> = record.get("to_list").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(Value::as_str).map(str::to_string).collect();
+            if to.is_empty() && !text(record, "to").is_empty() {
+                to.push(text(record, "to"));
+            }
+            let mut row = json!({
+                "id": text(record, "id"), "from": text(record, "from"),
+                "to": if everyone { json!("everyone") } else { json!(to) },
+                "repo": repo, "ts": ts(record), "via": via_of(&text(record, "agent")),
+                "message": said.chars().take(cut).collect::<String>(),
+            });
+            if said.chars().count() > cut {
+                row["cut"] = json!(said.chars().count() - cut);
+            }
+            if !text(record, "anchor").is_empty() {
+                row["about"] = json!(text(record, "anchor"));
+            }
+            row
+        })
+        .collect();
+    let cut_any = messages.iter().any(|row| row.get("cut").is_some());
+    let mut out = json!({"ok": true, "found": found, "messages": messages});
+    if cut_any {
+        out["hint"] = json!("Long messages are cut; search with words from one to read it whole.");
+    }
+    out
+}
+
 // ------------------------------------------------------------- the log
 
 /// The most messages one log read returns, newest first.
@@ -425,6 +509,81 @@ mod tests {
         let rows = thread(&db, &scope, ws, "lee@x.dev", 0.0)["messages"].as_array().unwrap().clone();
         assert_eq!(rows.len(), 1, "one line, not one per recipient");
         assert_eq!(rows[0]["to"], json!("*"));
+    }
+
+    /// The Corkboard is the workspace's: a person's post to everyone from
+    /// one repo reached only agents at work in that repo, and an agent in
+    /// another repo, asked for the person's messages, found its inbox empty.
+    /// It arrives there now, saying which repo it was sent in; an agent's
+    /// note to everyone at work in its repo still stays in that repo.
+    #[test]
+    fn a_post_to_everyone_reaches_each_persons_agents_in_every_repo() {
+        let db = store();
+        let ws = "ws6";
+        let (sales, site) = ("github.com/acme/sales", "github.com/acme/site");
+        let (in_sales, in_site) = (format!("{ws}:{sales}"), format!("{ws}:{site}"));
+        team(&db, ws);
+        member(&db, ws, "u1", "joe@x.dev", "owner");
+        member(&db, ws, "u2", "kim@x.dev", "member");
+        let sent = send(&db, &in_sales, ws, sales, "joe@x.dev", &json!({"text": "can you accept an .md file?"}), "");
+        assert_eq!(sent["ok"], json!(true), "{sent}");
+        agenttools::send_agent_message_as(&db, &in_sales, "joe@x.dev", "kim@x.dev", "tests are red on main", "claude", true);
+        let visible: BTreeSet<String> = [in_sales.clone(), in_site.clone()].into();
+        let got = agenttools::inbox_ack(&db, &in_site, "kim@x.dev", &visible, &[]);
+        let messages = got["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "the post, not the agent's note: {got}");
+        assert_eq!(messages[0]["message"], json!("can you accept an .md file?"));
+        assert_eq!(messages[0]["from_repo"], json!(sales));
+        let line = agenttools::message_line(&messages[0]);
+        assert!(line.contains(&format!("from joe@x.dev (sent in {sales})")), "{line}");
+        // acked from the other repo, it is gone from the one it was sent in
+        let id = messages[0]["id"].as_str().unwrap().to_string();
+        agenttools::inbox_ack(&db, &in_site, "kim@x.dev", &visible, &[id]);
+        let left = agenttools::inbox_ack(&db, &in_sales, "kim@x.dev", &visible, &[]);
+        assert_eq!(left["messages"].as_array().unwrap().len(), 1, "the agent's note is left: {left}");
+        // a repo the person may not see keeps its posts
+        let only_site: BTreeSet<String> = [in_site.clone()].into();
+        send(&db, &in_sales, ws, sales, "joe@x.dev", &json!({"text": "pricing is final"}), "");
+        assert!(agenttools::inbox_ack(&db, &in_site, "kim@x.dev", &only_site, &[])["messages"].as_array().unwrap().is_empty());
+    }
+
+    /// Asked "anything from joe on the Corkboard?", an agent searched the
+    /// team's saved notes: nothing let it read the board. `board` does, on
+    /// request only, across the repos the reader may see.
+    #[test]
+    fn the_board_answers_a_search_across_repos_newest_first() {
+        let db = store();
+        let ws = "ws7";
+        let (sales, site) = ("github.com/acme/sales", "github.com/acme/site");
+        let (in_sales, in_site) = (format!("{ws}:{sales}"), format!("{ws}:{site}"));
+        team(&db, ws);
+        member(&db, ws, "u1", "joe@x.dev", "owner");
+        member(&db, ws, "u2", "kim@x.dev", "member");
+        send(&db, &in_sales, ws, sales, "joe@x.dev", &json!({"text": "Handoff: finish the sales page"}), "");
+        agenttools::send_agent_message(&db, &in_site, "kim@x.dev", "joe@x.dev", "the site deploys at five", "claude");
+        let long = "spec ".repeat(200);
+        for n in 0..4 {
+            agenttools::send_agent_message(&db, &in_site, "kim@x.dev", "joe@x.dev", &format!("note {n}: {long}"), "claude");
+        }
+        let both: BTreeSet<String> = [in_sales.clone(), in_site.clone()].into();
+        let found = board(&db, &both, ws, "kim@x.dev", "joe sales", 20, 0.0);
+        let rows = found["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{found}");
+        assert_eq!(rows[0]["to"], json!("everyone"));
+        assert_eq!(rows[0]["repo"], json!(sales));
+        assert_eq!(rows[0]["via"], json!("dashboard"));
+        // newest first, and cut when many match
+        let all = board(&db, &both, ws, "kim@x.dev", "", 20, 0.0);
+        let rows = all["messages"].as_array().unwrap();
+        assert_eq!(all["found"], json!(6));
+        assert!(rows[0]["message"].as_str().unwrap().starts_with("note 3"), "{all}");
+        assert!(rows[0]["cut"].as_u64().unwrap() > 0 && all["hint"].is_string());
+        // a few matches come whole
+        let one = board(&db, &both, ws, "kim@x.dev", "note 2", 20, 0.0);
+        assert!(one["messages"][0].get("cut").is_none(), "{one}");
+        // a repo the reader may not see stays out
+        let site_only: BTreeSet<String> = [in_site.clone()].into();
+        assert_eq!(board(&db, &site_only, ws, "kim@x.dev", "sales", 20, 0.0)["found"], json!(0));
     }
 
     #[test]

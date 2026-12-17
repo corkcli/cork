@@ -151,16 +151,23 @@ pub fn provenance(message: &Value) -> String {
 /// from another session, and the session's prompt hook briefs the code it
 /// names, as it does any prompt, so no facts are repeated here.
 pub fn session_text(messages: &[Value], collide: &str) -> String {
-    // a handoff is work sent to this session alone, from its user's other
-    // session: to be done, not weighed as news
-    let (handoffs, notes): (Vec<Value>, Vec<Value>) =
-        messages.iter().cloned().partition(|m| m.get("handoff").and_then(Value::as_bool) == Some(true));
+    // a handoff is work sent to this session alone: from its user's other
+    // session (or a teammate the workspace trusts with it), to be done, not
+    // weighed as news; one that waits for the user's yes is put to them
+    let flag = |m: &Value, key: &str| m.get(key).and_then(Value::as_bool) == Some(true);
+    let (handoffs, rest): (Vec<Value>, Vec<Value>) = messages.iter().cloned().partition(|m| flag(m, "handoff"));
+    let (asks, notes): (Vec<Value>, Vec<Value>) = rest.into_iter().partition(|m| flag(m, "handoff_ask"));
     let mut parts: Vec<String> = Vec::new();
     for handoff in &handoffs {
+        let whose = if text(handoff, "handoff_from") == "teammate" {
+            "It is work from a teammate this workspace lets start handoffs here"
+        } else {
+            "It is work your user wants done"
+        };
         parts.push(format!(
-            "Cork: a handoff for you [{}], from {}, {}. It is work your user wants done, sent to you alone: start on it \
-now, tell the user in one line that you picked it up, and when it is done tell the sender (`{collide} message --to {} \"...\"`), \
-then `{collide} ack {}`.{}\n{}",
+            "Cork: a handoff for you [{}], from {}, {}. {whose}, sent to you alone: start on it now, tell the user in one \
+line that you picked it up, and when it is done tell the sender (`{collide} message --to {} \"...\"`), then `{collide} ack {}`. \
+{HANDOFF_GUARD}{}\n{}",
             text(handoff, "id"),
             sender(handoff),
             age_words(handoff.get("age_s").and_then(Value::as_f64).unwrap_or(0.0)),
@@ -170,11 +177,31 @@ then `{collide} ack {}`.{}\n{}",
             text(handoff, "message").trim(),
         ));
     }
+    for ask in &asks {
+        parts.push(format!(
+            "Cork: a handoff for you [{}], from {}, {}, that waits for your user's yes: {}. Do not start it. Tell the user \
+in two lines who sent it and what it asks, and ask whether to take it on. If they say yes, do it; either way, tell the sender \
+(`{collide} message --to {} \"...\"`), then `{collide} ack {}`.{}\n{}",
+            text(ask, "id"),
+            sender(ask),
+            age_words(ask.get("age_s").and_then(Value::as_f64).unwrap_or(0.0)),
+            text(ask, "ask_reason"),
+            text(ask, "from"),
+            text(ask, "id"),
+            provenance(ask),
+            text(ask, "message").trim(),
+        ));
+    }
     if !notes.is_empty() {
         parts.push(notes_text(&notes, collide));
     }
     parts.join("\n\n")
 }
+
+/// Said with every handoff an agent starts on by itself (the twin of the
+/// server's `agenttools::HANDOFF_GUARD`).
+pub const HANDOFF_GUARD: &str = "Before anything destructive (deleting files or data, rewriting git history, tearing \
+down infrastructure, deploying to production), ask your user first.";
 
 /// Messages that are not handoffs, as one injection.
 fn notes_text(messages: &[Value], collide: &str) -> String {
@@ -595,6 +622,10 @@ pub fn run(args: &[String], env: &Env) -> i32 {
     stamp_line(&format!("listening for session {session} in {}", cfg.repo_id));
     loop {
         let open = if print { parent_pid() == parent && parent != Some(1) } else { session_open(&socket) };
+        if !open {
+            // the window closed, with or without a SessionEnd
+            crate::check::mark_ended(&session, env);
+        }
         if !open || born.elapsed() > MAX_LIFE || owner.as_ref().is_some_and(|o| !owner_alive(o)) {
             break;
         }
@@ -868,7 +899,7 @@ Reply: `/bin/collide message --to <sender> \"...\"`. Handled: `/bin/collide ack 
         let handoff = json!({"id": "h2", "from": "kevin@x.com#s2", "message": "Build it.", "age_s": 1.0, "handoff": true,
             "verified": "verified by Cork: kevin@x.com · session s2"});
         let said = session_text(&[handoff], "/bin/cork");
-        assert!(said.contains("ack h2`.\n  verified by Cork: kevin@x.com · session s2\nBuild it."), "{said}");
+        assert!(said.contains(&format!("ack h2`. {HANDOFF_GUARD}\n  verified by Cork: kevin@x.com · session s2\nBuild it.")), "{said}");
         // an older server sends neither, and nothing is added
         assert_eq!(provenance(&json!({"id": "m5"})), "");
     }
@@ -884,6 +915,24 @@ Reply: `/bin/collide message --to <sender> \"...\"`. Handled: `/bin/collide ack 
         let note = json!({"id": "m3", "from": "kevin@x.com#s1/w1", "message": "done with the CSS", "age_s": 2.0, "within_session": true});
         let said = session_text(&[note], "/bin/cork");
         assert!(said.starts_with("Cork: A message from this session's own helpers (not your user)"), "{said}");
+    }
+
+    /// A handoff that starts by itself says whose it is and to ask before
+    /// anything destructive; one that waits for the user's yes is put to
+    /// them, never started.
+    #[test]
+    fn a_trusted_handoff_starts_with_its_guard_and_one_that_waits_is_put_to_the_user() {
+        let own = json!({"id": "h1", "from": "kevin@x.com#s2", "message": "Build it.", "age_s": 5.0, "handoff": true, "handoff_from": "own"});
+        let said = session_text(&[own], "/bin/cork");
+        assert!(said.contains("work your user wants done") && said.contains(HANDOFF_GUARD), "{said}");
+        let teammate = json!({"id": "h2", "from": "bob@x.com#b1", "message": "Build it.", "age_s": 5.0, "handoff": true, "handoff_from": "teammate"});
+        let said = session_text(&[teammate], "/bin/cork");
+        assert!(said.contains("a teammate this workspace lets start handoffs here") && said.contains("start on it now"), "{said}");
+        let ask = json!({"id": "h3", "from": "bob@x.com#b1", "message": "Build it.", "age_s": 5.0, "handoff_ask": true,
+            "ask_reason": "its sender joined this workspace less than 14 days ago"});
+        let said = session_text(&[ask], "/bin/cork");
+        assert!(said.starts_with("Cork: a handoff for you [h3], from") && said.contains("waits for your user's yes: its sender joined")
+            && said.contains("Do not start it") && !said.contains("start on it now") && said.ends_with("Build it."), "{said}");
     }
 
     #[cfg(unix)]

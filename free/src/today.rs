@@ -325,6 +325,88 @@ pub fn day(store: &Store, scopes: &[String], viewer: Viewer, since: f64, at: f64
     })
 }
 
+/// A repo right now and since `since`, for the line a session's first
+/// prompt hears in place of an announcement that Cork is on: who else is at
+/// work here, and what the day brought (everyone's, not only the person's).
+/// "Edges" are the call graph's: every caller and callee of a symbol changed
+/// since `since`, each edge counted once.
+pub fn room(store: &Store, scope: &str, repo_id: &str, session: &str, idle_after_s: f64, since: f64) -> Value {
+    let roster = crate::activity::list_activity(store, scope, repo_id, idle_after_s, &BTreeSet::new());
+    let mut others: Vec<String> = Vec::new();
+    for row in roster.get("workspaces").and_then(Value::as_array).into_iter().flatten() {
+        let elsewhere = !text(row, "repo_id").is_empty() && text(row, "repo_id") != repo_id;
+        if row.get("online") != Some(&json!(true)) || elsewhere || (!session.is_empty() && text(row, "session") == session) {
+            continue;
+        }
+        let user = text(row, "user");
+        let who = user.split('@').next().unwrap_or(&user).to_string();
+        let agent = text(row, "agent").to_lowercase();
+        let tool = [("claude", "Claude Code"), ("codex", "Codex"), ("cursor", "Cursor"), ("gemini", "Gemini CLI"), ("hermes", "Hermes"), ("cork-app", "Cork app")]
+            .iter()
+            .find(|(key, _)| agent.contains(key))
+            .map(|(_, name)| *name)
+            .unwrap_or("agent");
+        others.push(format!("{who}'s {tool}"));
+    }
+    let edits = store.ledger_fields_since(scope, since, &["edit_reported"], &["path", "symbols_changed"], 20_000);
+    let mut symbols: BTreeSet<String> = BTreeSet::new();
+    for (_, _, fields) in &edits {
+        if let Ok(Value::Object(changed)) = serde_json::from_str::<Value>(&fields[1]) {
+            for symbol in changed.keys() {
+                symbols.insert(crate::graphview::node_id(&fields[0], symbol));
+            }
+        }
+    }
+    let graph = if symbols.is_empty() { None } else { Some(crate::graphview::snapshot(store, scope)) };
+    let mut edges: BTreeSet<(String, String)> = BTreeSet::new();
+    if let Some(graph) = &graph {
+        for node in &symbols {
+            for callee in graph.out.get(node).into_iter().flat_map(|out| out.keys()) {
+                edges.insert((node.clone(), callee.clone()));
+            }
+            for caller in graph.incoming.get(node).into_iter().flatten() {
+                edges.insert((caller.clone(), node.clone()));
+            }
+        }
+    }
+    let caught = store.ledger_fields_since(scope, since, &CATCH_KINDS, &["user"], 10_000).len();
+    let messages = store.ledger_fields_since(scope, since, &["agent_message"], &["user"], 10_000).len();
+
+    let name = repo_id.rsplit('/').next().unwrap_or(repo_id);
+    let here = match others.len() {
+        0 => "no other agents here now".to_string(),
+        n => {
+            let shown: Vec<String> = others.iter().take(4).cloned().collect();
+            let more = if n > 4 { format!(" and {} more", n - 4) } else { String::new() };
+            format!("{} here now ({}{more})", plural(n, "other agent", "other agents"), shown.join(", "))
+        }
+    };
+    let mut today: Vec<String> = Vec::new();
+    if !edits.is_empty() {
+        today.push(plural(edits.len(), "edit", "edits"));
+    }
+    if !symbols.is_empty() {
+        let touched = if edges.is_empty() { String::new() } else { format!(", {} touched", plural(edges.len(), "call-graph edge", "call-graph edges")) };
+        today.push(format!("{} changed{touched}", plural(symbols.len(), "symbol", "symbols")));
+    }
+    if caught > 0 {
+        today.push(format!("{} stopped", plural(caught, "collision", "collisions")));
+    }
+    if messages > 0 {
+        today.push(format!("{} between agents", plural(messages, "message", "messages")));
+    }
+    let line = if today.is_empty() {
+        format!("Cork in {name}: {here}; nothing has changed here yet today.")
+    } else {
+        format!("Cork in {name}: {here}. Today: {}.", today.join(", "))
+    };
+    json!({
+        "agents_now": others.len(), "agents": others.iter().take(8).collect::<Vec<_>>(),
+        "edits": edits.len(), "symbols": symbols.len(), "edges": edges.len(), "caught": caught, "messages": messages,
+        "line": line,
+    })
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
@@ -378,6 +460,30 @@ mod tests {
 
     fn me() -> Viewer<'static> {
         Viewer { user: "kevin@x.com", local: false }
+    }
+
+    #[test]
+    fn the_room_counts_everyones_day_in_the_repo_in_one_line() {
+        let store = db();
+        let now = crate::store::now();
+        store.ledger_append(SCOPE, "edit_reported", &json!({"user": "bob@x.com", "session": "b1", "path": "api/pay.py", "symbols_changed": {"charge": {}, "refund": {}}}), now - 600.0).unwrap();
+        store.ledger_append(SCOPE, "edit_reported", &json!({"user": "kevin@x.com", "session": "k1", "path": "api/pay.py", "symbols_changed": {"charge": {}}}), now - 300.0).unwrap();
+        store.ledger_append(SCOPE, "gate_block", &json!({"user": "kevin@x.com"}), now - 200.0).unwrap();
+        store.ledger_append(SCOPE, "agent_message", &json!({"user": "bob@x.com"}), now - 100.0).unwrap();
+        // yesterday's work is not today's
+        store.ledger_append(SCOPE, "edit_reported", &json!({"user": "bob@x.com", "path": "old.py"}), now - 2.0 * 86_400.0).unwrap();
+        let room = room(&store, SCOPE, "github.com/acme/app", "k1", 600.0, now - 86_400.0);
+        assert_eq!(
+            (room["edits"].clone(), room["symbols"].clone(), room["caught"].clone(), room["messages"].clone(), room["agents_now"].clone()),
+            (json!(2), json!(2), json!(1), json!(1), json!(0)),
+            "{room}"
+        );
+        assert_eq!(
+            room["line"],
+            json!("Cork in app: no other agents here now. Today: 2 edits, 2 symbols changed, 1 collision stopped, 1 message between agents.")
+        );
+        let quiet = super::room(&store, "w:github.com/acme/quiet", "github.com/acme/quiet", "", 600.0, now - 86_400.0);
+        assert_eq!(quiet["line"], json!("Cork in quiet: no other agents here now; nothing has changed here yet today."));
     }
 
     #[test]

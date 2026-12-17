@@ -183,8 +183,9 @@ you; don't wait on its in-flight work"),
 }
 
 /// Full display identity for agent-facing output: the caller's own nickname
-/// for a person wins, then that person's claimed username, then the email's
-/// local part. Nicknames are private to the caller.
+/// for a person wins, then the nickname that person chose, then their
+/// claimed username, then the email's local part. The caller's nicknames are
+/// private to the caller.
 fn identity_labels(store: &Store, caller: &str, users: &[String]) -> Map<String, Value> {
     let nicks = crate::access::nicknames_of(store, caller);
     let mut out = Map::new();
@@ -193,12 +194,7 @@ fn identity_labels(store: &Store, caller: &str, users: &[String]) -> Map<String,
             .kv_get("username_by_email", user)
             .map(|claim| text(&claim, "username").trim().to_string())
             .unwrap_or_default();
-        let nick = nicks
-            .get(user)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let nick = crate::access::nickname_in(store, &nicks, user);
         let fallback =
             if user.contains('@') { user.split('@').next().unwrap_or(user) } else { user };
         let who = if !nick.is_empty() {

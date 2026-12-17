@@ -134,6 +134,7 @@ npx skills add corkcli/cork
 | `free/` | The engine: the local server that keeps the map, the briefings, lint, landing and memory | [FSL-1.1-MIT](free/LICENSE.md) |
 | `protocol/` | The real-time protocol the hooks speak: spec, schema, engine, domains, a reference server and a TypeScript client | MIT |
 | `plugin/` | The Claude Code and Codex plugin | MIT |
+| `listings/` | The plugin as each plugin directory lists it, skills and MCP server with no hooks: `claude/` for Claude's, `chatgpt/` for ChatGPT's | MIT |
 | `skills/` | Cork's official agent skills | MIT |
 
 The engine's license lets you use, change and share it for anything except offering a competing product or service; each version becomes MIT two years after its release.

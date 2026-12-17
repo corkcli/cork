@@ -231,7 +231,7 @@ fn alert(resident: usize, soft: usize, after: usize, repos: usize) {
             .map(|e| e.trim().to_string())
             .filter(|e| !e.is_empty())
             .collect();
-        let host = crate::env::var("CORK_ENGINE_ID").unwrap_or_else(|_| "collide-server".into());
+        let host = crate::env::var("CORK_ENGINE_ID").unwrap_or_else(|_| "cork-server".into());
         let subject = format!("Cork server memory: {} MB, past its {} MB soft limit", resident / MB, soft / MB);
         let body = format!(
             "{host} reached {} MB of memory (soft limit {} MB). It dropped every cache it can rebuild ({repos} repo map(s)) \
@@ -241,7 +241,11 @@ The cache budget is {} MB. If this repeats, look at which repos are largest (/he
         );
         std::thread::spawn(move || {
             for address in to {
-                let _ = crate::email::send(&address, &subject, &format!("<p>{}</p>", body.replace('\n', "<br>")), &body, "");
+                let html = crate::email::layout(
+                    &crate::email::paragraph(&crate::email::escape(&body).replace('\n', "<br>"), 22),
+                    "Sent to Cork's admins (CORK_ADMIN_EMAILS) when the server passes its memory soft limit.",
+                );
+                let _ = crate::email::send(&address, &subject, &html, &body, "");
             }
         });
     }

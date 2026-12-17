@@ -220,6 +220,23 @@ pub fn state_path(session: &str, env: &Env) -> PathBuf {
     config::data_dir(env).join("check").join(format!("{tag}.json"))
 }
 
+/// The session closed (its SessionEnd, or its listener saw the window
+/// shut): another session's commit no longer waits on the work it left
+/// (sharedtree.rs). A later write of the session's, picked up again, makes
+/// it live again: the mark holds only while nothing newer was written.
+pub fn mark_ended(session: &str, env: &Env) {
+    if session.is_empty() {
+        return;
+    }
+    let path = state_path(session, env);
+    if !path.exists() {
+        return;
+    }
+    let mut state = load_state(&path);
+    state.insert("ended".into(), json!(now_s()));
+    save_json(&path, &Value::Object(state));
+}
+
 fn load_state(path: &Path) -> Map<String, Value> {
     config::load_json(path).as_object().cloned().unwrap_or_default()
 }

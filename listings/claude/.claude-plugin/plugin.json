@@ -11,8 +11,8 @@
   "supportUrl": "https://corkcli.com/support",
   "privacyPolicyUrl": "https://corkcli.com/privacy",
   "termsOfServiceUrl": "https://corkcli.com/terms",
-  "icon": "./assets/icon.png",
-  "repository": "https://github.com/corkcli/cork/tree/main/listing",
+  "icon": "./.claude-plugin/icon.png",
+  "repository": "https://github.com/corkcli/cork/tree/main/listings/claude",
   "license": "MIT",
   "keywords": [
     "multi-agent",

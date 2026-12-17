@@ -8,6 +8,8 @@
 //! dashboard's identity (Firebase ID tokens, and `test:` tokens when test
 //! auth is on) is `DashboardAuth`, further down.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use crate::store::Store;
@@ -28,6 +30,13 @@ pub const SANDBOX_TOKEN_PREFIX: &str = "csb_";
 pub const AGENT_REG_BUCKET: &str = "agent_reg";
 /// The only repos a sandbox token may name: `sandbox/<anything>`.
 pub const SANDBOX_REPO_PREFIX: &str = "sandbox/";
+/// uid -> `{uid, email, name, first_seen, last_seen}`: every person who
+/// signed in to the dashboard, workspace or not. A Firebase sign-up that
+/// never made or joined a workspace leaves no other trace on the server,
+/// so without it the admin page counted fewer people than Firebase.
+pub const ACCOUNTS_BUCKET: &str = "accounts";
+/// How often a signed-in person's `last_seen` is written, at most.
+const ACCOUNT_NOTE_S: f64 = 600.0;
 
 /// Tokens are stored hashed: a DB leak never leaks a usable credential.
 /// `pub` (not `pub(crate)`-only-by-accident) because `oauth.rs` — a sibling
@@ -54,6 +63,10 @@ pub struct Principal {
     /// why it is resolved here rather than where it is first needed.
     #[allow(dead_code)]
     pub workspaces: Vec<String>,
+    /// The repos this credential was given, per workspace, when the person
+    /// approving it left some of a workspace's repos out
+    /// ({workspace: [repo key]}). A workspace not named here: all its repos.
+    pub repos: BTreeMap<String, Vec<String>>,
     /// The numeric id of the GitHub account linked to this Firebase login
     /// (`firebase.identities["github.com"]` in the ID token), empty when the
     /// login has none or the credential is not a Firebase one. GitHub is a
@@ -70,6 +83,16 @@ pub struct Principal {
 }
 
 impl Principal {
+    /// Whether this credential may reach `repo_id` in `workspace`: every repo
+    /// there, unless the approval named which (`repos`). No repo named in
+    /// the call is not a repo it was refused.
+    pub fn may_reach(&self, workspace: &str, repo_id: &str) -> bool {
+        match self.repos.get(workspace) {
+            None => true,
+            Some(granted) => repo_id.trim().is_empty() || granted.contains(&crate::repo::repo_key(repo_id)),
+        }
+    }
+
     /// The identity written into records and shown on dashboards.
     pub fn label(&self) -> String {
         if self.email.is_empty() { self.uid.clone() } else { self.email.clone() }
@@ -102,9 +125,31 @@ pub fn principal_for_bearer(store: &Store, header: Option<&str>, now: f64) -> Op
                 items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()
             })
             .unwrap_or_default(),
+        repos: granted_repos(&record),
         // a hook / MCP credential is not a Firebase login: no GitHub link
         github_id: String::new(), email_verified: false,
     })
+}
+
+/// The repos a token record was given per workspace (`repos`, as
+/// `oauth::approve` stores them), each as a repo key; empty when the
+/// approval left every repo in.
+pub fn granted_repos(record: &Value) -> BTreeMap<String, Vec<String>> {
+    record
+        .get("repos")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .map(|(workspace, list)| {
+                    let keys = list
+                        .as_array()
+                        .map(|items| items.iter().filter_map(Value::as_str).map(crate::repo::repo_key).collect())
+                        .unwrap_or_default();
+                    (workspace.clone(), keys)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// An unclaimed anonymous agent behind a sandbox token: its own sandbox
@@ -137,6 +182,7 @@ pub fn sandbox_principal(store: &Store, header: Option<&str>, now: f64) -> Optio
         email: String::new(),
         name: "sandbox agent".to_string(),
         workspaces: vec![workspace.clone()],
+        repos: Default::default(),
         workspace,
         github_id: String::new(),
         email_verified: false,
@@ -288,11 +334,14 @@ impl DashboardAuth {
                 name: uid,
                 workspace,
                 workspaces: Vec::new(),
+                repos: Default::default(),
                 github_id: String::new(),
             });
         }
         if !self.firebase_project_id.is_empty() {
-            return self.verify_firebase(token, now);
+            let principal = self.verify_firebase(token, now)?;
+            note_account(store, &principal, now);
+            return Some(principal);
         }
         None
     }
@@ -399,10 +448,32 @@ impl DashboardAuth {
         Some(Principal {
             uid, email: text("email"), name: text("name"),
             workspace: String::new(), workspaces: Vec::new(),
+            repos: Default::default(),
             github_id: linked_github_id(&claims),
             email_verified: claims.get("email_verified").and_then(Value::as_bool).unwrap_or(false),
         })
     }
+}
+
+/// Note a signed-in person in `ACCOUNTS_BUCKET`: their first sign-in, then
+/// `last_seen` at most every ten minutes (the ephemeral tier holds the
+/// throttle), so a busy dashboard costs one write in ten minutes.
+pub fn note_account(store: &Store, principal: &Principal, now: f64) {
+    let throttle = format!("acct_seen:{}", principal.uid);
+    if principal.uid.is_empty() || store.eph_get(&throttle).is_some() {
+        return;
+    }
+    let _ = store.eph_set(&throttle, &serde_json::json!({"at": now}), Some(ACCOUNT_NOTE_S));
+    let mut record = store.kv_get(ACCOUNTS_BUCKET, &principal.uid).unwrap_or_else(|| serde_json::json!({"first_seen": now}));
+    record["uid"] = serde_json::json!(principal.uid);
+    if !principal.email.is_empty() {
+        record["email"] = serde_json::json!(principal.email);
+    }
+    if !principal.name.is_empty() {
+        record["name"] = serde_json::json!(principal.name);
+    }
+    record["last_seen"] = serde_json::json!(now);
+    let _ = store.kv_put(ACCOUNTS_BUCKET, &principal.uid, &record, now);
 }
 
 /// The GitHub account linked to a Firebase login, from the verified ID

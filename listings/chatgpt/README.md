@@ -1,6 +1,6 @@
-# Cork for the Claude plugin directory
+# Cork for ChatGPT and Codex
 
-The Cork plugin as the Claude plugin directory lists it: Cork's skills and its
+The Cork plugin as OpenAI's plugin directory lists it: Cork's skills and its
 remote MCP server (`https://mcp.corkcli.com`). It runs nothing on your
 computer by itself.
 
@@ -16,8 +16,8 @@ and hands each agent what the others already learned.
 - The **MCP server** looks up any symbol, its blast radius and the team's
   notes; it asks you to sign in the first time an agent uses it.
 
-The full plugin, which sets the hooks up by itself, is in `plugin/`:
-`/plugin marketplace add corkcli/cork`, then `/plugin install cork@cork`.
+In Codex, the full plugin is in the repository's `plugin/` folder:
+`codex plugin marketplace add corkcli/cork`, then `codex plugin add cork@cork`.
 
-Website: https://corkcli.com · Docs: https://corkcli.com/docs/claude-code ·
+Website: https://corkcli.com · Docs: https://corkcli.com/docs/codex ·
 Privacy: https://corkcli.com/privacy

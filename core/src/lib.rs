@@ -10,5 +10,6 @@ pub mod engine;
 pub mod graph;
 pub mod langs;
 pub mod local;
+pub mod pricing;
 pub mod privacy;
 pub mod tokens;

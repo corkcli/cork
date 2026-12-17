@@ -666,9 +666,10 @@ pub fn list_activity(
 /// because a nickname alone is ambiguous across workspaces — "Robbie" is only
 /// meaningful to whoever chose it.
 ///
-/// Nicknames are private to the caller: they are that person's names for
-/// other people, not a shared directory, so they are keyed by caller and
-/// never leak between them.
+/// The caller's nicknames are private to them: they are that person's names
+/// for other people, not a shared directory, so they are keyed by caller and
+/// never leak between them. Without one, the nickname a person chose for
+/// everyone stands in its place.
 pub fn identity_labels(
     store: &Store, caller: &str, users: &BTreeSet<String>,
 ) -> BTreeMap<String, Value> {
@@ -679,12 +680,7 @@ pub fn identity_labels(
             .kv_get("username_by_email", user)
             .map(|claim| text(&claim, "username").trim().to_string())
             .unwrap_or_default();
-        let nick = nicknames
-            .get(user)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let nick = crate::access::nickname_in(store, &nicknames, user);
         let who = if !nick.is_empty() {
             nick.clone()
         } else if !username.is_empty() {
@@ -1081,6 +1077,28 @@ mod identity_ported_tests {
         let names = crate::access::display_names(&store, "alice@example.com", &["alice@example.com".to_string()]);
         assert_eq!(names, vec!["alice".to_string()]);
         assert!(crate::access::nicknames_of(&store, "alice@example.com").get("Alice@Example.com").is_none());
+    }
+
+    /// The nickname a person chose for everyone names them wherever a
+    /// reader keeps none of their own: to agents, in notices and in the
+    /// gate's decisions. A reader's private nickname still wins, for that
+    /// reader alone.
+    #[test]
+    fn a_chosen_nickname_names_you_unless_the_reader_keeps_one() {
+        let store = Store::open(std::path::Path::new(":memory:")).expect("in-memory store");
+        store.kv_put("username_by_email", "bob@example.com", &json!({"username": "bob"}), 0.0).unwrap();
+        store.kv_put(crate::access::NICKNAME_BY_EMAIL, "bob@example.com", &json!({"nickname": "Bob Ross"}), 0.0).unwrap();
+        store.kv_put("nicknames", "alice@example.com", &json!({"bob@example.com": "Robbie"}), 0.0).unwrap();
+        let users: BTreeSet<String> = ["bob@example.com"].into_iter().map(String::from).collect();
+        let carol = identity_labels(&store, "carol@example.com", &users);
+        assert_eq!(carol["bob@example.com"]["who"], "Bob Ross");
+        assert_eq!(carol["bob@example.com"]["label"], "Bob Ross (@bob, bob@example.com)");
+        assert_eq!(identity_labels(&store, "alice@example.com", &users)["bob@example.com"]["who"], "Robbie");
+        assert_eq!(identity_labels(&store, "bob@example.com", &users)["bob@example.com"]["who"], "Bob Ross");
+        let bob = ["bob@example.com".to_string()];
+        assert_eq!(crate::access::display_names(&store, "carol@example.com", &bob), vec!["Bob Ross".to_string()]);
+        assert_eq!(crate::decisions::who(&store, "carol@example.com", "bob@example.com"), "Bob Ross");
+        assert_eq!(crate::decisions::who(&store, "alice@example.com", "bob@example.com"), "Robbie");
     }
 }
 

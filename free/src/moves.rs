@@ -551,6 +551,35 @@ pub fn moves_sentence(moves: &[Value]) -> Option<String> {
     ))
 }
 
+/// How a repo's id changed, the way people say it: a move to another owner
+/// ("cork-cloud moved from lithometric to corkcli", what renaming or
+/// transferring an org looks like from a checkout), a new name
+/// ("collide-cloud was renamed cork-cloud"), or both ("lithometric/collide
+/// is now corkcli/cork"). Owners compare without case, as GitHub's do.
+pub fn rename_phrase(from: &str, to: &str) -> String {
+    fn parts(id: &str) -> Option<(String, String, String)> {
+        let base = id.split('#').next().unwrap_or(id).trim().trim_end_matches('/').trim_end_matches(".git");
+        let mut pieces: Vec<&str> = base.split('/').collect();
+        if pieces.len() < 3 {
+            return None;
+        }
+        let name = pieces.pop()?.to_string();
+        let host = pieces.remove(0).to_lowercase();
+        Some((host, pieces.join("/"), name))
+    }
+    let (Some((from_host, from_owner, from_name)), Some((to_host, to_owner, to_name))) = (parts(from), parts(to)) else {
+        return format!("{} is now {}", from.trim(), to.trim());
+    };
+    if from_host != to_host {
+        return format!("{} is now {}", from.trim(), to.trim());
+    }
+    match (from_owner.eq_ignore_ascii_case(&to_owner), from_name == to_name) {
+        (false, true) => format!("{to_name} moved from {from_owner} to {to_owner}"),
+        (true, false) => format!("{from_name} was renamed {to_name}"),
+        _ => format!("{from_owner}/{from_name} is now {to_owner}/{to_name}"),
+    }
+}
+
 /// The session-start briefing's lines about renames: each person is told
 /// once, for a week after Cork learned of it.
 pub fn brief_lines(store: &Store, aliases: &Aliases, workspace_id: &str, scope: &str, user: &str) -> Vec<String> {
@@ -564,7 +593,10 @@ pub fn brief_lines(store: &Store, aliases: &Aliases, workspace_id: &str, scope: 
         let (from, to) = (text(&rename, "from"), text(&rename, "to"));
         let said = format!("renamesaid:{scope}:{user}:{}:{}", repo_key(&to), text(&rename, "state"));
         let line = match text(&rename, "state").as_str() {
-            "applied" => format!("Cork: this repo was renamed {from} to {to}; its history, notes and decisions carried over to the new name."),
+            "applied" => format!(
+                "Cork: {} ({from} is now {to}); its history, notes and decisions carried over to the new name.",
+                rename_phrase(&from, &to),
+            ),
             "pending" => format!(
                 "Cork: this checkout's origin changed from {from} to {to}, which already has history of its own here, so Cork \
 kept the two apart. The workspace owner can carry {from}'s history over from the repo's Overview on the dashboard."
@@ -783,6 +815,19 @@ mod tests {
         (store, aliases)
     }
 
+    #[test]
+    fn a_rename_is_said_the_way_people_say_it() {
+        // a new owner (an org renamed, or the repo transferred): the owner moved
+        assert_eq!(rename_phrase("github.com/lithometric/cork-cloud", "github.com/corkcli/cork-cloud"), "cork-cloud moved from lithometric to corkcli");
+        assert_eq!(rename_phrase("github.com/lithometric/collide-cloud", "github.com/lithometric/cork-cloud"), "collide-cloud was renamed cork-cloud");
+        assert_eq!(rename_phrase("github.com/lithometric/collide", "github.com/corkcli/cork"), "lithometric/collide is now corkcli/cork");
+        // owners compare without case; a branch suffix is not part of the name
+        assert_eq!(rename_phrase("github.com/Acme/app#main", "github.com/acme/app-v2#main"), "app was renamed app-v2");
+        // another host, or an id with no owner: both ids, whole
+        assert_eq!(rename_phrase("github.com/a/b", "gitlab.com/a/b"), "github.com/a/b is now gitlab.com/a/b");
+        assert_eq!(rename_phrase("local-folder", "github.com/a/b"), "local-folder is now github.com/a/b");
+    }
+
     const OLD: &str = "github.com/lithometric/collide-cloud";
     const NEW: &str = "github.com/lithometric/cork-cloud";
 
@@ -799,7 +844,7 @@ mod tests {
         let scope = aliases.scope_for("ws1", NEW);
         let first = brief_lines(&store, &aliases, "ws1", &scope, "alice");
         assert_eq!(first.len(), 1, "{first:?}");
-        assert!(first[0].contains("renamed github.com/lithometric/collide-cloud to github.com/lithometric/cork-cloud"), "{first:?}");
+        assert!(first[0].contains("collide-cloud was renamed cork-cloud (github.com/lithometric/collide-cloud is now github.com/lithometric/cork-cloud)"), "{first:?}");
         assert!(brief_lines(&store, &aliases, "ws1", &scope, "alice").is_empty());
         assert_eq!(brief_lines(&store, &aliases, "ws1", &scope, "bob").len(), 1, "once per person");
 

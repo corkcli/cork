@@ -517,6 +517,14 @@ pub fn note_pending(store: &Store, uid: &str, repo_id: &str, workspace_id: &str,
     }
     let key = format!("{uid}:{}", repo_key(repo_id));
     let now = crate::store::now();
+    // "Not now" holds for a day, however busy the agents still are there;
+    // only after it does the next call bring the repo back
+    if let Some(snoozed) = store.kv_get(PENDING_SNOOZED_BUCKET, &key) {
+        if snoozed.get("until").and_then(Value::as_f64).unwrap_or(0.0) > now {
+            return;
+        }
+        let _ = store.kv_delete(PENDING_SNOOZED_BUCKET, &key);
+    }
     let existing = store.kv_get(PENDING_BUCKET, &key);
     // every refused call lands here (bind_scope): one write a minute per
     // repo is enough to say an agent is still in it
@@ -550,6 +558,11 @@ pub fn pending_for(store: &Store, uid: &str) -> Vec<Value> {
 }
 
 const PENDING_IGNORED_BUCKET: &str = "pending_repo_ignored";
+const PENDING_SNOOZED_BUCKET: &str = "pending_repo_snoozed";
+/// How long "Not now" keeps a found repo quiet. Its agents are usually
+/// still at work there, and every one of their calls would otherwise bring
+/// it straight back.
+pub const PENDING_SNOOZE_S: f64 = 86_400.0;
 
 /// Tools that install themselves as a git checkout of their own repo
 /// (Homebrew in /opt/homebrew, nvm in ~/.nvm, oh-my-zsh, pyenv, ...): an
@@ -574,6 +587,17 @@ pub fn is_tool_checkout(repo_id: &str) -> bool {
 pub fn ignore_pending(store: &Store, uid: &str, repo_id: &str) {
     let key = format!("{uid}:{}", repo_key(repo_id.trim()));
     let _ = store.kv_put(PENDING_IGNORED_BUCKET, &key, &json!({"repo_id": repo_id.trim(), "ts": crate::store::now()}), crate::store::now());
+    clear_pending(store, uid, repo_id);
+}
+
+/// "Not now": the repo stops waiting for a day ([`PENDING_SNOOZE_S`]);
+/// after that, the next agent working in it brings it back.
+pub fn snooze_pending(store: &Store, uid: &str, repo_id: &str) {
+    let key = format!("{uid}:{}", repo_key(repo_id.trim()));
+    let stamp = crate::store::now();
+    let _ = store.kv_put(
+        PENDING_SNOOZED_BUCKET, &key, &json!({"repo_id": repo_id.trim(), "until": stamp + PENDING_SNOOZE_S}), stamp,
+    );
     clear_pending(store, uid, repo_id);
 }
 
@@ -1379,5 +1403,27 @@ mod hook_repo_tests {
         assert_eq!(hook_repos(&store, "u1").len(), 1);
         note_hook_repo(&store, "u1", "github.com/acme/web");
         assert_eq!(hook_repos(&store, "u1").len(), 2);
+    }
+
+    #[test]
+    fn not_now_holds_for_a_day_while_the_agents_keep_working_there() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let repo = "github.com/acme/busy";
+        note_pending(&store, "u1", repo, "ws", "");
+        assert_eq!(pending_for(&store, "u1").len(), 1);
+        snooze_pending(&store, "u1", repo);
+        // the agent's very next call, and every one after it for a day
+        note_pending(&store, "u1", repo, "ws", "");
+        note_pending(&store, "u1", repo, "ws", "");
+        assert!(pending_for(&store, "u1").is_empty());
+        // someone else's "not now" is theirs alone
+        note_pending(&store, "u2", repo, "ws", "");
+        assert_eq!(pending_for(&store, "u2").len(), 1);
+        // a day later, the next call brings it back
+        let key = format!("u1:{}", repo_key(repo));
+        store.kv_put(PENDING_SNOOZED_BUCKET, &key, &json!({"repo_id": repo, "until": crate::store::now() - 1.0}), 0.0).unwrap();
+        note_pending(&store, "u1", repo, "ws", "");
+        assert_eq!(pending_for(&store, "u1").len(), 1);
+        assert!(store.kv_get(PENDING_SNOOZED_BUCKET, &key).is_none(), "the spent snooze is gone");
     }
 }

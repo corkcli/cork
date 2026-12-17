@@ -36,6 +36,6 @@ pub fn take_for_session(_store: &Store, _uid: &str, _session: &str) -> Vec<Value
     Vec::new()
 }
 
-pub fn agent_send_live(_app: &crate::App, _uid: &str, _session: &str, _agent: &str, _args: &Value) -> Value {
+pub fn agent_send_live(_app: &crate::App, _uid: &str, _session: &str, _agent: &str, _bound: &str, _args: &Value) -> Value {
     json!({"ok": false, "error": NEED_ACCOUNT})
 }

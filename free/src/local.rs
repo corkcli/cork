@@ -874,6 +874,12 @@ pub fn handoff_from(
             follow_handoff(store, scope, &text_of(&sent, "message_id"), &signed, message);
             sent["sent_to"] = json!([to]);
             sent["handoff"] = json!(true);
+            // the sender hears that it waits, and why, rather than that it started
+            let why = text_of(&sent, "waits_for_yes");
+            if !why.is_empty() {
+                let person = to.split('#').next().unwrap_or(&to).to_string();
+                sent["note"] = json!(format!("it waits for {person}'s yes before their agent starts on it: {why}"));
+            }
         }
         return sent;
     }
@@ -918,6 +924,23 @@ pub fn take_handoffs(store: &Store, scope: &str, user: &str, session: &str) -> V
         }
         let _ = store.kv_delete(HANDOFF_BUCKET, &key);
         let taker = if active() { user.to_string() } else { session_inbox(user, session) };
+        // work that destroys something waits for the person's yes, even from
+        // their own session: it goes to the new session as a message, which
+        // every hook version puts to the person rather than starting on
+        if let Some(what) = crate::handofftrust::destructive(record.get("message").and_then(Value::as_str).unwrap_or("")) {
+            let id = record.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            let mut ask = record.clone();
+            if let Some(fields) = ask.as_object_mut() {
+                fields.remove("handoff");
+            }
+            ask["to"] = json!(taker);
+            ask["handoff_ask"] = json!(true);
+            ask["ask_reason"] = json!(format!("it asks to {what}, which always needs a person's yes"));
+            let _ = store.kv_put("inbox", &format!("{scope}:{taker}:{id}"), &ask, at);
+            crate::push::arrived();
+            handoff_taken(store, &id, &taker);
+            continue;
+        }
         handoff_taken(store, record.get("id").and_then(Value::as_str).unwrap_or(""), &taker);
         record["age_s"] = json!((at - sent).max(0.0));
         // who sent it, as Cork authenticated it

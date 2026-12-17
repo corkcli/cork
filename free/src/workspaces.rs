@@ -108,6 +108,8 @@ pub struct InviteOptions {
     pub repos: RepoScope,
     pub email: String,
     pub github_login: String,
+    /// the skill a share link invites to (skills.rs): the join page opens on it
+    pub skill: String,
 }
 
 /// A seat-limit lookup: workspace id -> the cap, or `None` for unlimited.
@@ -132,6 +134,7 @@ impl Default for InviteOptions {
             repos: RepoScope::All,
             email: String::new(),
             github_login: String::new(),
+            skill: String::new(),
         }
     }
 }
@@ -488,6 +491,7 @@ pub fn create_invite(store: &Store, workspace_id: &str, principal: &Principal, o
         "repos": repo_scope_to_value(&repos),
         "email": opts.email.trim().to_lowercase(),
         "github_login": opts.github_login.trim().to_lowercase(),
+        "skill": opts.skill,
     });
     let _ = store.kv_put("invite", &code, &invite, now_ts);
     crate::analytics::capture(

@@ -255,7 +255,7 @@ fn claude_effort(entry: &Value) -> String {
 /// mode's setting (null when the person left the default, and the default
 /// lives in a config Codex may override, so it stays unknown), else an
 /// older rollout's `effort` or `reasoning_effort`.
-fn codex_effort(payload: &Value) -> String {
+pub(crate) fn codex_effort(payload: &Value) -> String {
     let mode = payload.get("collaboration_mode").and_then(|m| m.get("settings")).and_then(|s| s.get("reasoning_effort"));
     [mode, payload.get("effort"), payload.get("reasoning_effort")]
         .into_iter()
@@ -605,7 +605,7 @@ fn prompt_over(prompt: i64) -> i64 {
 
 /// One message's usage: (id, model, its effort and ultracode, how it was
 /// served, [input, output, cache_read, cache_creation, cache_creation_1h]).
-type Message = (String, String, Mode, Serving, [i64; 5]);
+pub(crate) type Message = (String, String, Mode, Serving, [i64; 5]);
 
 /// A message id a bill counted, and the counts it counted (None: a marker
 /// written before hooks v79, which kept ids only).
@@ -613,7 +613,7 @@ pub type Seen = (String, Option<[i64; 5]>);
 
 /// A Claude Code assistant line's message, or None; `ultra` is where the
 /// transcript stood when it was written.
-fn claude_message(entry: &Value, ultra: Ultra) -> Option<Message> {
+pub(crate) fn claude_message(entry: &Value, ultra: Ultra) -> Option<Message> {
     if entry.get("type").and_then(Value::as_str) != Some("assistant") {
         return None;
     }
@@ -647,7 +647,7 @@ fn claude_message(entry: &Value, ultra: Ultra) -> Option<Message> {
 /// is the difference. Reasoning tokens are inside `output_tokens` already
 /// (`total_tokens` = input + output in every rollout read), so they are
 /// never added on top.
-fn codex_message(entry: &Value, model: &str, effort: &str) -> Option<(bool, Message)> {
+pub(crate) fn codex_message(entry: &Value, model: &str, effort: &str) -> Option<(bool, Message)> {
     let payload = entry.get("payload")?;
     let (record, usage, id) = match (entry.get("type").and_then(Value::as_str), payload.get("type").and_then(Value::as_str)) {
         (Some("token_usage_record"), _) => (

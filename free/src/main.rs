@@ -145,9 +145,15 @@ mod github_app;
 mod github_app;
 #[cfg(feature = "cloud")]
 mod prchecks;
+// the pushes the GitHub App hears, for the push summary email (paid plans)
+#[cfg(feature = "cloud")]
+mod pushes;
 mod agenttools;
 mod headsup;
 #[cfg(feature = "cloud")]
+mod dashmsg;
+#[cfg(not(feature = "cloud"))]
+#[path = "free/dashmsg.rs"]
 mod dashmsg;
 #[cfg(feature = "cloud")]
 mod hubs;
@@ -233,6 +239,7 @@ mod brief;
 mod brieflearn;
 mod briefstat;
 mod handoff;
+mod handofftrust;
 mod trail;
 mod check;
 mod flaky;
@@ -264,6 +271,8 @@ mod sharing;
 #[path = "free/sharing.rs"]
 mod sharing;
 mod recipes;
+// the SKILL.md folders a server shares with its agents
+mod skills;
 mod briefing;
 mod codegraph;
 mod graphview;
@@ -301,6 +310,8 @@ mod presence;
 mod clash;
 mod privacy;
 mod protocol_ws;
+// the app's live room: presence, agents' streams, messages between agents
+mod live;
 mod membudget;
 mod push;
 mod rename;
@@ -536,6 +547,23 @@ pub(crate) fn authorize_full(
         }
         return Err(Json(body));
     }
+    // the repos this connection was approved for, where the person left some
+    // of this workspace's out: any other is refused, as a member's own repo
+    // scope is above, and the agent is told how to add it
+    if !principal.may_reach(&workspace, &repo_id) {
+        let mut body = open.clone();
+        if let Some(map) = body.as_object_mut() {
+            map.insert("access_denied".into(), json!(true));
+            map.insert(
+                "reason".into(),
+                json!(format!(
+                    "This connection was approved without {}. To give it this repo, connect the agent to Cork again and leave the repo ticked.",
+                    crate::repo::repo_key(&repo_id)
+                )),
+            );
+        }
+        return Err(Json(body));
+    }
     // over the plan's rate: the endpoint's fail-open answer, never a block.
     // A session's bill is exempt: it is a record of what was already spent,
     // not a question, and it is sent once at a turn's end. Study 9: 24
@@ -727,6 +755,7 @@ async fn health(State(app): State<Arc<App>>) -> axum::response::Response {
     memory["store_caches_mb"] = json!(app.store.cache_bytes() / (1024 * 1024));
     body["memory"] = memory;
     body["protocol"] = app.protocol.health();
+    body["live"] = live::rooms().health();
     if let Some(state) = crate::embed::health() {
         body["embeddings"] = state;
     }
@@ -3077,6 +3106,16 @@ async fn today_endpoint(
     let scopes = app.store.list_scopes(&format!("{}:", caller.workspace));
     let viewer = crate::today::Viewer { user: &caller.user_id, local: local::active() };
     let mut answer = crate::today::day(&app.store, &scopes, viewer, since, at);
+    // a session's repo, right now and today: the line its first prompt hears
+    let repo_id = text(&body, "repo_id");
+    if !repo_id.is_empty() {
+        let scope = app.aliases.scope_for(&caller.workspace, &repo_id);
+        let allowed = local::active()
+            || access::has_repo_access(auth::member(&app.store, &caller.workspace, &caller.uid).as_ref(), &repo_id);
+        if allowed && scopes.contains(&scope) {
+            answer["room"] = crate::today::room(&app.store, &scope, &repo_id, &text(&body, "session"), app.idle_after_s, since);
+        }
+    }
     answer["ok"] = json!(true);
     Json(answer)
 }
@@ -3630,6 +3669,7 @@ pub(crate) fn build_router(app: &Arc<App>) -> Router {
         .merge(routes_account::router())
         .merge(hubs::router())
         .merge(channels::router())
+        .merge(skills::router())
         // email settings, unsubscribe and approve links, the dry run's outbox
         .merge(notify::router())
         // unread counts for the dashboard's switchers
@@ -3638,6 +3678,8 @@ pub(crate) fn build_router(app: &Arc<App>) -> Router {
         .merge(status::router())
         // the real-time protocol: its WebSocket and the dashboard's read
         .merge(protocol_ws::router())
+        // Cork's app: who is where and what every agent is doing, live
+        .merge(live::router())
         // the MCP manifest and server card, served from the tool table
         .merge(restapi::router())
         // axum caps request bodies at 2MB by default, which would reject an

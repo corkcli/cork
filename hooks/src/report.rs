@@ -20,7 +20,7 @@ use crate::http;
 use crate::shell;
 use crate::transcript;
 
-pub const HOOK_VERSION: u32 = 114; // must match blocks.HOOK_ARTIFACT_VERSION
+pub const HOOK_VERSION: u32 = 118; // must match blocks.HOOK_ARTIFACT_VERSION
 pub const TOTAL_BUDGET: Duration = Duration::from_millis(500);
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 
@@ -1189,6 +1189,8 @@ const GIT_STATE_BUDGET: Duration = Duration::from_millis(200);
 /// Stop did not bill rides along. Then the briefing tally's last report for
 /// the session.
 fn run_session_end(hook_input: &Value, env: &Env, started: Instant) -> i32 {
+    // its uncommitted work no longer holds another session's commit
+    crate::check::mark_ended(&text(hook_input, "session_id"), env);
     let cwd = {
         let from_input = text(hook_input, "cwd");
         if from_input.is_empty() {
@@ -1739,6 +1741,9 @@ fn run_session_start(hook_input: &Value, env: &Env) -> i32 {
         crate::selfupdate::spawn_if_due(&crate::machine::update_server(env), env);
         // a program that updated itself brings its hook list up to date too
         crate::machine::refresh_settings(env);
+        // the skills this person's servers share, into each tool's own
+        // skills folder, in the background
+        crate::skills::spawn_sync_if_due(env);
     }
     let cwd = {
         let from_input = text(hook_input, "cwd");
@@ -1762,7 +1767,6 @@ fn run_session_start(hook_input: &Value, env: &Env) -> i32 {
     let mut said: Vec<String> = moved.into_iter().collect();
     // the free version: the other agents are on this machine, and the way
     // to reach them is a command (the MCP tools may not be connected)
-    crate::machine::mark_welcomed(&text(hook_input, "session_id"), env);
     if cfg.machine_local && !RESUME_SOURCES.contains(&text(hook_input, "source").as_str()) {
         said.push(crate::machine::free_note(env));
     }
@@ -1866,9 +1870,10 @@ fn run_session_start(hook_input: &Value, env: &Env) -> i32 {
         crate::pings::took_handoff(env, &root, &session, &from, &text(handoff, "message"));
         said.push(format!(
             "Cork: a handoff waited for this session, from {from} ({}): it is your to-do now. Start on it, tell the user \
-in one line that you picked it up, and when it is done tell the sender: `{} --to {from} \"...\"`.{}\n{}",
+in one line that you picked it up, and when it is done tell the sender: `{} --to {from} \"...\"`. {}{}\n{}",
             crate::listen::age_words(handoff.get("age_s").and_then(Value::as_f64).unwrap_or(0.0)),
             crate::machine::own_command(env, "message"),
+            crate::listen::HANDOFF_GUARD,
             // who Cork says sent it, which its own words cannot change
             crate::listen::provenance(handoff),
             text(handoff, "message").trim(),
@@ -2066,8 +2071,8 @@ fn run_event(stdin_data: &str, env: &Env) -> i32 {
         // a signed-in machine still local moves over at the next prompt, not
         // only at the next session
         let moved = crate::machine::plan_check(env);
-        // a session already open when Cork was installed hears it now, once
-        let notes: Vec<String> = moved.into_iter().chain(crate::machine::welcome_once(&hook_input, env)).collect();
+        // a session's first prompt hears where its repo stands, once
+        let notes: Vec<String> = moved.into_iter().chain(crate::machine::status_once(&hook_input, env)).collect();
         let moved = (!notes.is_empty()).then(|| notes.join("\n\n"));
         let code = crate::prompt::run_user_prompt(&hook_input, env);
         // plain text joins the briefing; a JSON harness gets one object per

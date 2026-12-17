@@ -12,7 +12,13 @@
 //!   when, pushed or only in their copy, what Cork did and why, whether the
 //!   two sides were the same code, and how it ended (`block_outcome`);
 //! - the **Collisions list**: those rows grouped into bursts, one write's
-//!   46 refused symbols one row ("46 symbols in 4 files");
+//!   46 refused symbols one row ("46 symbols in 4 files"), each side with
+//!   its **goal** (the intent its session declared last, else the
+//!   session's title: what it set out to do, so the page can say where
+//!   each was taking the code and why they met), and the **deviations**
+//!   beside them: writes that went past a standing decision. All of it is
+//!   read from the ledger when the page asks; agents are told nothing more,
+//!   so it costs them no tokens;
 //! - a **change** (`edit_reported`): each symbol added, changed or removed,
 //!   where it sits now and its lines in and out where Cork knows them, and
 //!   plainly what Cork does not know (a file's first report has no lines).
@@ -175,7 +181,7 @@ pub struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     pub fn new(store: &'a Store, scope: &'a str, repo_id: &'a str, reader: &'a str, since: f64) -> Ctx<'a> {
-        let rows = store.ledger_since_kinds(scope, since, &["edit_reported", "op_promoted", "block_outcome"]);
+        let rows = store.ledger_since_kinds(scope, since, &["edit_reported", "op_promoted", "block_outcome", "intent_declared"]);
         Ctx { store, scope, repo_id, reader, labels: BTreeMap::new(), agents: BTreeMap::new(), rows }
     }
 
@@ -219,6 +225,23 @@ impl<'a> Ctx<'a> {
         }
         let (tool, title) = self.agents[&key].clone();
         Who { user: user.to_string(), session: session.to_string(), label: self.label(user), tool, title }
+    }
+
+    /// What an agent set out to do at `at`: its session's newest declared
+    /// intent from the day before, else the session's title.
+    fn goal(&mut self, user: &str, session: &str, at: f64) -> String {
+        let declared = self
+            .rows
+            .iter()
+            .rev()
+            .filter(|r| r.kind == "intent_declared" && r.ts <= at + 5.0 && at - r.ts < THEIR_EDIT_S)
+            .filter(|r| text(&r.payload, "owner") == user && (session.is_empty() || text(&r.payload, "session") == session))
+            .map(|r| {
+                let summary = text(&r.payload, "summary");
+                if summary.is_empty() { text(&r.payload, "ref") } else { summary }
+            })
+            .find(|said| !said.is_empty());
+        declared.unwrap_or_else(|| self.who(user, session).title)
     }
 
     /// A GitHub link for a commit, when the repo is on GitHub.
@@ -293,11 +316,18 @@ fn outcome_words(state: &str, by: &str, path: &str, their: &str) -> String {
 /// One collision explained, from its ledger row: an `op_conflict` or a
 /// `gate_block`. None for any other row.
 pub fn collision(ctx: &mut Ctx, row: &LedgerRow) -> Option<Value> {
-    match row.kind.as_str() {
-        "op_conflict" => Some(protocol_collision(ctx, row)),
-        "gate_block" => Some(gate_block(ctx, row)),
-        _ => None,
+    let mut value = match row.kind.as_str() {
+        "op_conflict" => protocol_collision(ctx, row),
+        "gate_block" => gate_block(ctx, row),
+        _ => return None,
+    };
+    for side in ["this", "theirs"] {
+        let (user, session) = (text(&value[side], "user"), text(&value[side], "session"));
+        if !user.is_empty() && value[side].is_object() {
+            value[side]["goal"] = json!(ctx.goal(&user, &session, row.ts));
+        }
     }
+    Some(value)
 }
 
 fn protocol_collision(ctx: &mut Ctx, row: &LedgerRow) -> Value {
@@ -536,7 +566,29 @@ pub fn collisions(store: &Store, scope: &str, repo_id: &str, reader: &str, since
     let mut out: Vec<Value> = groups.into_iter().map(group_value).collect();
     out.sort_by(|a, b| num(b, "ts").partial_cmp(&num(a, "ts")).unwrap_or(std::cmp::Ordering::Equal));
     out.truncate(MAX_GROUPS);
-    json!({"groups": out, "total": total, "since": since})
+    let deviations = deviations(&mut ctx, since);
+    json!({"groups": out, "total": total, "since": since, "deviations": deviations})
+}
+
+/// Writes that went past a standing decision since `since`, newest first:
+/// who, what they set out to do, the file, and the decision in its words.
+fn deviations(ctx: &mut Ctx, since: f64) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for row in ctx.store.ledger_since_kinds(ctx.scope, since, &["decision_retried"]).into_iter().rev().take(MAX_GROUPS) {
+        let (user, session) = (text(&row.payload, "user"), text(&row.payload, "session"));
+        let decision_id = text(&row.payload, "decision_id");
+        let decision = ctx.store.kv_get("memory", &format!("{}:{decision_id}", ctx.scope)).unwrap_or(Value::Null);
+        let who = ctx.who(&user, &session);
+        let mut agent = who.value();
+        agent["goal"] = json!(ctx.goal(&user, &session, row.ts));
+        out.push(json!({
+            "seq": row.seq, "ts": row.ts, "path": text(&row.payload, "path"), "this": agent,
+            // `fact`, so a viewer's answer drops it like every decision's words
+            "fact": text(&decision, "fact"), "decided_by": ctx.label(&text(&decision, "owner")),
+            "headline": format!("{} went past a standing decision on {}", who.named(), basename(&text(&row.payload, "path"))),
+        }));
+    }
+    out
 }
 
 /// A burst as one row: its headline names what all its items share.
@@ -818,6 +870,31 @@ mod tests {
         assert_eq!(said[3], "The two sides were different code.");
         assert_eq!(said[4], "It read collisions.ts again and wrote it with kevin's change in it.");
         assert_eq!(out["outcome"]["state"], "adapted");
+    }
+
+    #[test]
+    fn each_side_says_what_it_set_out_to_do_and_a_write_past_a_decision_is_a_deviation() {
+        let db = store();
+        agent(&db, "maya@x.io", "m1", "Paging");
+        agent(&db, "kevin@x.io", "s1", "Channels");
+        let t = now() - 300.0;
+        db.ledger_append(SCOPE, "intent_declared", &json!({"owner": "kevin@x.io", "session": "s1", "summary": "Unread counts per channel",
+            "paths": ["api/collisions.ts"]}), t - 600.0).unwrap();
+        // an intent of another session is not this one's
+        db.ledger_append(SCOPE, "intent_declared", &json!({"owner": "maya@x.io", "session": "m9", "summary": "Something else"}), t - 60.0).unwrap();
+        conflict(&db, t, "maya@x.io", "m1", "op-7", "listCollisions", "api/collisions.ts", "s1", json!({"kind": "modify_body", "identical": false}));
+        db.kv_put("memory", &format!("{SCOPE}:d1"), &json!({"id": "d1", "kind": "decision", "fact": "Keep collisions read-only", "owner": "kevin@x.io"}), t).unwrap();
+        db.ledger_append(SCOPE, "decision_retried", &json!({"user": "maya@x.io", "session": "m1", "decision_id": "d1", "path": "api/collisions.ts"}), t + 30.0).unwrap();
+        let out = collisions(&db, SCOPE, REPO, "kevin@x.io", t - 3600.0);
+        let group = &out["groups"][0];
+        assert_eq!(group["theirs"]["goal"], json!("Unread counts per channel"), "their declared intent");
+        assert_eq!(group["this"]["goal"], json!("Paging"), "no intent of its own: the session's title");
+        let deviation = &out["deviations"][0];
+        assert_eq!((deviation["fact"].clone(), deviation["decided_by"].clone(), deviation["path"].clone()), (json!("Keep collisions read-only"), json!("kevin"), json!("api/collisions.ts")));
+        assert_eq!(deviation["headline"], json!("maya's Claude Code (session \"Paging\") went past a standing decision on collisions.ts"));
+        let mut shown = out.clone();
+        crate::access::redact_for_viewer(&mut shown);
+        assert!(shown["deviations"][0].get("fact").is_none(), "a viewer does not read the decision's words");
     }
 
     #[test]

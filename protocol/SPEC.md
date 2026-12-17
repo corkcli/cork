@@ -297,7 +297,10 @@ start = max(version_of_hash(st, C), base.version)      # then §5 from there, no
   something the server never saw (a human edit, a local merge). An op is
   rejected `unknown_base`; `check` answers `status: "unknown_base"` (no
   `would`). Both list in `theirs` the other sessions' unpromoted ops on the
-  key: what that copy may be missing.
+  key that may still be in their checkouts: what that copy may be missing.
+  A draft is left out once its session is gone and either an op was
+  promoted over it (it was in that commit, or left behind) or it is older
+  than `draft_ttl_ms` (7 days by default).
 - After a conflict the writer merges locally; the merged content is new to
   the server, so the retry MUST use the reject's `current` (`version` +
   chain `hash`). Acks give `{version, hash}` for the next op.

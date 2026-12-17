@@ -100,6 +100,30 @@ pub fn get(server: &str, endpoint: &str, token: &str, user_agent: &str, remainin
     Ok(serde_json::from_str(&body).unwrap_or(Value::Object(Default::default())))
 }
 
+/// GET whose answer matters when it is a refusal, as with [`send`]: the
+/// server's status and JSON answer whatever the status; `Err(())` is "could
+/// not talk to the server".
+pub fn get_answer(server: &str, endpoint: &str, token: &str, user_agent: &str, remaining: Duration) -> Result<(u16, Value), ()> {
+    if remaining.is_zero() {
+        return Err(());
+    }
+    let started = std::time::Instant::now();
+    let url = format!("{server}{endpoint}");
+    let audit = |ok: bool| crate::audit::record_timed("http", "GET", &url, None, 0, started.elapsed().as_millis() as u64, ok);
+    let response = agent(remaining).get(&url).set("Authorization", &format!("Bearer {token}")).set("User-Agent", user_agent).call();
+    let (status, response) = match response {
+        Ok(response) => (response.status(), response),
+        Err(ureq::Error::Status(status, response)) => (status, response),
+        Err(_) => {
+            audit(false);
+            return Err(());
+        }
+    };
+    audit(status < 400);
+    let text = response.into_string().unwrap_or_default();
+    Ok((status, serde_json::from_str(&text).unwrap_or(Value::Object(Default::default()))))
+}
+
 /// POST a body as it is (`content_type` says what it is): a file the user
 /// shares, or a JSON body whose answer matters when it is a refusal. The
 /// server's status and JSON answer come back whatever the status, so the

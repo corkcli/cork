@@ -120,9 +120,9 @@ pub fn seat_roster(store: &Store, workspace_id: &str) -> Roster {
 }
 
 /// The names `reader` keeps for other people (their nicknames), without one
-/// for `reader` themself: a person's own name is their username, whatever a
-/// nickname saved before that rule says. Every read of the "nicknames"
-/// bucket goes through here.
+/// for `reader` themself: a person's own name is the one they chose (their
+/// nickname, else their username), whatever a nickname saved for them before
+/// that rule says. Every read of the "nicknames" bucket goes through here.
 pub fn nicknames_of(store: &Store, reader: &str) -> Value {
     let mut nicks = store.kv_get("nicknames", reader).and_then(|v| v.as_object().cloned()).unwrap_or_default();
     let me = reader.split('#').next().unwrap_or(reader).trim();
@@ -130,16 +130,38 @@ pub fn nicknames_of(store: &Store, reader: &str) -> Value {
     Value::Object(nicks)
 }
 
+/// Each person's own nickname, by email: the name they chose for everyone to
+/// see in place of their username (Profile settings), spaces and all.
+pub const NICKNAME_BY_EMAIL: &str = "nickname_by_email";
+
+/// The nickname `user` chose for everyone, or "" when they kept to their
+/// username.
+pub fn own_nickname(store: &Store, user: &str) -> String {
+    store
+        .kv_get(NICKNAME_BY_EMAIL, user)
+        .and_then(|row| row.get("nickname").and_then(Value::as_str).map(|n| n.trim().to_string()))
+        .unwrap_or_default()
+}
+
+/// What a reader calls `user` ahead of their username: the reader's own
+/// nickname for them (`nicks`, from [`nicknames_of`], which only the reader
+/// sees), else the nickname `user` chose for everyone; "" when neither is set.
+pub fn nickname_in(store: &Store, nicks: &Value, user: &str) -> String {
+    let private = nicks.get(user).and_then(Value::as_str).unwrap_or("").trim();
+    if !private.is_empty() { private.to_string() } else { own_nickname(store, user) }
+}
+
 /// Display names for a notice, in the order `identity_labels` resolves
-/// them: the caller's own nickname for the person, else their claimed
-/// username, else the identity itself (the email). Nicknames are private to
-/// `caller`, so two people reading the same notice may see different names.
+/// them: the caller's own nickname for the person, else the one the person
+/// chose, else their claimed username, else the identity itself (the email).
+/// The caller's nicknames are private to them, so two people reading the
+/// same notice may see different names.
 pub fn display_names(store: &Store, caller: &str, users: &[String]) -> Vec<String> {
     let nicks = nicknames_of(store, caller);
     users
         .iter()
         .map(|user| {
-            let nick = nicks.get(user).and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let nick = nickname_in(store, &nicks, user);
             if !nick.is_empty() {
                 return nick;
             }

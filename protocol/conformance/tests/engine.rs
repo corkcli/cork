@@ -987,6 +987,46 @@ fn check_reports_unknown_content_bases() {
     );
 }
 
+#[test]
+fn an_ended_sessions_drafts_stop_reading_as_unpushed_work() {
+    // October's session left a draft on JSON_LD and ended; in December,
+    // every copy that wrote JSON_LD heard it was "not pushed yet"
+    let ids = |theirs: &[TheirOp]| theirs.iter().map(|t| t.op_id.clone()).collect::<Vec<_>>();
+    let unknown = |h: &mut Harness, id: &str, key: &str, now: u64| {
+        let r = reject(&h.send("b", content_op(id, key, &format!("by-hand-{id}"), "H9"), now), "b");
+        assert_eq!(r.reason, RejectReason::UnknownBase);
+        ids(&r.theirs)
+    };
+    const G: &str = "code:src/cli.py::load";
+    let ttl = Config::default().draft_ttl_ms;
+    let mut h = three();
+    // alice drafts both functions; carol (alice's other agent) drafts F too
+    ack(&h.send("a", content_op("a.1", F, "H0", "H1"), 1_000), "a");
+    ack(&h.send("a", content_op("a.2", G, "G0", "G1"), 1_000), "a");
+    ack(&h.send("c", content_op("c.1", F, "H1", "H2"), 1_500), "c");
+    // alice's session ends: past the grace it is gone
+    h.disconnect("a", 2_000);
+    h.tick(60_000);
+    // a gone session's recent draft may still be in its checkout
+    assert_eq!(unknown(&mut h, "b.1", G, 70_000), vec!["a.2"]);
+    // a commit landed over F: alice's draft was in it or left behind, but
+    // carol is still here, so hers may still be in her checkout
+    ack(&h.send("b", content_op("git.abc.0", F, "H2", "H5"), 80_000), "b");
+    assert_eq!(unknown(&mut h, "b.2", F, 90_000), vec!["c.1"]);
+    let ck = CheckKey { key: G.into(), base: Some(Base::of_content("by-hand")), kind: Some("modify_body".into()) };
+    let out = h.send("b", ClientFrame::Check(Check { req: None, keys: vec![ck.clone()] }), 90_000);
+    let ServerFrame::CheckResult(r) = only(&out, "b")[0] else { panic!() };
+    assert_eq!((r.results[0].status, ids(&r.results[0].theirs)), (CheckStatus::UnknownBase, vec!["a.2".to_string()]));
+    // nothing landed on G, but a week on, alice walked away from it
+    assert_eq!(unknown(&mut h, "b.3", G, 1_000 + ttl), Vec::<String>::new());
+    let out = h.send("b", ClientFrame::Check(Check { req: None, keys: vec![ck] }), 1_000 + ttl);
+    let ServerFrame::CheckResult(r) = only(&out, "b")[0] else { panic!() };
+    assert_eq!((r.results[0].status, r.results[0].theirs.len()), (CheckStatus::UnknownBase, 0));
+    // carol, connected, is never aged out, before the landing or after it
+    ack(&h.send("c", content_op("c.2", F, "H5", "H6"), 2_000 + ttl), "c");
+    assert_eq!(unknown(&mut h, "b.4", F, 3 * ttl), vec!["c.1", "c.2"]);
+}
+
 // ------------------------------------------------------------------ the same result, and landed history
 
 fn result_op(id: &str, key: &str, kind: &str, base: u64, after: &str) -> ClientFrame {

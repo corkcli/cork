@@ -141,17 +141,13 @@ pub fn covering(store: &Store, scope: &str, path: &str) -> Vec<Value> {
 }
 
 /// What to call the person who decided, as other gate messages do: the
-/// nickname the reader gave them, else their username, else the email's
-/// local part.
+/// nickname the reader gave them, else the one they chose, else their
+/// username, else the email's local part.
 pub fn who(store: &Store, reader: &str, user: &str) -> String {
     if user.is_empty() {
         return "the owner".to_string();
     }
-    let nick = crate::access::nicknames_of(store, reader)
-        .get(user)
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
+    let nick = crate::access::nickname_in(store, &crate::access::nicknames_of(store, reader), user);
     if !nick.is_empty() {
         return nick;
     }

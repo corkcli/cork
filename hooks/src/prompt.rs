@@ -681,7 +681,9 @@ pub fn asks_to_hand_off(prompt: &str) -> bool {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(concat!(
-            r"(?i)\b(?:send|hand|pass|give|push|drop|put)\b[^.?!\n]{0,40}\b(?:to|in|into|through|via|on)\s+cork\b",
+            // a thing sent: "send this to Cork", "put the spec in Cork"; not
+            // talk about Cork ("what commands send to where via cork")
+            r"(?i)\b(?:send|hand|pass|give|push|drop|put)\s+(?:this|it|that|these|them|(?:the|my|your|our)\s+[\w-]+(?:\s+[\w-]+)?)\b[^.?!\n]{0,20}\b(?:to|in|into|through|via|on)\s+cork\b",
             r"|\bhand\s+(?:it|this|that|these|them|the\s+\w+)\s+off\b|\bhand\s+off\b",
             r"|\b(?:send|hand|pass|give)\b[^.?!\n]{0,40}\bto\s+(?:the\s+|my\s+|your\s+)?other\s+(?:session|agent|claude|codex|window|terminal|chat)\b"
         ))
@@ -1151,10 +1153,13 @@ callers: src/api.rs::create_issue · another `emit` in static/js/store.js"));
     #[test]
     fn handing_work_to_another_agent_is_heard_in_the_prompt() {
         for asked in ["send this to cork", "Send the spec to Cork please", "hand this off", "can you hand it off?",
-                      "give this to the other session", "pass the plan to my other agent", "put it in cork"] {
+                      "give this to the other session", "pass the plan to my other agent", "put it in cork",
+                      "send the spec over to cork", "push these to Cork"] {
             assert!(asks_to_hand_off(asked), "{asked}");
         }
-        for not in ["the handoff command should be simple", "cork the bottle", "send the email to ana", "fix the other session's bug"] {
+        for not in ["the handoff command should be simple", "cork the bottle", "send the email to ana", "fix the other session's bug",
+                    "also look into all these issues where some commands dont know what to send to where via cork",
+                    "what gets sent to cork when I commit?", "why does it send to cork twice"] {
             assert!(!asks_to_hand_off(not), "{not}");
         }
     }

@@ -158,6 +158,11 @@ pub fn take(store: &Store, ask: &Ask, filter: impl Fn(Vec<Value>) -> Vec<Value>)
                 }
             }
             Taker::Wake => {
+                // a handoff that waits for the person's yes starts nothing on
+                // their machine: their next session puts it to them
+                if crate::agenttools::is_handoff_ask(&message) {
+                    continue;
+                }
                 if age < WAKE_GRACE_S || someone_live(store, ask.workspace, ask.user_id, &scope) {
                     continue;
                 }
@@ -348,6 +353,20 @@ mod tests {
         file(&store, "ws:app", "kevin@x.com", "live", 100.0);
         store.eph_set("focus:ws:kevin@x.com#s9", &json!({"repo_id": "app"}), Some(60.0)).unwrap();
         assert!(take(&store, &ask(Taker::Wake, "", "", &visible, &checkouts), |m| m).is_empty());
+    }
+
+    #[test]
+    fn the_wake_watcher_never_starts_an_agent_on_a_handoff_that_waits_for_a_yes() {
+        let store = store();
+        let visible = BTreeSet::from(["ws:app".to_string()]);
+        let checkouts = vec![("ws:app".to_string(), "app".to_string())];
+        let record = json!({"id": "h1", "to": "kevin@x.com", "from": "bob@x.com", "message": "Build it.",
+            "handoff_ask": true, "ask_reason": "it is from a teammate", "ts": now() - WAKE_GRACE_S - 1.0});
+        store.kv_put("inbox", "ws:app:kevin@x.com:h1", &record, now()).unwrap();
+        assert!(take(&store, &ask(Taker::Wake, "", "", &visible, &checkouts), |m| m).is_empty());
+        // the person's next session gets it, to put to them
+        let got = take(&store, &ask(Taker::Session, "ws:app", "s1", &visible, &[]), |m| m);
+        assert_eq!(text(&got[0], "id"), "h1");
     }
 
     #[test]

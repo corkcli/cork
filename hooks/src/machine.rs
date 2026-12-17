@@ -2727,39 +2727,34 @@ or --about path.py::symbol for whoever is on that code).",
     )
 }
 
-fn welcomed_path(session: &str, env: &Env) -> Option<PathBuf> {
+/// How long a session's status line holds: a session picked up again half
+/// a day later hears where things stand again.
+const STATUS_EVERY_S: u64 = 12 * 3600;
+
+fn status_path(session: &str, env: &Env) -> Option<PathBuf> {
     let name: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(64).collect();
-    (!name.is_empty()).then(|| local_dir(env).join("welcomed").join(name))
+    (!name.is_empty()).then(|| local_dir(env).join("status").join(name))
 }
 
-/// A session that started with Cork's session start has heard what it is.
-pub fn mark_welcomed(session: &str, env: &Env) {
-    if !installed(env) {
-        return;
-    }
-    let Some(path) = welcomed_path(session, env) else { return };
-    let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(&path, "1");
-    // a week on, no session still needs its marker
-    let week = Duration::from_secs(7 * 86_400);
-    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let old = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week);
-        if old {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// A session already open when Cork was installed missed that start:
-/// Claude Code picks the new hooks up mid-session, so its next prompt is
-/// told, once, that Cork is on and what changes.
-pub fn welcome_once(hook_input: &Value, env: &Env) -> Option<String> {
+/// A session's first prompt (and the first after it sat half a day) hears
+/// where its repo stands, in one line the agent passes on: the other agents
+/// at work there now, and the day's edits, symbols changed, call-graph
+/// edges touched, collisions stopped and messages between agents (the
+/// server's `/today` room, worded there). Never that Cork is installed or
+/// on: that told a person nothing, and once its marker aged out every
+/// resumed session announced it again.
+pub fn status_once(hook_input: &Value, env: &Env) -> Option<String> {
     if !installed(env) {
         return None;
     }
-    let path = welcomed_path(&text(hook_input, "session_id"), env)?;
-    if path.exists() {
+    let session = text(hook_input, "session_id");
+    let path = status_path(&session, env)?;
+    let said_lately = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < STATUS_EVERY_S);
+    if said_lately {
         return None;
     }
     let cwd = {
@@ -2767,22 +2762,26 @@ pub fn welcome_once(hook_input: &Value, env: &Env) -> Option<String> {
         if given.is_empty() { std::env::current_dir().unwrap_or_default() } else { PathBuf::from(given) }
     };
     let root = config::find_repo_root(&[Some(cwd)])?;
-    if repo_runs_its_own(&root) {
-        return None; // its own hooks greeted it at its start
-    }
     let cfg = config::config(Some(&root), env);
-    if !cfg.usable() {
+    if !cfg.usable() || cfg.repo_id.is_empty() {
         return None;
     }
-    mark_welcomed(&text(hook_input, "session_id"), env);
-    Some(if cfg.machine_local {
-        format!("Cork was just installed on this machine and is on for this session from now on. {}", free_note(env))
-    } else {
-        "Cork was just installed on this machine and is on for this session from now on: your edits reach your team's \
-workspace as you make them, briefings arrive with your prompts, and the write gate checks every edit against teammates' \
-live work. Tell the user this in one line."
-            .to_string()
-    })
+    // marked before anything is said: a marker that cannot be written
+    // means saying nothing, never saying it at every prompt
+    let dir = path.parent()?.to_path_buf();
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::write(&path, "1").ok()?;
+    let week = Duration::from_secs(7 * 86_400);
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let old = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let body = json!({"since": now_s() - 86_400.0, "repo_id": cfg.repo_id, "session": session});
+    let answer = crate::http::post(&cfg.server, "/today", &cfg.token, &crate::report::user_agent(), &body, Duration::from_millis(1500)).ok()?;
+    let line = answer.get("room").and_then(|room| room.get("line")).and_then(Value::as_str).filter(|l| !l.trim().is_empty())?;
+    Some(format!("{line} Tell the user this in one line."))
 }
 
 // ------------------------------------------------------------ agent messages
@@ -3849,7 +3848,7 @@ pub fn machine_id(env: &Env) -> String {
     id
 }
 
-fn machine_name(env: &Env) -> String {
+pub(crate) fn machine_name(env: &Env) -> String {
     for key in ["COMPUTERNAME", "HOSTNAME"] {
         let value = config::get(env, key);
         if !value.is_empty() {

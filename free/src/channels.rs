@@ -27,6 +27,12 @@
 //!   carried by the message that names them; deleting the message deletes
 //!   them. Messages are read within the workspace's history window, as the
 //!   ledger is, and their files last as long.
+//! - **Voice channels** (`kind` "voice") are rooms people talk in, each
+//!   with its text chat too, as Discord's are. Cork never carries the audio:
+//!   the browsers in a room connect to each other (WebRTC, one connection
+//!   per pair), and the server only keeps who is in the room (a beat every
+//!   few seconds, gone without one) and passes on what two browsers say to
+//!   set up their connection. Joining takes View and Send messages.
 //! - **Unread** is a channel whose last message is newer than the member
 //!   last read it; **mentions** count the messages that pinged them (or
 //!   their agents) since.
@@ -45,6 +51,9 @@
 //! - `chanread` `{chan}:{uid}` -> `{read_ts}`; `chanmention` `{chan}:{uid}`
 //!   -> `{count}`; `chanboot` `{ws}` once `#general` was made
 //! - eph `chanlive:{ws}:{uid}`: the person had Channels open lately.
+//! - eph `chanvoice:{chan}:{peer}` -> `{peer, uid, muted, joined}`: one
+//!   browser in a voice room, while it beats; eph `chansig:{chan}:{peer}:…`
+//!   -> `{from, uid, kind, data}`: setup for that browser, until it reads it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -643,13 +652,19 @@ fn clean_topic(topic: &str) -> String {
     topic.trim().chars().filter(|c| !c.is_control() || *c == '\n').take(MAX_TOPIC).collect()
 }
 
-fn new_channel(store: &Store, ws: &str, name: &str, topic: &str, category: &str, position: i64, overrides: Vec<Value>, by: &str) -> Value {
+#[allow(clippy::too_many_arguments)]
+fn new_channel(
+    store: &Store, ws: &str, name: &str, topic: &str, category: &str, position: i64, overrides: Vec<Value>, by: &str, voice: bool,
+) -> Value {
     let stamp = now();
     let id = format!("c{}", crate::compat::new_id());
-    let chan = json!({
+    let mut chan = json!({
         "id": id, "workspace": ws, "name": name, "topic": topic, "category": category, "position": position,
         "overrides": overrides, "agents_hear_all": false, "created_by": by, "created": stamp, "last": null,
     });
+    if voice {
+        chan["kind"] = json!("voice");
+    }
     put_channel(store, ws, &chan);
     let _ = store.kv_put(CHANNEL_IDS, &id, &json!({"workspace": ws}), stamp);
     chan
@@ -674,7 +689,7 @@ pub fn ensure_default(store: &Store, ws: &str) {
     }
     if channels_of(store, ws).is_empty() {
         let cat = new_category(store, ws, "Text channels", 0);
-        new_channel(store, ws, "general", "Your team and your agents, in one room.", &text(&cat, "id"), 0, Vec::new(), "");
+        new_channel(store, ws, "general", "Your team and your agents, in one room.", &text(&cat, "id"), 0, Vec::new(), "", false);
     }
     let stamp = now();
     let _ = store.kv_put(BOOTED, ws, &json!({"ts": stamp}), stamp);
@@ -718,7 +733,11 @@ fn channel_view(store: &Store, chan: &Value, who: &Who, bits: u32) -> Value {
         "agents_hear_all": chan.get("agents_hear_all").and_then(Value::as_bool).unwrap_or(false),
         "perms": names_of(bits), "unread": unread, "mentions": mentions, "read_ts": read,
         "last_ts": last.map(|l| num(l, "ts")).unwrap_or(0.0),
+        "kind": if is_voice(chan) { "voice" } else { "text" },
     });
+    if is_voice(chan) {
+        row["voice"] = json!(voice_peers(store, &id));
+    }
     if bits & (MANAGE_ROLES | MANAGE_CHANNELS) != 0 {
         row["overrides"] = chan.get("overrides").cloned().unwrap_or(json!([]));
     }
@@ -789,7 +808,12 @@ pub fn create_channel(store: &Store, ws: &str, actor: &str, body: &Value) -> Res
             overrides.push(json!({"type": "member", "id": actor, "allow": ["view_channel"], "deny": []}));
         }
     }
-    let chan = new_channel(store, ws, &name, &clean_topic(&text(body, "topic")), &category, position, overrides, actor);
+    let voice = match text(body, "kind").as_str() {
+        "" | "text" => false,
+        "voice" => true,
+        _ => return refuse(400, "a channel is text or voice"),
+    };
+    let chan = new_channel(store, ws, &name, &clean_topic(&text(body, "topic")), &category, position, overrides, actor, voice);
     Ok(channel_view(store, &chan, &who, who.channel(&chan)))
 }
 
@@ -1516,19 +1540,148 @@ pub fn members_view(store: &Store, ws: &str, chan_id: &str, viewer: &str) -> Res
     Ok(json!({"groups": out}))
 }
 
+// ------------------------------------------------------------------ voice
+
+/// How long a browser stays in a voice room without a beat (it beats every
+/// few seconds; a closed tab drops out this soon).
+pub const VOICE_TTL_S: f64 = 15.0;
+/// How long one browser's setup for another waits to be read.
+const SIGNAL_TTL_S: f64 = 60.0;
+/// The most browsers in one room: each connects to every other, so the
+/// upload each sends grows with the room.
+pub const MAX_VOICE: usize = 12;
+/// The most one setup message may carry (an offer with its candidates).
+const MAX_SIGNAL: usize = 16_000;
+
+pub fn is_voice(chan: &Value) -> bool {
+    text(chan, "kind") == "voice"
+}
+
+/// A browser's id in a room, chosen by it when it joins.
+fn peer_id(raw: &str) -> Result<String, Refusal> {
+    let id = raw.trim();
+    if (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        Ok(id.to_string())
+    } else {
+        refuse(400, "peer must be 8 to 64 letters, digits or dashes")
+    }
+}
+
+/// Who is in a voice room: each browser, oldest first.
+pub fn voice_peers(store: &Store, chan: &str) -> Vec<Value> {
+    let mut peers: Vec<Value> = store.eph_scan(&format!("chanvoice:{chan}:")).into_iter().map(|(_, v)| v).collect();
+    peers.sort_by(|a, b| num(a, "joined").partial_cmp(&num(b, "joined")).unwrap_or(std::cmp::Ordering::Equal));
+    peers
+}
+
+/// The voice room this member may talk in, or why not.
+fn voice_room(store: &Store, ws: &str, actor: &str, id: &str) -> Result<(Who, Value), Refusal> {
+    let who = who_or_refuse(store, ws, actor)?;
+    let Some(chan) = channel_get(store, ws, id).filter(|c| who.channel(c) & VIEW != 0) else { return refuse(404, NO_CHANNEL) };
+    if !is_voice(&chan) {
+        return refuse(400, "this is a text channel");
+    }
+    if who.channel(&chan) & SEND == 0 {
+        return refuse(403, "you can't talk here: it takes Send messages");
+    }
+    Ok((who, chan))
+}
+
+/// `action` "join" (a browser comes in), "beat" (it is still here, and
+/// whether it is muted) or "leave". The room as it is now.
+pub fn voice(store: &Store, ws: &str, actor: &str, id: &str, body: &Value) -> Result<Value, Refusal> {
+    let (_, chan) = voice_room(store, ws, actor, id)?;
+    let chan_id = text(&chan, "id");
+    let peer = peer_id(&text(body, "peer"))?;
+    let key = format!("chanvoice:{chan_id}:{peer}");
+    let mine = store.eph_get(&key);
+    if mine.as_ref().is_some_and(|m| text(m, "uid") != actor) {
+        return refuse(409, "that peer id is taken");
+    }
+    match text(body, "action").as_str() {
+        "leave" => {
+            store.eph_delete(&key);
+        }
+        action @ ("join" | "beat") => {
+            if mine.is_none() && action == "beat" {
+                return refuse(410, "you left this room: join it again");
+            }
+            if mine.is_none() && voice_peers(store, &chan_id).len() >= MAX_VOICE {
+                return refuse(409, format!("the room is full: {MAX_VOICE} at most"));
+            }
+            let joined = mine.as_ref().map(|m| num(m, "joined")).unwrap_or_else(now);
+            let muted = body.get("muted").and_then(Value::as_bool).unwrap_or(false);
+            let _ = store.eph_set(&key, &json!({"peer": peer, "uid": actor, "muted": muted, "joined": joined}), Some(VOICE_TTL_S));
+        }
+        _ => return refuse(400, "action is join, beat or leave"),
+    }
+    Ok(json!({"ok": true, "peers": voice_peers(store, &chan_id)}))
+}
+
+/// One browser's setup for another in the room (`kind` "offer", "answer"
+/// or "candidate", `data` what WebRTC made), kept until that browser reads it.
+pub fn voice_signal(store: &Store, ws: &str, actor: &str, id: &str, body: &Value) -> Result<Value, Refusal> {
+    let (_, chan) = voice_room(store, ws, actor, id)?;
+    let chan_id = text(&chan, "id");
+    let (from, to) = (peer_id(&text(body, "from"))?, peer_id(&text(body, "to"))?);
+    if store.eph_get(&format!("chanvoice:{chan_id}:{from}")).is_none_or(|p| text(&p, "uid") != actor) {
+        return refuse(403, "join the room first");
+    }
+    if store.eph_get(&format!("chanvoice:{chan_id}:{to}")).is_none() {
+        return refuse(404, "they are not in the room");
+    }
+    let kind = text(body, "kind");
+    if !matches!(kind.as_str(), "offer" | "answer" | "candidate") {
+        return refuse(400, "kind is offer, answer or candidate");
+    }
+    let data = body.get("data").cloned().unwrap_or(Value::Null);
+    if data.to_string().len() > MAX_SIGNAL {
+        return refuse(413, "too large");
+    }
+    let key = format!("chansig:{chan_id}:{to}:{:017.6}:{}", now(), crate::compat::new_id());
+    let _ = store.eph_set(&key, &json!({"from": from, "uid": actor, "kind": kind, "data": data}), Some(SIGNAL_TTL_S));
+    Ok(json!({"ok": true}))
+}
+
+/// What the other browsers sent this one (`peer`, the reader's own), oldest
+/// first, each read once; and the room.
+pub fn voice_inbox(store: &Store, ws: &str, actor: &str, id: &str, peer: &str) -> Result<Value, Refusal> {
+    let (_, chan) = voice_room(store, ws, actor, id)?;
+    let chan_id = text(&chan, "id");
+    let peer = peer_id(peer)?;
+    if store.eph_get(&format!("chanvoice:{chan_id}:{peer}")).is_none_or(|p| text(&p, "uid") != actor) {
+        return refuse(410, "you left this room: join it again");
+    }
+    let mut taken = Vec::new();
+    for (key, signal) in store.eph_scan(&format!("chansig:{chan_id}:{peer}:")) {
+        store.eph_delete(&key);
+        taken.push(signal);
+    }
+    Ok(json!({"ok": true, "signals": taken, "peers": voice_peers(store, &chan_id)}))
+}
+
 // ----------------------------------------------------------------- agents
 
+/// A workspace's name, for a line an agent shows a person ("Collide"),
+/// else its id.
+fn workspace_label(store: &Store, ws: &str) -> String {
+    let name = crate::workspaces::get(store, ws).map(|w| text(&w, "name")).unwrap_or_default();
+    if name.trim().is_empty() { ws.to_string() } else { name }
+}
+
 /// The channel an agent names (`#general`, or an id): in the workspace its
-/// session works in first, else the one of its person's workspaces that
-/// has it. (workspace, channel id).
-fn resolve_for_agent(store: &Store, uid: &str, session: &str, named: &str) -> Result<(String, String), String> {
+/// session works in first, then the one its call is bound to (`bound`: the
+/// workspace of the repo it works in, for a session the server has not
+/// placed yet), else the one of its person's workspaces that has it.
+/// (workspace, channel id).
+fn resolve_for_agent(store: &Store, uid: &str, session: &str, bound: &str, named: &str) -> Result<(String, String), String> {
     let named = named.trim();
     if let Some(ws) = workspace_of_channel(store, named) {
         let visible = Who::of(store, &ws, uid).zip(channel_get(store, &ws, named)).is_some_and(|(who, c)| who.channel(&c) & VIEW != 0);
         return if visible { Ok((ws, named.to_string())) } else { Err("you are in no channel with that id".into()) };
     }
     let name = channel_name(named).map_err(|(_, e)| e)?;
-    let here = session_workspace(store, uid, session);
+    let here = Some(session_workspace(store, uid, session)).filter(|ws| !ws.is_empty()).unwrap_or_else(|| bound.to_string());
     let mut found: Vec<(String, String)> = Vec::new();
     for (_, entry) in store.kv_list("uws", &format!("{uid}/")) {
         let ws = text(&entry, "workspace");
@@ -1545,7 +1698,7 @@ fn resolve_for_agent(store: &Store, uid: &str, session: &str, named: &str) -> Re
         1 => Ok(found.remove(0)),
         _ => Err(format!(
             "#{name} is in several of your workspaces: name it by id ({})",
-            found.iter().map(|(_, id)| format!("hub=\"{id}\"")).collect::<Vec<_>>().join(" or ")
+            found.iter().map(|(ws, id)| format!("hub=\"{id}\" for #{name} in {}", workspace_label(store, ws))).collect::<Vec<_>>().join(", or ")
         )),
     }
 }
@@ -1555,11 +1708,11 @@ fn resolve_for_agent(store: &Store, uid: &str, session: &str, named: &str) -> Re
 /// agents to mention (`"@lee, @max/2"`), put before the words.
 #[allow(clippy::too_many_arguments)]
 pub fn agent_post(
-    store: &Store, uid: &str, session: &str, agent: &str, named: &str, said: &str, to: &str,
+    store: &Store, uid: &str, session: &str, agent: &str, bound: &str, named: &str, said: &str, to: &str,
     live: &dyn Fn(&str, &str, &str, &str) -> Vec<String>,
 ) -> Value {
     let fail = |error: String| json!({"ok": false, "error": error});
-    let (ws, chan_id) = match resolve_for_agent(store, uid, session, named) {
+    let (ws, chan_id) = match resolve_for_agent(store, uid, session, bound, named) {
         Ok(found) => found,
         Err(error) => return fail(error),
     };
@@ -1576,10 +1729,16 @@ pub fn agent_post(
     let said = if pings.is_empty() { said.to_string() } else { format!("{} {}", pings.join(" "), said.trim()) };
     let poster = Poster { uid, session, agent, via: "mcp" };
     match post_message(store, &ws, &chan_id, &poster, &said, "", &[], live) {
-        Ok(message) => json!({
-            "ok": true, "channel": chan_id, "channel_name": format!("#{}", channel_get(store, &ws, &chan_id).map(|c| text(&c, "name")).unwrap_or_default()),
-            "id": message["id"], "delivered_to": message["delivered_to"],
-        }),
+        Ok(message) => {
+            // where it landed, in words an agent can pass on as they are
+            let channel_name = format!("#{}", channel_get(store, &ws, &chan_id).map(|c| text(&c, "name")).unwrap_or_default());
+            let workspace_name = workspace_label(store, &ws);
+            json!({
+                "ok": true, "channel": chan_id, "channel_name": channel_name, "workspace": ws, "workspace_name": workspace_name,
+                "posted": format!("Posted in {channel_name} of the {workspace_name} workspace."),
+                "id": message["id"], "delivered_to": message["delivered_to"],
+            })
+        }
         Err((_, error)) => fail(error),
     }
 }
@@ -1620,6 +1779,8 @@ pub fn router() -> Router<Arc<App>> {
             patch(api_edit).delete(api_remove),
         )
         .route("/api/workspaces/:workspace_id/channels/:channel_id/read", post(api_read))
+        .route("/api/workspaces/:workspace_id/channels/:channel_id/voice", post(api_voice))
+        .route("/api/workspaces/:workspace_id/channels/:channel_id/voice/signals", get(api_voice_inbox).post(api_voice_signal))
         .route("/api/workspaces/:workspace_id/channels/:channel_id/files", post(api_upload))
         .route("/api/workspaces/:workspace_id/categories", post(api_create_category))
         .route("/api/workspaces/:workspace_id/categories/:category_id", patch(api_rename_category).delete(api_delete_category))
@@ -1731,6 +1892,28 @@ async fn api_overrides(
 ) -> Answer {
     let me = member!(app, headers, ws);
     answer(set_overrides(&app.store, &ws, &me.uid, &id, body.get("overrides").unwrap_or(&Value::Null)))
+}
+
+async fn api_voice(
+    State(app): State<Arc<App>>, Path((ws, id)): Path<(String, String)>, headers: HeaderMap, Json(body): Json<Value>,
+) -> Answer {
+    let me = member!(app, headers, ws);
+    answer(voice(&app.store, &ws, &me.uid, &id, &body))
+}
+
+async fn api_voice_signal(
+    State(app): State<Arc<App>>, Path((ws, id)): Path<(String, String)>, headers: HeaderMap, Json(body): Json<Value>,
+) -> Answer {
+    let me = member!(app, headers, ws);
+    answer(voice_signal(&app.store, &ws, &me.uid, &id, &body))
+}
+
+/// `GET …/voice/signals?peer=<the reader's own>`.
+async fn api_voice_inbox(
+    State(app): State<Arc<App>>, Path((ws, id)): Path<(String, String)>, headers: HeaderMap, Query(query): Query<Value>,
+) -> Answer {
+    let me = member!(app, headers, ws);
+    answer(voice_inbox(&app.store, &ws, &me.uid, &id, &text(&query, "peer")))
 }
 
 async fn api_members(State(app): State<Arc<App>>, Path((ws, id)): Path<(String, String)>, headers: HeaderMap) -> Answer {
@@ -1955,6 +2138,49 @@ mod tests {
         list(db, WS, uid).map(|l| l["channels"].as_array().unwrap().iter().map(|c| text(c, "name")).collect()).unwrap_or_default()
     }
 
+    /// A voice room: two browsers join, each sees the other, one sends the
+    /// other its offer and only that one reads it, once; a beat keeps a
+    /// browser in, a leave takes it out; nobody else signs as it.
+    #[test]
+    fn a_voice_room_keeps_who_is_in_it_and_passes_setup_between_two_browsers() {
+        let (db, [kim, lee, max]) = team("voice");
+        let made = create_channel(&db, WS, &kim, &json!({"name": "standup", "kind": "voice"})).unwrap();
+        let room = text(&made, "id");
+        assert_eq!(made["kind"], json!("voice"));
+        assert_eq!(made["voice"], json!([]));
+        assert!(create_channel(&db, WS, &kim, &json!({"name": "x", "kind": "video"})).is_err());
+        let general = channel_id(&db, "general");
+        assert_eq!(voice(&db, WS, &kim, &general, &json!({"action": "join", "peer": "kim-tab-1"})).unwrap_err().0, 400, "text channel");
+
+        let joined = voice(&db, WS, &kim, &room, &json!({"action": "join", "peer": "kim-tab-1"})).unwrap();
+        assert_eq!(joined["peers"].as_array().unwrap().len(), 1);
+        let both = voice(&db, WS, &lee, &room, &json!({"action": "join", "peer": "lee-tab-1"})).unwrap();
+        let ids: Vec<&str> = both["peers"].as_array().unwrap().iter().map(|p| p["peer"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["kim-tab-1", "lee-tab-1"], "oldest first");
+        // the list shows who is in it
+        let listed = list(&db, WS, &max).unwrap();
+        let row = listed["channels"].as_array().unwrap().iter().find(|c| c["id"] == json!(room)).unwrap().clone();
+        assert_eq!(row["voice"].as_array().unwrap().len(), 2);
+
+        // lee, the newcomer, offers to kim; kim reads it once
+        voice_signal(&db, WS, &lee, &room, &json!({"from": "lee-tab-1", "to": "kim-tab-1", "kind": "offer", "data": {"sdp": "v=0"}})).unwrap();
+        assert_eq!(voice_signal(&db, WS, &max, &room, &json!({"from": "lee-tab-1", "to": "kim-tab-1", "kind": "offer", "data": {}})).unwrap_err().0, 403,
+            "max has not joined, and lee's peer is not his");
+        assert_eq!(voice_inbox(&db, WS, &lee, &room, "kim-tab-1").unwrap_err().0, 410, "kim's inbox is kim's");
+        let got = voice_inbox(&db, WS, &kim, &room, "kim-tab-1").unwrap();
+        assert_eq!(got["signals"][0]["kind"], json!("offer"));
+        assert_eq!(got["signals"][0]["from"], json!("lee-tab-1"));
+        assert!(voice_inbox(&db, WS, &kim, &room, "kim-tab-1").unwrap()["signals"].as_array().unwrap().is_empty(), "read once");
+
+        // a beat carries muted; a leave empties the seat
+        voice(&db, WS, &kim, &room, &json!({"action": "beat", "peer": "kim-tab-1", "muted": true})).unwrap();
+        assert_eq!(voice_peers(&db, &room)[0]["muted"], json!(true));
+        assert_eq!(voice(&db, WS, &max, &room, &json!({"action": "leave", "peer": "kim-tab-1"})).unwrap_err().0, 409, "not his to take");
+        let left = voice(&db, WS, &kim, &room, &json!({"action": "leave", "peer": "kim-tab-1"})).unwrap();
+        assert_eq!(left["peers"].as_array().unwrap().len(), 1);
+        assert_eq!(voice(&db, WS, &kim, &room, &json!({"action": "beat", "peer": "kim-tab-1"})).unwrap_err().0, 410);
+    }
+
     fn set_everyone(db: &Store, owner: &str, perms: &[&str]) {
         update_role(db, WS, owner, EVERYONE, &json!({"perms": perms})).unwrap();
     }
@@ -2088,9 +2314,9 @@ mod tests {
         assert_eq!(visible(&db, &lee), vec!["general"]);
         assert_eq!(say(&db, &lee, &id, "hi").unwrap_err().0, 404);
         assert_eq!(page(&db, WS, &id, &lee, "", 50).unwrap_err().0, 404);
-        let agent = agent_post(&db, &lee, "l1", "claude-code", "#secret", "let me in", "", &none);
+        let agent = agent_post(&db, &lee, "l1", "claude-code", "", "#secret", "let me in", "", &none);
         assert_eq!(agent["ok"], json!(false), "{agent}");
-        let by_id = agent_post(&db, &lee, "l1", "claude-code", &id, "let me in", "", &none);
+        let by_id = agent_post(&db, &lee, "l1", "claude-code", "", &id, "let me in", "", &none);
         assert_eq!(by_id["error"], json!("you are in no channel with that id"));
         say(&db, &kim, &id, "@everyone @lee secret plans").unwrap();
         assert!(crate::hubs::take_for_session(&db, &lee, "l1").is_empty(), "not even mentioned by name");
@@ -2108,12 +2334,34 @@ mod tests {
         // in no category, it sits above the categories, as Discord shows it
         assert_eq!(visible(&db, &lee), vec!["secret", "general"]);
         assert!(visible(&db, &max).len() == 1);
-        let posted = agent_post(&db, &lee, "l1", "claude-code", "#secret", "in", "", &none);
+        let posted = agent_post(&db, &lee, "l1", "claude-code", "", "#secret", "in", "", &none);
         assert_eq!(posted["ok"], json!(true), "{posted}");
         let mut with_max = overrides.as_array().unwrap().clone();
         with_max.push(json!({"type": "member", "id": max, "allow": ["view_channel"], "deny": []}));
         set_overrides(&db, WS, &kim, &id, &json!(with_max)).unwrap();
         assert_eq!(visible(&db, &max), vec!["secret", "general"]);
+    }
+
+    #[test]
+    fn an_agent_posts_to_general_in_the_workspace_of_its_repo_and_says_where() {
+        // lee is in Acme (ws1) and Lab (ws2), each with its own #general
+        let (db, [_kim, lee, _max]) = team("bound");
+        db.kv_put("member", &format!("ws2/{lee}"), &json!({"uid": lee, "email": "lee@x.dev", "role": "owner", "added": 1.0}), 1.0).unwrap();
+        db.kv_put("uws", &format!("{lee}/ws2"), &json!({"workspace": "ws2"}), 1.0).unwrap();
+        db.kv_put("ws", "ws2", &json!({"id": "ws2", "name": "Lab"}), 1.0).unwrap();
+        ensure_default(&db, "ws2");
+        let lab_general = channels_of(&db, "ws2").into_iter().find(|c| text(c, "name") == "general").map(|c| text(&c, "id")).unwrap();
+
+        // a session the server has not placed, its call bound to Lab's repo
+        let posted = agent_post(&db, &lee, "unplaced", "claude-code", "ws2", "#general", "the keyring note", "", &none);
+        assert_eq!(posted["ok"], json!(true), "{posted}");
+        assert_eq!((posted["channel"].clone(), posted["workspace_name"].clone()), (json!(lab_general), json!("Lab")));
+        assert_eq!(posted["posted"], json!("Posted in #general of the Lab workspace."));
+
+        // nothing to go on: the choice names each workspace, not only ids
+        let asked = agent_post(&db, &lee, "unplaced", "claude-code", "", "#general", "the keyring note", "", &none);
+        let error = text(&asked, "error");
+        assert!(error.contains("#general in Acme") && error.contains("#general in Lab"), "{error}");
     }
 
     #[test]

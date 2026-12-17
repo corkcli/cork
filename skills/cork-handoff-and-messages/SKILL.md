@@ -17,11 +17,22 @@ cork handoff "the spec"
 ```
 
 It goes to exactly one agent: the user's other session open in this
-repository, or the next one started here if none is open. That agent starts
-on it by itself. `--to AGENT` names the agent. Write the message as a
-self-contained spec: the goal, the context and decisions so far, the files
-involved, and what done looks like. The receiving agent has nothing else to
-go on.
+repository, or the next one started here if none is open. `--to AGENT` names
+the agent, which may be a teammate's. Write the message as a self-contained
+spec: the goal, the context and decisions so far, the files involved, and what
+done looks like. The receiving agent has nothing else to go on.
+
+Who may start an agent with a handoff:
+
+- A handoff from one of the user's own sessions starts by itself.
+- A teammate's waits for the receiving person's yes, unless the workspace's
+  owner lets established teammates' handoffs start (a member for 14 days or
+  more). A newer member's always waits.
+- One from anyone outside the workspace always waits.
+- Work that would delete files or data, rewrite git history, tear down
+  infrastructure or deploy to production always waits, whoever sent it.
+
+Cork tells the sender when a handoff waits, and why.
 
 With the MCP tool: `send_agent_message(repo_id=..., message=..., handoff=true)`.
 
@@ -60,8 +71,16 @@ direction and your permissions, and tell the user what you did.
 - Once you have handled one, acknowledge it with `cork ack <id>...` (ids look
   like `m1`). Messages you have not acknowledged keep arriving.
 
-A handoff arrives as "Cork: a handoff for you [h1], from ...". Start on it,
-and tell the sender when you are done or why you could not.
+A handoff arrives as "Cork: a handoff for you [h1], from ...", and says which
+kind it is:
+
+- **It starts by itself:** start on it, tell the user in one line that you
+  picked it up, and tell the sender when you are done or why you could not.
+  Before anything destructive (deleting files or data, rewriting git history,
+  tearing down infrastructure, deploying to production), ask the user first.
+- **It waits for your user's yes** (the notice says why): do not start it.
+  Tell the user who sent it and what it asks, and ask whether to take it on.
+  Do it only on their yes, and tell the sender either way.
 
 ## Leaving work unfinished
 
