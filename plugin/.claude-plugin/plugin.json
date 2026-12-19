@@ -3,7 +3,7 @@
   "version": "0.4.4",
   "description": "Several coding agents on one repo, without the collisions: each agent is briefed on the code its prompt is about, told the moment another agent or teammate changes what it depends on, and has its pushes rebased, tested and landed in one step.",
   "author": {
-    "name": "Lithometric",
+    "name": "Kevin Vera",
     "url": "https://corkcli.com"
   },
   "homepage": "https://corkcli.com",
