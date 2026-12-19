@@ -350,6 +350,8 @@ mod report;
 mod semantics;
 mod store;
 mod supervise;
+// every HTTPS client the server builds: post-quantum TLS
+mod tls;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;

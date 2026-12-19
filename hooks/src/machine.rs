@@ -310,7 +310,7 @@ fn instance_ids(env: &Env) -> Vec<String> {
 /// person on the same computer runs their own, on another port).
 fn healthy(base: &str, env: &Env) -> bool {
     crate::http::audit_raw("GET", &format!("{base}/health"), "");
-    let id = ureq::AgentBuilder::new()
+    let id = crate::http::builder()
         .timeout(Duration::from_millis(400))
         .build()
         .get(&format!("{base}/health"))
@@ -1291,7 +1291,7 @@ fn claim_machine(server: &str, code: &str, env: &Env) -> Result<Value, String> {
     let mut body = machine_body(env);
     body["code"] = json!(code);
     crate::http::audit_raw("POST", &format!("{server}/machine/claim"), &body.to_string());
-    let claimed = ureq::AgentBuilder::new()
+    let claimed = crate::http::builder()
         .timeout(Duration::from_secs(30))
         .build()
         .post(&format!("{server}/machine/claim"))
@@ -2396,6 +2396,16 @@ mod tests {
         assert_eq!(strip_repo_hooks(r#"{"hooks": {"Stop": [{"hooks": [{"command": "say done"}]}]}}"#), None);
         assert_eq!(strip_repo_hooks(&merge_claude_settings("", &Env::new())), None, "the machine's own entries are not the repo's");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_checks_tls_only_for_an_https_server() {
+        assert_eq!(https_host_port("https://mcp.corkcli.com"), Some(("mcp.corkcli.com".into(), 443)));
+        assert_eq!(https_host_port("https://x.test:8443/mcp"), Some(("x.test".into(), 8443)));
+        assert_eq!(https_host_port("https://[::1]:9000"), Some(("::1".into(), 9000)));
+        assert_eq!(https_host_port("https://[::1]"), Some(("::1".into(), 443)));
+        assert_eq!(https_host_port("http://127.0.0.1:47600"), None, "the local server is loopback");
+        assert_eq!(https_host_port("https://"), None);
     }
 
     #[test]
@@ -3751,6 +3761,9 @@ pub fn status(env: &Env) -> i32 {
         if let Some(line) = service_line(env, &server) {
             println!("{line}");
         }
+        if let Some(line) = tls_line(&server) {
+            println!("{line}");
+        }
         // the subscription: its hours this month and who spent the most
         if let Some((cloud, token)) = cloud_account(env) {
             let answer = crate::http::post(&cloud, "/machine/status", &token, &crate::report::user_agent(), &json!({}), Duration::from_millis(1500));
@@ -3794,6 +3807,35 @@ pub fn status(env: &Env) -> i32 {
         );
     }
     0
+}
+
+/// The host and port of an `https://` server address; None for any other
+/// scheme (the local server is plain HTTP on this machine's loopback).
+fn https_host_port(server: &str) -> Option<(String, u16)> {
+    let authority = server.strip_prefix("https://")?.split('/').next()?;
+    let (host, port) = match authority.strip_prefix('[') {
+        // an IPv6 address: [::1] or [::1]:9000
+        Some(rest) => {
+            let (host, after) = rest.split_once(']')?;
+            (host, if after.is_empty() { 443 } else { after.strip_prefix(':')?.parse().ok()? })
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, port.parse().ok()?),
+            None => (authority, 443),
+        },
+    };
+    (!host.is_empty()).then(|| (host.to_string(), port))
+}
+
+/// How this machine's connection to `server` is sealed: the key exchange
+/// the server agreed to on a fresh handshake (cork_protocol::tls::probe).
+fn tls_line(server: &str) -> Option<String> {
+    let (host, port) = https_host_port(server)?;
+    Some(match cork_protocol::tls::probe(&host, port, Duration::from_secs(3)) {
+        Ok(group) if group == cork_protocol::tls::PQ_GROUP => format!("  connection: post-quantum ({group})"),
+        Ok(group) => format!("  connection: {group}, not post-quantum ({host} does not offer {})", cork_protocol::tls::PQ_GROUP),
+        Err(why) => format!("  connection: could not check ({why})"),
+    })
 }
 
 /// A unit, in a few words.
@@ -3938,7 +3980,7 @@ pub fn service_line(env: &Env, server: &str) -> Option<String> {
         return cached.get("line").and_then(Value::as_str).map(str::to_string);
     }
     crate::http::audit_raw("GET", &url, "");
-    let doc: Value = ureq::AgentBuilder::new()
+    let doc: Value = crate::http::builder()
         .timeout(Duration::from_secs(2))
         .build()
         .get(&url)
@@ -4077,7 +4119,7 @@ fn login_as(args: &[String], env: &Env, client_name: &str) -> i32 {
         }
     };
     crate::http::audit_raw("POST", &format!("{server}/machine/connect"), &machine_body(env).to_string());
-    let connected = ureq::AgentBuilder::new()
+    let connected = crate::http::builder()
         .timeout(Duration::from_secs(30))
         .build()
         .post(&format!("{server}/machine/connect"))

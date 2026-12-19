@@ -87,7 +87,7 @@ impl Relay {
     fn send(&self, body: &str, id: Option<&Value>, quiet: bool) -> Sent {
         let (base, token) = self.cloud.clone().unwrap_or_else(|| local_endpoint(&self.env));
         let session = self.session();
-        let mut request = ureq::AgentBuilder::new()
+        let mut request = crate::http::builder()
             .timeout(ANSWER_WITHIN)
             .build()
             .post(&format!("{base}/mcp"))

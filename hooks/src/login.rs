@@ -132,7 +132,7 @@ fn wait_for_callback(listener: &TcpListener) -> Option<String> {
 }
 
 fn http() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build()
+    crate::http::builder().timeout(Duration::from_secs(30)).build()
 }
 
 /// The browser sign-in, the same OAuth the MCP clients use (dynamic
