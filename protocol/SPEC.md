@@ -326,6 +326,42 @@ the head descends from that content, so the commit is already in it.
 Returning to an older version's content is otherwise a real change, judged
 by §5.
 
+### 5.3 Lines inside a key
+
+A body edit (`modify_body`) MAY name the lines it changed in `public.hunks`:
+`[[start, end, len], ...]`, meaning the key's lines `start..end` in its base
+(0-based from the symbol's first line, `end` exclusive) became `len` lines.
+Hunks are sorted and none touches the next; at most 64, or the field is
+ignored. Counts only: no line of code.
+
+Two hunks **touch** when `a.start <= b.end` and `b.start <= a.end`, which
+includes adjacency: a three-way merge cannot keep both sides of adjacent
+changes. Moving hunks `mine` past an op `theirs` written on the same version
+shifts each of `mine` by `len - (end - start)` of every hunk of `theirs`
+that ends at or above it; when any touch, they cannot be moved.
+
+In §5's walk, a body edit carries its hunks along:
+
+- past another session's `modify_body` whose hunks it does not touch: the
+  relation is **commute** (the op rebases over it) and the hunks move past it;
+- past a rename or move: unchanged;
+- past anything else, or an op that named no hunks: they are dropped, and
+  every later relation is the table's.
+
+An accepted body edit is kept with its hunks moved onto the version before
+it (or with none), so every kept `hunks` is in the lines of the version it
+was written on.
+
+**Leases.** A `lease` MAY name, per key, the lines it holds:
+`lines: {key: {base, hunks}}`, the holder's planned body edit on the
+version `base` names (by content, §5.1). A body lease with lines and a
+body write or lease with lines are compatible when, both carried onto the
+later of their two versions through the ops between, no hunk touches. Any
+other pair is decided by the table. When the holder's own body edit is
+accepted, its lease moves onto the lines that edit wrote, on the version it
+made. A `check` MAY carry the write's `public` (with `hunks`), and is
+answered the same way.
+
 ## 6. Batches
 
 ```json
@@ -625,7 +661,8 @@ Table (`relations[mine][theirs]`):
 Why, cell by cell where it is not obvious:
 
 - `modify_body × modify_body`: two bodies; the server cannot merge text it
-  never sees.
+  never sees, unless both name the lines they changed and those are apart
+  (§5.3).
 - `modify_body × signature_change`, `signature_change × modify_body`: the
   body is written for one signature, the signature changed under it.
 - `modify_body × rename`, `× move`: their op moved the symbol; the edit

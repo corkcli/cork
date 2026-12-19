@@ -182,6 +182,10 @@ pub struct Sym {
     pub signature: String,
     pub hash: String,
     pub shape: String,
+    /// A short hash of each of its lines (trailing whitespace stripped), so
+    /// a body edit can say which lines it changed (SPEC §5.3). Empty when
+    /// not known (a snapshot from before they were kept).
+    pub lines: Vec<String>,
 }
 
 /// A file as the protocol sees it at one moment.
@@ -202,13 +206,22 @@ pub fn shape_of(rel: &str, content: Option<&str>) -> Shape {
     match cork_core::local::symbols(rel, content) {
         None => Shape::File(cork_core::local::symbol_hash(content)),
         Some(parsed) if !parsed.clean => Shape::Broken,
-        Some(parsed) => Shape::Code(
-            parsed
-                .symbols
-                .into_iter()
-                .map(|s| Sym { name: s.name, signature: s.signature, hash: s.hash, shape: s.shape })
-                .collect(),
-        ),
+        Some(parsed) => {
+            let all: Vec<&str> = content.split('\n').collect();
+            Shape::Code(
+                parsed
+                    .symbols
+                    .into_iter()
+                    .map(|s| {
+                        let from = (s.span.0.max(1) as usize - 1).min(all.len());
+                        let to = (s.span.1 as usize).clamp(from, all.len());
+                        let text = all[from..to].iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n");
+                        let lines = cork_core::local::line_hashes(&text);
+                        Sym { name: s.name, signature: s.signature, hash: s.hash, shape: s.shape, lines }
+                    })
+                    .collect(),
+            )
+        }
     }
 }
 
@@ -219,7 +232,7 @@ impl Shape {
             Shape::File(hash) => json!({"t": "file", "hash": hash}),
             Shape::Broken => json!({"t": "broken"}),
             Shape::Code(symbols) => json!({"t": "code", "symbols": symbols.iter()
-                .map(|s| json!([s.name, s.signature, s.hash, s.shape])).collect::<Vec<_>>()}),
+                .map(|s| json!([s.name, s.signature, s.hash, s.shape, s.lines])).collect::<Vec<_>>()}),
         }
     }
 
@@ -236,7 +249,8 @@ impl Shape {
                     .filter_map(|s| {
                         let s = s.as_array()?;
                         let at = |i: usize| s.get(i).and_then(Value::as_str).map(str::to_string);
-                        Some(Sym { name: at(0)?, signature: at(1)?, hash: at(2)?, shape: at(3)? })
+                        let lines = s.get(4).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+                        Some(Sym { name: at(0)?, signature: at(1)?, hash: at(2)?, shape: at(3)?, lines })
                     })
                     .collect(),
             ),
@@ -288,6 +302,11 @@ impl Planned {
         self
     }
 
+    fn with_value(mut self, field: &str, value: Value) -> Planned {
+        self.public.insert(field.into(), value);
+        self
+    }
+
     /// The op on the wire (no id yet, no payload: the server never needs code).
     pub fn to_json(&self) -> Value {
         let mut op = json!({"key": self.key, "kind": self.kind, "public": self.public, "base": self.base()});
@@ -311,6 +330,63 @@ impl Planned {
                 .map(|b| Base { content: None, ..b }),
         })
     }
+}
+
+/// Past this many line pairs, a body edit's changed lines are one hunk
+/// from the first changed line to the last.
+const DIFF_CELLS: usize = 250_000;
+/// The protocol reads at most this many (SPEC §5.3).
+const MAX_HUNKS: usize = 64;
+
+/// Which lines of a symbol a body edit changed, by line hash (SPEC §5.3):
+/// `[[start, end, len], ...]`, lines `start..end` of `before` became `len`
+/// lines. `None` when either side's lines are not known or none differ.
+pub fn hunks(before: &[String], after: &[String]) -> Option<Value> {
+    if before.is_empty() || after.is_empty() || before == after {
+        return None;
+    }
+    let head = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    let tail = before[head..].iter().rev().zip(after[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&before[head..before.len() - tail], &after[head..after.len() - tail]);
+    let one = || json!([[head, head + a.len(), b.len()]]);
+    if a.is_empty() || b.is_empty() || a.len() * b.len() > DIFF_CELLS {
+        return Some(one());
+    }
+    // the longest common subsequence of the middle; the hunks are what it skips
+    let (n, m) = (a.len(), b.len());
+    let mut lcs = vec![0u32; (n + 1) * (m + 1)];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i * (m + 1) + j] =
+                if a[i] == b[j] { lcs[(i + 1) * (m + 1) + j + 1] + 1 } else { lcs[(i + 1) * (m + 1) + j].max(lcs[i * (m + 1) + j + 1]) };
+        }
+    }
+    let mut out: Vec<[usize; 3]> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    let mut open: Option<(usize, usize)> = None;
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            if let Some((si, sj)) = open.take() {
+                out.push([head + si, head + i, j - sj]);
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        open.get_or_insert((i, j));
+        if j < m && (i == n || lcs[i * (m + 1) + j + 1] >= lcs[(i + 1) * (m + 1) + j]) {
+            j += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some((si, sj)) = open {
+        out.push([head + si, head + n, m - sj]);
+    }
+    if out.len() > MAX_HUNKS {
+        return Some(one());
+    }
+    Some(json!(out))
 }
 
 const KINDS: [&str; 7] = ["modify_body", "signature_change", "rename", "insert", "delete", "move", "file_replace"];
@@ -350,7 +426,11 @@ pub fn plan(rel: &str, before: &Shape, after: &Shape) -> Vec<Planned> {
                             .with("new_signature", &n.signature)
                             .with("old_signature", &o.signature)
                     } else {
-                        Planned::new(key, "modify_body", &o.hash, &n.hash)
+                        let body = Planned::new(key, "modify_body", &o.hash, &n.hash);
+                        match hunks(&o.lines, &n.lines) {
+                            Some(h) => body.with_value("hunks", h),
+                            None => body,
+                        }
                     });
                 } else if let Some(at) = appeared.iter().position(|n| n.shape == o.shape) {
                     let n = appeared.remove(at);
@@ -1075,7 +1155,8 @@ pub fn wait_for<T>(
 
 /// `check` the planned keys over `c`: the results as JSON.
 pub fn check_over(c: &mut BlockingClient, planned: &[Planned], timeout: Duration, other: impl FnMut(ServerFrame)) -> Option<Vec<Value>> {
-    let keys: Vec<Value> = planned.iter().map(|p| json!({"key": p.key, "base": p.base(), "kind": p.kind})).collect();
+    // a body edit's hunks too: on lines apart from a teammate's, it commutes (SPEC §5.3)
+    let keys: Vec<Value> = planned.iter().map(|p| json!({"key": p.key, "base": p.base(), "kind": p.kind, "public": p.public})).collect();
     check_keys(c, &keys, timeout, other)
 }
 
@@ -1340,7 +1421,7 @@ pub fn gate(ctx: &Ctx, tool: &str, tool_input: &Value, cwd: &Path, targets: &[Pa
             spawn_daemon(ctx.root, ctx.session, ctx.env);
             let client = client_config(ctx.root, ctx.cfg, &direct_session(ctx.session), crate::harness::current());
             let n = planned.len();
-            let mut all: Vec<Value> = planned.iter().map(|p| json!({"key": p.key, "base": p.base(), "kind": p.kind})).collect();
+            let mut all: Vec<Value> = planned.iter().map(|p| json!({"key": p.key, "base": p.base(), "kind": p.kind, "public": p.public})).collect();
             all.extend(deps);
             let Some(mut got) = direct(&url, client, ctx.env, DIRECT_BUDGET, move |c, left| check_keys(c, &all, left, |_| {})) else {
                 return Gated::default();
@@ -1944,6 +2025,30 @@ mod tests {
 
     fn kinds(ops: &[Planned]) -> Vec<(String, &'static str)> {
         ops.iter().map(|o| (o.key.clone(), o.kind)).collect()
+    }
+
+    #[test]
+    fn a_body_edit_names_the_lines_it_changed() {
+        let before = "def run(xs):\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n    return a + b + c + d\n";
+        // line 1 becomes two lines, line 4 changes
+        let after = before.replace("    a = 1\n", "    a = 1\n    a += 0\n").replace("d = 4", "d = 5");
+        let ops = plan("run.py", &shape_of("run.py", Some(before)), &shape_of("run.py", Some(&after)));
+        assert_eq!(ops[0].kind, "modify_body");
+        assert_eq!(ops[0].public["hunks"], json!([[2, 2, 1], [4, 5, 1]]));
+        // a teammate's check and lease carry them, and they survive the snapshot
+        assert_eq!(Planned::from_json(&ops[0].to_json()).unwrap(), ops[0]);
+        let shape = shape_of("run.py", Some(before));
+        assert_eq!(Shape::from_json(&shape.to_json()).unwrap(), shape);
+        // a snapshot from before lines were kept says nothing about lines
+        let old = json!({"t": "code", "symbols": [["run", "def run(xs)", "h", "s"]]});
+        let Shape::Code(syms) = Shape::from_json(&old).unwrap() else { panic!() };
+        assert!(syms[0].lines.is_empty());
+        assert_eq!(hunks(&syms[0].lines, &["x".to_string()]), None);
+        // a whitespace-only change names none: there is no changed line
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(hunks(&s(&["a", "b"]), &s(&["a", "b"])), None);
+        assert_eq!(hunks(&s(&["a", "b", "c"]), &s(&["a", "c"])), Some(json!([[1, 2, 0]])));
+        assert_eq!(hunks(&s(&["a", "b"]), &s(&["x", "b", "y"])), Some(json!([[0, 1, 1], [2, 2, 1]])));
     }
 
     #[test]

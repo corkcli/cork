@@ -26,6 +26,7 @@ pub mod engine;
 pub mod frames;
 pub mod hash;
 pub mod hlc;
+pub mod lines;
 pub mod log;
 pub mod store;
 pub mod table;

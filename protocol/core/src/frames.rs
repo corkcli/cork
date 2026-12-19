@@ -6,6 +6,8 @@
 //! fields are omitted on encode when empty.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value};
 
 use crate::hlc::Hlc;
@@ -183,6 +185,18 @@ pub struct Lease {
     pub kinds: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent: Option<Intent>,
+    /// Per key, the lines the holder is on (SPEC §5.3): a body lease then
+    /// holds only those, so a body edit on lines apart goes through.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lines: BTreeMap<String, LeaseLines>,
+}
+
+/// The lines of a key a lease holds: `hunks` (`[[start, end, len], ...]`,
+/// as on a body op) on the version `base` names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LeaseLines {
+    pub base: Base,
+    pub hunks: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -218,6 +232,10 @@ pub struct CheckKey {
     /// With a kind, the result also says what a write would do (`would`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// The write's public fields, as its op would carry them: a body edit's
+    /// `hunks` (SPEC §5.3).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub public: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

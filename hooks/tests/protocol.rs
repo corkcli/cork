@@ -199,6 +199,49 @@ fn two_sessions_meet_on_compute_tax() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+const RUN: &str = "def run(xs):\n    a = len(xs)\n    b = sum(xs)\n    c = max(xs)\n    d = min(xs)\n    return a + b + c + d\n";
+
+/// Alice and Bob edit one function at once: lines apart both go in, with
+/// nothing said; the line next to Alice's is held while she is on it.
+#[test]
+fn two_sessions_on_lines_apart_in_one_function_both_go_in() {
+    let (_server, port) = reference_server();
+    let base = std::env::temp_dir().join(format!("collide-proto-lines-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let alice_root = checkout(&base, "alice", "alice@x.com");
+    let bob_root = checkout(&base, "bob", "bob@x.com");
+    for root in [&alice_root, &bob_root] {
+        std::fs::write(root.join("run.py"), RUN).unwrap();
+    }
+    let mut env = Env::default();
+    env.insert("HOME".into(), base.join("home").to_string_lossy().to_string());
+    env.insert("CORK_SERVER_URL".into(), "http://127.0.0.1:9".into());
+    env.insert("CORK_PROTOCOL_URL".into(), format!("ws://127.0.0.1:{port}"));
+    env.insert("CORK_TOKEN".into(), "t".into());
+    env.insert("CORK_REPO_ID".into(), "acme/run".into());
+    let alice_cfg = config::config(Some(&alice_root), &env);
+    let bob_cfg = config::config(Some(&bob_root), &env);
+    let daemon = start_daemon(&alice_root, "alice-1", &env);
+    let alice = proto::Ctx { root: &alice_root, cfg: &alice_cfg, env: &env, session: "alice-1" };
+    let bob = proto::Ctx { root: &bob_root, cfg: &bob_cfg, env: &env, session: "bob-1" };
+
+    // Alice, through her daemon (which leases what she writes), changes `a`
+    let said = write_said(&alice, &edit_in(&alice_root, "run.py", "a = len(xs)", "a = len(list(xs))")).expect("alice goes in");
+    assert_eq!(said, "");
+    assert_eq!(proto::drafts(&env, "alice-1").len(), 1);
+    // Bob changes `d`, three lines below: nothing in his way, nothing to say
+    let said = write_said(&bob, &edit_in(&bob_root, "run.py", "d = min(xs)", "d = min(xs, default=0)")).expect("lines apart go in");
+    assert_eq!(said, "", "no notice for lines apart");
+    assert_eq!(proto::drafts(&env, "bob-1").len(), 1);
+    // `b` sits right under Alice's line: a merge could not keep both
+    let held = write_said(&bob, &edit_in(&bob_root, "run.py", "b = sum(xs)", "b = sum(xs) or 0")).unwrap_err();
+    assert!(held.contains("alice@x.com (claude) is editing run right now"), "{held}");
+
+    proto::bye(&env, "alice-1");
+    daemon.join().unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// What the protocol adds to the gate, the hook that runs before every write:
 /// through the session's daemon, on the hook's own connection, and with the
 /// server unreachable (the write must go ahead within the gate's budget).

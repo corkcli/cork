@@ -275,6 +275,7 @@ impl Client {
             keys: keys.iter().map(|s| s.to_string()).collect(),
             kinds: kinds.iter().map(|s| s.to_string()).collect(),
             intent,
+            ..Default::default()
         })
     }
 
@@ -289,7 +290,7 @@ impl Client {
     /// The pre-write gate: would writes of `kind` on these keys, from this
     /// agent's bases, be accepted?
     pub fn check(&mut self, keys: &[&str], kind: Option<&str>) -> ClientFrame {
-        let keys = keys.iter().map(|k| CheckKey { key: k.to_string(), base: Some(self.base(k)), kind: kind.map(str::to_string) }).collect();
+        let keys = keys.iter().map(|k| CheckKey { key: k.to_string(), base: Some(self.base(k)), kind: kind.map(str::to_string), ..Default::default() }).collect();
         ClientFrame::Check(Check { req: Some(self.next_req()), keys })
     }
 
