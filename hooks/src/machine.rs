@@ -244,6 +244,11 @@ pub fn repo_config(root: &Path, env: &Env) -> Option<config::Config> {
         return None;
     }
     let repo_id = repo_id_for(root);
+    // in a room, every repo's agents report to it: the host's own server, or
+    // this member's tunnel into it (room.rs), until `cork comms cloud`
+    if let Some((server, token)) = crate::room::room_endpoint(env) {
+        return Some(config::Config { server, token, repo_id, verify: String::new(), local_parse: true, machine_local: true });
+    }
     let cloud = mode == "cloud" && is_hosted(&repo_id);
     let machine_local = !cloud;
     let (server, token) = if cloud {
@@ -4374,6 +4379,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("cork statusline on", "Cork in Claude Code's status line: agents here, writes it stopped today"),
     ("cork badge off", "stop ending your agents' pull requests with Cork's badge"),
     ("cork today", "your day: what your agents did, what Cork caught, what is left open"),
+    ("cork room host|join CODE", "work with the people on this network, no cloud: a room, sealed end to end (post-quantum)"),
+    ("cork comms room|cloud", "report to the room or to the cloud, as you come and go (cloud also syncs)"),
     ("cork pings on|off", "desktop notices when something matters (catches and finished handoffs by default)"),
     ("cork sound on|off", "a short sound when Cork blocks a collision (off by default)"),
     ("cork reads full|outline", "whether a big mapped file's whole-file Read gets its outline first (outline by default)"),

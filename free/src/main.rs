@@ -348,6 +348,7 @@ mod moves;
 mod repo;
 mod report;
 mod semantics;
+mod room;
 mod store;
 mod supervise;
 // every HTTPS client the server builds: post-quantum TLS
@@ -363,7 +364,7 @@ use rmcp::transport::streamable_http_server::tower::{
     StreamableHttpServerConfig, StreamableHttpService,
 };
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -612,8 +613,9 @@ pub(crate) fn authorize_full(
     let scope = app.aliases.scope_for(&workspace, &repo_id);
     // on one machine every agent is the same person, and everything that
     // tells agents about each other compares people: locally, each agent
-    // session is its own identity, so your agents are each other's teammates
-    let user_id = if local::active() {
+    // session is its own identity, so your agents are each other's teammates.
+    // A room's member is a person of their own (room.rs), as in the cloud
+    let user_id = if local::active() && !crate::room::is_member_uid(&principal.uid) {
         local::agent_identity(&principal.label(), &text(body, "session"))
     } else {
         principal.label()
@@ -3205,6 +3207,40 @@ async fn local_summary_endpoint(
     Json(answer)
 }
 
+/// Rooms are this machine's own business: only its own credential (the
+/// local server's token file) opens, joins, leaves or closes one. A room
+/// member's token, which reaches every other route here, never these.
+fn machine_owner(headers: &HeaderMap) -> bool {
+    if !local::active() {
+        return false;
+    }
+    let given = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+    let own = std::fs::read_to_string(local::dir().join("token")).unwrap_or_default();
+    !own.trim().is_empty() && given.trim() == own.trim()
+}
+
+/// `cork room host|code|close|join|leave|status`, `cork comms lan|relay|auto` (room.rs).
+async fn local_room_endpoint(
+    State(app): State<Arc<App>>, Path(action): Path<String>, headers: HeaderMap, Json(body): Json<Value>,
+) -> Json<Value> {
+    if !machine_owner(&headers) {
+        return Json(json!({"ok": false, "error": "rooms are run from this machine only (cork room ...)"}));
+    }
+    let port = std::fs::read_to_string(local::dir().join("port")).ok().and_then(|p| p.trim().parse::<u16>().ok()).unwrap_or(0);
+    // this machine's Cork sign-in, for the relay (the CLI reads it)
+    let relay = body.get("relay").and_then(crate::room::RelayCreds::from_json);
+    Json(match action.as_str() {
+        "host" => crate::room::open(Arc::clone(&app.store), &text(&body, "name"), port, relay).await,
+        "code" => crate::room::new_code(&app.store),
+        "close" => crate::room::close(&app.store),
+        "join" => crate::room::enter(&text(&body, "room_code"), &text(&body, "host"), body.get("hello").unwrap_or(&json!({})), &text(&body, "via"), relay).await,
+        "via" => crate::room::set_via(&text(&body, "via"), relay),
+        "leave" => crate::room::leave(),
+        "status" => crate::room::status(&app.store),
+        _ => json!({"ok": false, "error": "unknown room action"}),
+    })
+}
+
 /// One batch of this machine's record, for `cork sync` to send on
 /// (see [`local::export`]).
 async fn local_export_endpoint(
@@ -3711,6 +3747,9 @@ pub(crate) fn build_router(app: &Arc<App>) -> Router {
         .route("/local/summary", post(local_summary_endpoint))
         .route("/today", post(today_endpoint))
         .route("/local/export", post(local_export_endpoint))
+        .route("/local/room/:action", post(local_room_endpoint))
+        // Cork's relay, for room members away from the room's network
+        .route("/room/v1/relay", get(crate::room::relay_endpoint))
         .route("/machine/connect", post(machine_connect_endpoint))
         .route("/machine/status", post(machine_status_endpoint))
         .route("/machine/import", post(machine_import_endpoint))
@@ -4057,6 +4096,8 @@ async fn serve_main() {
     if let (Some(port), Ok(_)) = (local_port, &bound) {
         local::write_port(port);
         local::watch_for_update(app.store.clone());
+        // a room this machine hosted, or was in, before it restarted
+        crate::room::resume(app.store.clone(), port);
         // the free version's long-lived process: brings Cork into agent tools installed since
         #[cfg(feature = "cli")]
         cork_hooks::harnesses::watch(cork_hooks::config::env_map());

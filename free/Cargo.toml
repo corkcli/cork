@@ -26,7 +26,7 @@ embeddings = ["dep:fastembed"]
 
 [dependencies]
 axum = { version = "0.7", features = ["json", "ws"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util", "sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
@@ -72,6 +72,13 @@ rayon = "1.12"
 mimalloc = { version = "0.1", default-features = false, optional = true }
 # mi_collect: the memory watchdog hands freed memory back (membudget.rs)
 libmimalloc-sys = { version = "0.1", optional = true, features = ["extended"] }
+
+# rooms (room.rs): SPAKE2 over a room's code, and from aws-lc-rs (already
+# here for TLS) ML-KEM-768, ChaCha20-Poly1305, HKDF and HMAC
+spake2 = "0.4"
+aws-lc-rs = "1.19"
+# the room relay's client: a WebSocket to Cork's server, over Cork's TLS
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 
 # the real-time protocol (protocol_ws.rs): the sans-IO engine and the code
 # domain, both builds
