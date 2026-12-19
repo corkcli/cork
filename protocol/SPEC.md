@@ -215,7 +215,7 @@ resolve(scope, session, op):
         if check_hash and hash_at(st, from) known and ≠ op.base.hash:
                                          reject invalid ("base hash")
         check_hash ← false                           # only the named key's hash is checked
-        if history does not reach back to from: reject conflict (theirs = what is left)
+        if history does not reach back to from: reject conflict (theirs = what is left, live drafts and promoted)
 
         follow ← none;  conflicts ← [];  walked_move ← false
         for e in st.history where e.version > from, oldest first:
@@ -225,6 +225,8 @@ resolve(scope, session, op):
             if e.author = session:                   # own pipelined ops never conflict
                 if e.moved_to and conflicts = []: follow ← e.moved_to; break
                 continue
+            if not e.moved_to and not e.promoted and not live_draft(e):
+                continue                             # walked away from (§5.1): in nobody's way
             match table[op.kind][e.kind]:
                 commute                       → rebased += e
                 rekey and e.moved_to, no conflicts yet → follow ← e.moved_to; break
@@ -300,7 +302,9 @@ start = max(version_of_hash(st, C), base.version)      # then §5 from there, no
   key that may still be in their checkouts: what that copy may be missing.
   A draft is left out once its session is gone and either an op was
   promoted over it (it was in that commit, or left behind) or it is older
-  than `draft_ttl_ms` (7 days by default).
+  than `draft_ttl_ms` (7 days by default). That test is `live_draft(e)`:
+  §5's walk skips a draft that fails it, so a draft walked away from is
+  no conflict either.
 - After a conflict the writer merges locally; the merged content is new to
   the server, so the retry MUST use the reject's `current` (`version` +
   chain `hash`). Acks give `{version, hash}` for the next op.
