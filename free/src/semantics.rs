@@ -250,14 +250,23 @@ pub fn apply_parse(
 /// read or wrote it, name to signature. A "rename" of a name it never had is
 /// its new name added; an absence of one is no removal; a signature the copy
 /// already had is the other copy's change, unconfirmed, and blocks no one.
+/// And the other way round: a name the copy already had is not one this
+/// write added. A copy on an older base than the record "added" every
+/// symbol the record's copy had since dropped, and those went out to
+/// teammates as code in flight to build against (the e2e of 2026-12-18:
+/// `IssueFilter`, `ME` and `comment`, there all along).
 pub fn across_copies(events: Vec<Value>, own: &Map<String, Value>) -> Vec<Value> {
     events
         .into_iter()
         .filter_map(|event| {
             let symbol = field(&event, "symbol");
             match event.get("kind").and_then(Value::as_str) {
+                Some("added") if own.contains_key(&symbol) => None,
                 Some("renamed") if !own.contains_key(&symbol) => {
                     let new_name = field(&event, "new_name");
+                    if own.contains_key(&new_name) {
+                        return None;
+                    }
                     let signature = field(&event, "signature_after");
                     Some(json!({
                         "symbol": new_name, "kind": "added", "detail": signature,
@@ -408,5 +417,21 @@ mod semantics_ported_tests {
         let (_, events) = apply(Some(&record), "def f(a, b):\n    pass\n\ndef g():\n    pass\n", 2.0);
         assert_eq!(events[0]["kind"], "modified");
         assert_eq!(events[0]["signature_change"], true);
+    }
+
+    #[test]
+    fn a_name_the_own_copy_had_is_not_added_across_copies() {
+        // the record's copy dropped `old` and renamed `before` to `after`;
+        // this agent's copy, on the older base, still has all three
+        let (record, _) = apply(None, "def keep():\n    pass\n\ndef after():\n    pass\n", 1.0);
+        let (_, events) = apply(
+            Some(&record),
+            "def keep():\n    pass\n\ndef old():\n    pass\n\ndef before():\n    pass\n\ndef mine():\n    pass\n",
+            2.0,
+        );
+        let own: Map<String, Value> = ["keep", "old", "before", "after"].iter().map(|n| (n.to_string(), json!(""))).collect();
+        let kept = across_copies(events, &own);
+        let added: Vec<&str> = kept.iter().filter(|e| e["kind"] == "added").filter_map(|e| e["symbol"].as_str()).collect();
+        assert_eq!(added, vec!["mine"], "{kept:?}");
     }
 }
