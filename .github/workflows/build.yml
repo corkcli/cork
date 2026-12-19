@@ -1,8 +1,10 @@
 name: build
 
-# Only what the jobs build and test starts them: a change to the plugin, the
-# skills or the docs alone runs nothing. Pushes run on main; a branch is
-# built once, by its pull request, not twice.
+# Every change to what Cork ships, checked before it merges and again on
+# main: the hooks, the `cork` program and its engine, the parser and the
+# protocol on Linux, macOS and Windows; the npm CLI, the Python SDK, the
+# VS Code extension and the desktop app on Linux. A change to the docs or
+# the skills alone runs nothing. Actions cost nothing in a public repo.
 on:
   push:
     branches: [main]
@@ -11,6 +13,12 @@ on:
       - "core/**"
       - "free/**"
       - "protocol/**"
+      - "tests/**"
+      - "scripts/*smoke.py"
+      - "npm/**"
+      - "python/**"
+      - "vscode/**"
+      - "app/**"
       - ".github/workflows/build.yml"
   pull_request:
     paths:
@@ -18,15 +26,30 @@ on:
       - "core/**"
       - "free/**"
       - "protocol/**"
+      - "tests/**"
+      - "scripts/*smoke.py"
+      - "npm/**"
+      - "python/**"
+      - "vscode/**"
+      - "app/**"
       - ".github/workflows/build.yml"
 
+# a new push to a pull request stops the run for the push before it
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  build:
+  rust:
+    name: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -35,17 +58,19 @@ jobs:
           workspaces: |
             hooks
             free
-      # The suites are written for Linux and run there, as the source repo's
-      # own CI runs them; macOS and Windows build both programs, so a change
-      # that breaks either platform's build still fails here. (Windows' unit
-      # tests assume Unix paths and shells; macOS's timing tests are flaky
-      # on shared runners.)
-      - name: Test the hooks
+            core
+            protocol
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      # The suites are written for Linux and run there; macOS and Windows
+      # build both programs and play them end to end, so a change that breaks
+      # either platform still fails here. (Windows' unit tests assume Unix
+      # paths and shells; macOS's timing tests are flaky on shared runners.)
+      - name: Test the hooks (unit and end to end; the end-to-end tests build free/)
         if: runner.os == 'Linux'
         working-directory: hooks
-        run: cargo test --release
+        run: cargo test --release --no-fail-fast
       - name: Build the hooks
-        if: runner.os != 'Linux'
         working-directory: hooks
         run: cargo build --release
       - name: Build cork
@@ -55,3 +80,64 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: free
         run: cargo test --release
+      - name: Test the parser
+        if: runner.os == 'Linux'
+        working-directory: core
+        run: cargo test --release
+      - name: Test the protocol (engine, domains, reference server, conformance)
+        if: runner.os == 'Linux'
+        working-directory: protocol
+        run: cargo test --release
+      - name: One agent session through the real hook commands
+        run: |
+          exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
+          python scripts/hook_smoke.py "hooks/target/release/cork-hook$exe"
+      - name: The free version, end to end
+        if: runner.os != 'macOS'
+        run: |
+          exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
+          python scripts/free_smoke.py "free/target/release/cork$exe"
+      - name: The hooks against a recorded server (tests/)
+        env:
+          CORK_NATIVE_INSTALL: "0"
+        run: |
+          pip install "pytest>=8"
+          python -m pytest tests -q -rf
+
+  packages:
+    name: npm, Python, VS Code, app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: npm CLI (corkcli)
+        working-directory: npm
+        run: |
+          node --check bin/cork.js
+          node bin/cork.js --help > /dev/null
+          npm pack --dry-run
+      - name: Python SDK (cork-sdk)
+        working-directory: python
+        run: |
+          pip install -e ".[test]"
+          python -m pytest -q
+      - name: VS Code extension
+        working-directory: vscode
+        run: |
+          npm ci
+          npm run compile
+      - name: Protocol TypeScript client
+        working-directory: protocol/clients/ts
+        run: |
+          npm install
+          npm test
+      - name: Desktop app
+        working-directory: app
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build

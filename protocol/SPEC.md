@@ -752,7 +752,7 @@ Reserved. A git remote helper (`git-remote-cork`, invoked for
 
 ## 23. Integration: Cork's server
 
-Cork's server (`server/cork-rs`, `protocol_ws.rs`) runs the Engine in
+Cork's engine (`free/`, `protocol_ws.rs`) runs the Engine in
 both of its builds (cloud and the free local server).
 
 **For clients (the hooks):**

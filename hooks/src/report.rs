@@ -639,10 +639,12 @@ NEVER spawn further fixers."
 }
 
 /// Certified applier, auto mode only: word-boundary rename substitutions,
-/// applied ONLY if the file on disk is byte-identical to what was just
-/// reported (compare-and-swap — never guess on a moved file). The fix is
-/// re-reported under agent=collide-autofix and its response discarded: fixers
-/// never chain, which is the loop guard.
+/// applied ONLY if the file on disk is still exactly what was just reported
+/// (compare-and-swap — never guess on a moved file). A report carries the
+/// file's text with Windows line endings as \n (`text_of_source`), so the
+/// file is compared that way and rewritten with its own line endings. The
+/// fix is re-reported under agent=collide-autofix and its response
+/// discarded: fixers never chain, which is the loop guard.
 #[allow(clippy::too_many_arguments)]
 fn apply_mechanical(
     response: &Value,
@@ -673,10 +675,11 @@ fn apply_mechanical(
     if renames.is_empty() || budget.is_zero() {
         return String::new();
     }
-    let Ok(on_disk) = std::fs::read_to_string(target) else { return String::new() };
-    if on_disk != reported_content {
+    let Ok(bytes) = std::fs::read(target) else { return String::new() };
+    if text_of_source(&bytes) != reported_content {
         return String::new();
     }
+    let Ok(on_disk) = String::from_utf8(bytes) else { return String::new() };
     let mut fixed = on_disk;
     let mut applied: Vec<String> = Vec::new();
     for fix in &renames {
@@ -698,7 +701,7 @@ fn apply_mechanical(
     let mut payload = meta.clone();
     payload.insert("repo_id".into(), json!(cfg.repo_id));
     payload.insert("path".into(), json!(rel));
-    payload.extend(cfg.source_fields(&rel, &fixed));
+    payload.extend(cfg.source_fields(&rel, &text_of_source(fixed.as_bytes())));
     payload.insert("agent".into(), json!("collide-autofix"));
     let _ = http::post(
         &cfg.server,

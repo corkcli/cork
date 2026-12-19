@@ -1,0 +1,91 @@
+{
+  "name": "cork",
+  "displayName": "Cork — Live Agent Awareness",
+  "description": "See where your teammates' AI agents (and humans) are editing, right in your gutter — with conflicts flagged before you write into them.",
+  "version": "0.1.0",
+  "publisher": "corkcli",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/corkcli/cork",
+    "directory": "vscode"
+  },
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other", "SCM Providers"],
+  "keywords": ["collaboration", "ai agents", "merge conflicts", "mcp", "cork", "corkcli", "collide"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        { "id": "cork", "title": "Cork", "icon": "$(broadcast)" }
+      ]
+    },
+    "views": {
+      "cork": [
+        { "id": "corkTeam", "name": "Team", "icon": "$(broadcast)" }
+      ]
+    },
+    "commands": [
+      { "command": "cork.refresh", "title": "Cork: Refresh" },
+      { "command": "cork.openDashboard", "title": "Cork: Open Dashboard" },
+      { "command": "collide.refresh", "title": "Cork: Refresh (old command id)" },
+      { "command": "collide.openDashboard", "title": "Cork: Open Dashboard (old command id)" }
+    ],
+    "menus": {
+      "commandPalette": [
+        { "command": "collide.refresh", "when": "false" },
+        { "command": "collide.openDashboard", "when": "false" }
+      ]
+    },
+    "configuration": {
+      "title": "Cork",
+      "properties": {
+        "cork.pollSeconds": {
+          "type": "number",
+          "default": 8,
+          "description": "How often to fetch team activity (seconds)."
+        },
+        "cork.dashboardUrl": {
+          "type": "string",
+          "default": "https://corkcli.com",
+          "description": "The Cork dashboard to open from the status bar."
+        },
+        "cork.ignoreUsers": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "User emails whose edits should not be shown in the gutter (e.g. your own)."
+        },
+        "collide.pollSeconds": {
+          "type": "number",
+          "default": 8,
+          "description": "How often to fetch team activity (seconds).",
+          "deprecationMessage": "Renamed to cork.pollSeconds. Still read while cork.pollSeconds is not set."
+        },
+        "collide.dashboardUrl": {
+          "type": "string",
+          "default": "https://corkcli.com",
+          "description": "The Cork dashboard to open from the status bar.",
+          "deprecationMessage": "Renamed to cork.dashboardUrl. Still read while cork.dashboardUrl is not set."
+        },
+        "collide.ignoreUsers": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "User emails whose edits should not be shown in the gutter (e.g. your own).",
+          "deprecationMessage": "Renamed to cork.ignoreUsers. Still read while cork.ignoreUsers is not set."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

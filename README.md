@@ -136,8 +136,22 @@ npx skills add corkcli/cork
 | `plugin/` | The Claude Code and Codex plugin | MIT |
 | `listings/` | The plugin as each plugin directory lists it, skills and MCP server with no hooks: `claude/` for Claude's, `chatgpt/` for ChatGPT's | MIT |
 | `skills/` | Cork's official agent skills | MIT |
+| `npm/` | `npx corkcli`: installs `cork` on a machine and sets it up for your agent tools | MIT |
+| `python/` | `cork-sdk`, Cork's Python SDK | MIT |
+| `vscode/` | Cork's VS Code extension | MIT |
+| `app/` | Cork, the desktop app | [FSL-1.1-MIT](app/LICENSE.md) |
 
-The engine's license lets you use, change and share it for anything except offering a competing product or service; each version becomes MIT two years after its release.
+The engine's and the app's license lets you use, change and share them for anything except offering a competing product or service; each version becomes MIT two years after its release.
+
+## Downloads
+
+Everything here is built and released from this repository, in [Releases](https://github.com/corkcli/cork/releases):
+
+- **`cork` and the hooks**, `hooks-vN`: signed builds for macOS, Linux and Windows. `curl -fsSL https://corkcli.com/install.sh | sh` or `npx corkcli` installs the right one and checks its signature.
+- **The desktop app**, `app-vX.Y.Z`: installers for macOS, Windows and Linux.
+- **The VS Code extension**, `vscode-vX.Y.Z`: the .vsix.
+- **The Python SDK**, `python-vX.Y.Z`: the wheel and the sdist.
+- **The npm CLI**: [`corkcli` on npm](https://www.npmjs.com/package/corkcli).
 
 ---
 

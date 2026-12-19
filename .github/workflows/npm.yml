@@ -1,0 +1,53 @@
+name: npm
+
+# The npm CLI, `corkcli` (npm/): published to npm, with provenance, when
+# npm/package.json carries a version npm does not have yet. A run whose
+# version is already there publishes nothing.
+#
+# npm trusts this workflow once it is set as the package's trusted publisher
+# (npmjs.com → corkcli → Settings → Trusted publishing → GitHub Actions:
+# organization corkcli, repository cork, workflow npm.yml). An NPM_TOKEN
+# secret works instead. With neither, a new version's run fails at publish.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "npm/**"
+      - ".github/workflows/npm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24" }
+      - id: version
+        run: |
+          v="$(node -p "require('./npm/package.json').version")"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [ -n "$(npm view "corkcli@$v" version 2>/dev/null)" ]; then
+            echo "corkcli@$v is on npm already: nothing to publish"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: publish corkcli@${{ steps.version.outputs.version }}
+        if: steps.version.outputs.publish == 'true'
+        working-directory: npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          # trusted publishing needs npm 11.5 or later
+          npm install -g npm@11
+          if [ -n "$NPM_TOKEN" ]; then echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > "$HOME/.npmrc"; fi
+          npm publish --provenance --access public

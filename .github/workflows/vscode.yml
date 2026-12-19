@@ -1,0 +1,76 @@
+name: vscode
+
+# The VS Code extension (vscode/). Every version gets a GitHub release here,
+# `vscode-vX.Y.Z`, with its .vsix (VS Code → Extensions → … → Install from
+# VSIX). With a VSCE_PAT secret (an Azure DevOps token for the publisher
+# corkcli) the same version goes to the Visual Studio Marketplace, and with
+# OVSX_PAT to Open VSX (Cursor, Windsurf and VSCodium install from there).
+on:
+  push:
+    branches: [main]
+    paths:
+      - "vscode/**"
+      - ".github/workflows/vscode.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vscode
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: vscode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="$(node -p "require('./package.json').version")"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "vscode-v$v" >/dev/null 2>&1; then
+            echo "vscode-v$v is released already"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: package
+        if: steps.version.outputs.new == 'true'
+        env:
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          npm ci
+          npm run compile
+          npx --yes @vscode/vsce@3 package --out "cork-$V.vsix"
+      - name: release vscode-v${{ steps.version.outputs.version }}
+        if: steps.version.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "vscode-v$V" --target "$GITHUB_SHA" --latest=false --title "Cork for VS Code $V" \
+            --notes "Cork's VS Code extension $V. Install the .vsix: VS Code → Extensions → … → Install from VSIX." "cork-$V.vsix"
+      - name: Visual Studio Marketplace
+        if: steps.version.outputs.new == 'true'
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          if [ -z "$VSCE_PAT" ]; then echo "VSCE_PAT is not set: not published to the Marketplace"; exit 0; fi
+          npx --yes @vscode/vsce@3 publish --packagePath "cork-$V.vsix"
+      - name: Open VSX
+        if: steps.version.outputs.new == 'true'
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          if [ -z "$OVSX_PAT" ]; then echo "OVSX_PAT is not set: not published to Open VSX"; exit 0; fi
+          npx --yes ovsx@0 publish "cork-$V.vsix" -p "$OVSX_PAT"
