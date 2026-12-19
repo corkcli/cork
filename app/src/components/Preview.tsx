@@ -5,7 +5,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { routeMatches, touchOf } from "../../shared/touch";
-import type { Touch } from "../../shared/types";
+import type { PreviewTarget, Touch } from "../../shared/types";
 import { openFile, presenceChanged, runPreview } from "../actions";
 import { agentColor, busy, get, set, useStore } from "../store";
 import { Cursor, Icon } from "./bits";
@@ -41,11 +41,18 @@ function NotRunning({ onUrl }: { onUrl: (url: string) => void }) {
           <div className="log" ref={logRef}>
             {preview.log || "…"}
           </div>
-          {preview.state === "failed" && (
-            <button className="btn primary" onClick={() => runPreview(preview.target)}>
-              Try again
-            </button>
-          )}
+          <div style={{ display: "flex", gap: 6 }}>
+            {preview.state === "failed" ? (
+              <button className="btn primary" onPointerDown={() => runPreview(preview.target)}>
+                Try again
+              </button>
+            ) : (
+              <button className="btn" onPointerDown={() => window.cork.stopPreview()}>
+                Stop
+              </button>
+            )}
+          </div>
+          <OtherTargets current={preview.target} targets={preview.targets} />
         </div>
       </div>
     );
@@ -59,8 +66,8 @@ function NotRunning({ onUrl }: { onUrl: (url: string) => void }) {
         <p>Run it here and watch every change land live, yours, your teammates' and every agent's.</p>
         {targets.length > 0 ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 6, width: "100%" }}>
-            {targets.slice(0, 5).map((t, i) => (
-              <button key={t.dir + t.command} className={`btn ${i === 0 ? "primary big" : ""}`} style={{ justifyContent: "space-between" }} onClick={() => runPreview(t)}>
+            {targets.slice(0, 6).map((t, i) => (
+              <button key={t.dir + t.command} className={`btn ${i === 0 ? "primary big" : ""}`} style={{ justifyContent: "space-between" }} onPointerDown={() => runPreview(t)}>
                 <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <Icon name="play" size={11} />
                   {t.label}
@@ -82,6 +89,55 @@ function NotRunning({ onUrl }: { onUrl: (url: string) => void }) {
         </div>
       </div>
     </div>
+  );
+}
+
+const key = (t: PreviewTarget) => `${t.dir}|${t.command}`;
+
+/** After a run fails, or while one starts: the other ways to run the repo. */
+function OtherTargets({ current, targets }: { current: PreviewTarget; targets: PreviewTarget[] }) {
+  const others = targets.filter((t) => key(t) !== key(current));
+  if (!others.length) return null;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6, width: "100%", marginTop: 6 }}>
+      <div className="muted" style={{ fontSize: 11.5, textAlign: "left" }}>
+        Run something else
+      </div>
+      {others.slice(0, 6).map((t) => (
+        <button key={key(t)} className="btn" style={{ justifyContent: "space-between" }} onPointerDown={() => runPreview(t)}>
+          <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Icon name="play" size={11} />
+            {t.label}
+          </span>
+          <code className="muted" style={{ fontSize: 11 }}>
+            {t.command}
+          </code>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** What is running, and a switch to run something else instead. */
+function RunningPicker() {
+  const preview = useStore((s) => s.preview);
+  if (preview.state !== "running" || preview.targets.length < 2) return null;
+  return (
+    <select
+      className="select"
+      value={key(preview.target)}
+      title="Run something else"
+      onChange={(e) => {
+        const next = preview.targets.find((t) => key(t) === e.target.value);
+        if (next) void runPreview(next);
+      }}
+    >
+      {preview.targets.map((t) => (
+        <option key={key(t)} value={key(t)}>
+          {t.label}
+        </option>
+      ))}
+    </select>
   );
 }
 
@@ -195,6 +251,7 @@ function Running({ url, onClose }: { url: string; onClose?: () => void }) {
           <Icon name="reload" />
         </button>
         <input className="address" value={address} onChange={(e) => setAddress(e.target.value)} onKeyDown={(e) => e.key === "Enter" && go(address)} spellCheck={false} />
+        <RunningPicker />
         <div className="segmented">
           {(Object.keys(DEVICES) as Array<keyof typeof DEVICES>).map((d) => (
             <button key={d} className={device === d ? "on" : ""} onClick={() => setDevice(d)} title={d} style={{ padding: "0 8px" }}>

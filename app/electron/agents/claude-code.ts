@@ -75,7 +75,7 @@ export class ClaudeCodeSession extends Session {
     if (this.info.model && this.info.model !== "default") args.push("--model", this.info.model);
     if (this.sessionId) args.push("--resume", this.sessionId);
     const cork = corkBinary();
-    if (cork && !claudeHasCorkHooks()) args.push("--settings", claudeHookSettings(cork));
+    if (cork && !claudeHasCorkHooks(this.host.root)) args.push("--settings", claudeHookSettings(cork));
 
     // the person's own sign-in, not an API key that happens to be in the
     // environment, and none of the variables of a Claude Code session this

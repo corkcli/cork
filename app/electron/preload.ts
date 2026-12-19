@@ -18,12 +18,23 @@ const api: CorkApi = {
   openRepoAt: (dir) => ipcRenderer.invoke("repo:openAt", dir),
   recentRepos: () => ipcRenderer.invoke("repo:recent"),
   currentRepo: () => ipcRenderer.invoke("repo:current"),
+  closeRepo: () => ipcRenderer.invoke("repo:close"),
   listFiles: () => ipcRenderer.invoke("files:list"),
   readFile: (path) => ipcRenderer.invoke("files:read", path),
   writeFile: (path, text) => ipcRenderer.invoke("files:write", path, text),
   onFilesChanged: on("files:changed"),
+  disk: (scheme, op, path, a, b) => ipcRenderer.invoke("disk", scheme, op, path, a, b),
+  onDiskChanged: on("disk:changed"),
+  createFile: (path) => ipcRenderer.invoke("files:create", path),
+  mkdir: (path) => ipcRenderer.invoke("files:mkdir", path),
+  rename: (from, to) => ipcRenderer.invoke("files:rename", from, to),
+  trash: (path) => ipcRenderer.invoke("files:trash", path),
+  reveal: (path) => ipcRenderer.send("files:reveal", path),
+  search: (query, flags) => ipcRenderer.invoke("files:search", query, flags),
+  onSettings: on("settings"),
 
   corkStatus: () => ipcRenderer.invoke("cork:status"),
+  codeSharing: () => ipcRenderer.invoke("cork:codeSharing"),
   installCork: () => ipcRenderer.invoke("cork:install"),
   corkLogin: () => ipcRenderer.invoke("cork:login"),
   onTeammates: on("teammates"),
@@ -47,6 +58,16 @@ const api: CorkApi = {
   stopPreview: () => ipcRenderer.invoke("preview:stop"),
   onPreview: on("preview:state"),
 
+  services: () => ipcRenderer.invoke("services:get"),
+  startService: (id) => ipcRenderer.invoke("services:start", id),
+  stopService: (id) => ipcRenderer.invoke("services:stop", id),
+  refreshServices: () => ipcRenderer.invoke("services:refresh"),
+  onServices: on("services"),
+
+  templates: () => ipcRenderer.invoke("templates:list"),
+  createProject: (request) => ipcRenderer.invoke("project:create", request),
+  onProjectProgress: on("project:progress"),
+
   live: () => ipcRenderer.invoke("live:get"),
   onLive: on("live:frame"),
   onLiveState: on("live:state"),
@@ -54,6 +75,8 @@ const api: CorkApi = {
 
   openExternal: (url) => ipcRenderer.send("open:external", url),
   onMenu: on("menu"),
+  zoom: (step) => ipcRenderer.send("zoom", step),
+  themeChanged: (dark, titleBar) => ipcRenderer.send("theme:changed", dark, titleBar),
 };
 
 contextBridge.exposeInMainWorld("cork", api);

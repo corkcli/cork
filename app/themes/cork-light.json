@@ -1,0 +1,23 @@
+{
+  "$schema": "vscode://schemas/color-theme",
+  "name": "Cork Light",
+  "include": "./light_modern.json",
+  "colors": {
+    "focusBorder": "#B98A0099",
+    "progressBar.background": "#B98A00",
+    "badge.background": "#FFC61A",
+    "badge.foreground": "#0A0A0A",
+    "activityBarBadge.background": "#FFC61A",
+    "activityBarBadge.foreground": "#0A0A0A",
+    "activityBar.activeBorder": "#B98A00",
+    "button.background": "#FFC61A",
+    "button.foreground": "#0A0A0A",
+    "button.hoverBackground": "#FFD24D",
+    "tab.activeBorderTop": "#B98A00",
+    "panelTitle.activeBorder": "#B98A00",
+    "editorCursor.foreground": "#17171A",
+    "list.highlightForeground": "#946800",
+    "statusBarItem.remoteBackground": "#FFC61A",
+    "statusBarItem.remoteForeground": "#0A0A0A"
+  }
+}

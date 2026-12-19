@@ -15,12 +15,14 @@ import type {
   Presence,
   PreviewState,
   RepoInfo,
+  ServicesSnapshot,
   Settings,
   Teammate,
   Touch,
   Typing,
 } from "../shared/types";
 import { colorFor, shortName } from "../shared/types";
+import { DEFAULT_DOCKS, type DockId, type Docks, type Editors, emptyEditors, type Tab, type ViewId } from "./layout-model";
 
 export type AgentView = {
   info: AgentInfo;
@@ -33,18 +35,52 @@ export type AgentView = {
 
 export type PeerView = { peer: Peer; name: string; color: string; presence?: Presence };
 
+/** What is being dragged, and where it would land. */
+export type DragItem = { kind: "tab"; tab: Tab; from: string; label: string } | { kind: "view"; view: ViewId; from: DockId; label: string };
+export type DropTarget =
+  | { kind: "tabs"; group: string; index: number; x: number }
+  | { kind: "group"; group: string; edge: "center" | "left" | "right" | "top" | "bottom" }
+  | { kind: "dock"; dock: DockId; index: number };
+export type Drag = { item: DragItem; x: number; y: number; target: DropTarget | null };
+
+/** A right-click menu: rows run on press, separators between groups. */
+export type MenuItem = { label: string; hint?: string; run: () => void; disabled?: boolean; danger?: boolean } | "-";
+export type Menu = { x: number; y: number; items: MenuItem[] };
+
+/** The studio's shape: which view the stage shows, and what is open. */
+export type Studio = {
+  mode: "preview" | "code" | "running";
+  sidebar: boolean;
+  chat: boolean;
+  chatWidth: number;
+  /** what sits beside the code (null: the code alone, no file tree) */
+  codeSide: "files" | "search" | "problems" | "extensions" | null;
+  codeSideWidth: number;
+};
+
+export const DEFAULT_STUDIO: Studio = { mode: "preview", sidebar: true, chat: true, chatWidth: 400, codeSide: "files", codeSideWidth: 240 };
+
 export type State = {
   ready: boolean;
+  studio: Studio;
+  settingsOpen: boolean;
+  services: ServicesSnapshot;
+  /** when the between-agents thread was last read */
+  feedSeen: number;
+  codeSeen: boolean;
   repo: RepoInfo | null;
   recent: string[];
   settings: Settings | null;
   cork: CorkStatus | null;
   claude: { path?: string; version?: string };
-  view: "preview" | "code";
-  sidebar: boolean;
+  /** VS Code's editor services are up (the editor, themes, extensions) */
+  engine: boolean;
+  docks: Docks;
+  editors: Editors;
+  drag: Drag | null;
+  menu: Menu | null;
   files: FileEntry[];
-  tabs: string[];
-  active: string | null;
+  /** the file each group shows, for presence: group id -> repo path */
   dirty: Record<string, boolean>;
   /** a path changed on disk, and when: the editor reloads it */
   changed: Record<string, number>;
@@ -57,22 +93,36 @@ export type State = {
   route: string;
   following: string | null;
   palette: boolean;
-  settingsOpen: boolean;
+  /** what the palette opens with: "" files, ">" commands, "repos" */
+  paletteText: string;
+  /** the theme's kind, from the colour theme in use */
+  dark: boolean;
+  /** bumps when file icons change (another icon theme, a new language) */
+  icons: number;
+  problems: { errors: number; warnings: number };
+  /** the focused editor's cursor, for the status bar */
+  cursor: { line: number; column: number; language?: string } | null;
   toast: string | null;
 };
 
 let state: State = {
   ready: false,
+  studio: DEFAULT_STUDIO,
+  settingsOpen: false,
+  services: { services: [], states: {}, preview: null },
+  feedSeen: Date.now(),
+  codeSeen: false,
   repo: null,
   recent: [],
   settings: null,
   cork: null,
   claude: {},
-  view: "preview",
-  sidebar: true,
+  engine: false,
+  docks: DEFAULT_DOCKS,
+  editors: emptyEditors(),
+  drag: null,
+  menu: null,
   files: [],
-  tabs: [],
-  active: null,
   dirty: {},
   changed: {},
   agents: {},
@@ -84,7 +134,11 @@ let state: State = {
   route: "/",
   following: null,
   palette: false,
-  settingsOpen: false,
+  paletteText: "",
+  dark: true,
+  icons: 0,
+  problems: { errors: 0, warnings: 0 },
+  cursor: null,
   toast: null,
 };
 
@@ -105,6 +159,34 @@ export function set(patch: Partial<State> | ((s: State) => Partial<State>)): voi
 
 export function useStore<T>(select: (s: State) => T): T {
   return useSyncExternalStore(subscribe, () => select(state));
+}
+
+export function showMenu(event: { clientX: number; clientY: number; preventDefault(): void; stopPropagation(): void }, items: MenuItem[]): void {
+  event.preventDefault();
+  event.stopPropagation();
+  set({ menu: { x: event.clientX, y: event.clientY, items } });
+}
+
+let studioTimer = 0;
+/** Change the studio's shape, remembered for next time. */
+export function studio(patch: Partial<Studio>): void {
+  set({ studio: { ...state.studio, ...patch } });
+  window.clearTimeout(studioTimer);
+  studioTimer = window.setTimeout(() => {
+    try {
+      localStorage.setItem("cork.studio", JSON.stringify(state.studio));
+    } catch {
+      /* not remembered */
+    }
+  }, 200);
+}
+
+export function loadStudio(): Studio {
+  try {
+    return { ...DEFAULT_STUDIO, ...(JSON.parse(localStorage.getItem("cork.studio") ?? "{}") as Partial<Studio>) };
+  } catch {
+    return DEFAULT_STUDIO;
+  }
 }
 
 let toastTimer = 0;

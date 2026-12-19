@@ -18,7 +18,7 @@ function defaults(): Settings {
   return {
     name: shortName(user),
     color: colorFor(user),
-    theme: "system",
+    theme: "dark",
     defaultProvider: "claude-code",
     defaultModel: { "claude-code": "default", openai: "", openrouter: "", gemini: "" },
     access: "edits",
