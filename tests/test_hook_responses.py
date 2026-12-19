@@ -136,6 +136,27 @@ def test_a_mechanical_fix_lands_only_in_auto_mode_and_reports_itself(tmp_path, f
     fake_server.http.canned.pop("/report")
 
 
+def test_a_mechanical_fix_lands_in_a_file_with_windows_line_endings_and_keeps_them(tmp_path, fake_server):
+    """A report carries a file's text with \\r\\n as \\n, the way every OS
+    reports it. The fix still lands in a CRLF file (it was skipped: the file
+    on disk never matched what was reported), and the file keeps its CRLF."""
+    root, home = make_repo(tmp_path, fake_server.url)
+    env = env_for(home, tmp_path)
+    crlf = b"from api.users import fetch_user\r\n\r\ndef show(u):\r\n    return fetch_user(u)\r\n"
+    finding = {"rule": "stale_name", "symbol": "fetch_user", "renamed_to": "fetch_user_by_id", "lines": [1, 4],
+               "fix": {"class": "mechanical", "kind": "rename", "from": "fetch_user", "to": "fetch_user_by_id"}}
+
+    (root / "views.py").write_bytes(crlf)
+    fake_server.http.canned["/report"] = {"ok": True, "autofix_mode": "auto", "findings": [finding]}
+    rs, reqs = report_rust(_write_event(root, "views.py"), root, env, fake_server)
+    fixed = (root / "views.py").read_bytes()
+    assert fixed == crlf.replace(b"fetch_user", b"fetch_user_by_id"), fixed
+    assert "re-read it before editing" in _context(rs)
+    [fix] = [r["payload"] for r in reqs if r["payload"].get("agent") == "collide-autofix"]
+    assert "fetch_user_by_id" in fix["names"] and "fetch_user" not in fix["names"]
+    fake_server.http.canned.pop("/report")
+
+
 def test_a_renamed_repo_is_adopted_only_when_this_checkouts_origin_agrees(tmp_path, fake_server):
     root, home = make_repo(tmp_path, fake_server.url)
     env = env_for(home, tmp_path)
