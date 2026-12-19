@@ -1562,17 +1562,64 @@ fn now_s() -> f64 {
 pub(crate) const BRIEF_BUDGET: u64 = 6_000;
 pub(crate) const BRIEF_TIMEOUT: Duration = Duration::from_secs(10);
 /// The handoffs waiting for this person in this repo, taken by this session
-/// (`cork handoff` sent while none of their sessions was open here). Fails
-/// open: no answer is no handoff.
-fn take_handoffs(cfg: &config::Config, session: &str) -> Vec<Value> {
+/// (`cork handoff` sent while none of their sessions was open here, or kept
+/// with `--later`). `own`: its person said to continue, so it takes the ones
+/// it sent too. Fails open: no answer is no handoff.
+fn take_handoffs(cfg: &config::Config, session: &str, own: bool) -> Vec<Value> {
     if session.is_empty() {
         return Vec::new();
     }
-    let payload = json!({"repo_id": cfg.repo_id, "session": session});
+    let mut payload = json!({"repo_id": cfg.repo_id, "session": session});
+    if own {
+        payload["own"] = json!(true);
+    }
     http::post(&cfg.server, "/handoffs/take", &cfg.token, &user_agent(), &payload, BRIEF_TIMEOUT)
         .ok()
         .and_then(|answer| answer.get("handoffs").and_then(Value::as_array).cloned())
         .unwrap_or_default()
+}
+
+/// A handoff this session took: its words, and the note that makes it the
+/// session's to-do.
+pub(crate) struct Picked {
+    pub message: String,
+    pub note: String,
+}
+
+/// The handoffs waiting for this person here (`take_handoffs`), taken by this
+/// session, each with the note that makes it the session's to-do.
+pub(crate) fn picked_handoffs(cfg: &config::Config, root: &Path, session: &str, own: bool, env: &Env) -> Vec<Picked> {
+    let mut notes = Vec::new();
+    for handoff in take_handoffs(cfg, session, own) {
+        let age = crate::listen::age_words(handoff.get("age_s").and_then(Value::as_f64).unwrap_or(0.0));
+        // kept by this person for later (`cork handoff --later`): where their
+        // own work stood, not a request to answer
+        let message = text(&handoff, "message");
+        if handoff.get("later").and_then(Value::as_bool) == Some(true) {
+            let note = format!(
+                "Cork: where the work stood, as it was kept for later ({age}). Pick up from it, and tell the user in one \
+line that you did. {}\n{}",
+                crate::listen::provenance(&handoff),
+                message.trim(),
+            );
+            notes.push(Picked { message, note });
+            continue;
+        }
+        let from = text(&handoff, "from");
+        // its reply to the sender is the person's sign it is done (pings.rs)
+        crate::pings::took_handoff(env, root, session, &from, &message);
+        let note = format!(
+            "Cork: a handoff waited for this session, from {from} ({age}): it is your to-do now. Start on it, tell the user \
+in one line that you picked it up, and when it is done tell the sender: `{} --to {from} \"...\"`. {}{}\n{}",
+            crate::machine::own_command(env, "message"),
+            crate::listen::HANDOFF_GUARD,
+            // who Cork says sent it, which its own words cannot change
+            crate::listen::provenance(&handoff),
+            message.trim(),
+        );
+        notes.push(Picked { message, note });
+    }
+    notes
 }
 
 /// SessionStart sources after which the agent's context is gone.
@@ -1866,22 +1913,8 @@ fn run_session_start(hook_input: &Value, env: &Env) -> i32 {
     }
     // the handoffs that waited for a session of this person here, taken by
     // this one as its to-do
-    let picked = take_handoffs(&cfg, &session);
-    for handoff in &picked {
-        let from = text(handoff, "from");
-        // its reply to the sender is the person's sign it is done (pings.rs)
-        crate::pings::took_handoff(env, &root, &session, &from, &text(handoff, "message"));
-        said.push(format!(
-            "Cork: a handoff waited for this session, from {from} ({}): it is your to-do now. Start on it, tell the user \
-in one line that you picked it up, and when it is done tell the sender: `{} --to {from} \"...\"`. {}{}\n{}",
-            crate::listen::age_words(handoff.get("age_s").and_then(Value::as_f64).unwrap_or(0.0)),
-            crate::machine::own_command(env, "message"),
-            crate::listen::HANDOFF_GUARD,
-            // who Cork says sent it, which its own words cannot change
-            crate::listen::provenance(handoff),
-            text(handoff, "message").trim(),
-        ));
-    }
+    let picked = picked_handoffs(&cfg, &root, &session, false, env);
+    said.extend(picked.iter().map(|p| p.note.clone()));
     // a session with a person at it: the server says, on their first start
     // here after a while away, what happened since they left
     if let Some(map) = payload.as_object_mut().filter(|_| !crate::harness::headless(hook_input, env)) {
@@ -1929,7 +1962,7 @@ in one line that you picked it up, and when it is done tell the sender: `{} --to
     // once a day on the free version: what Cork did, shown to the person;
     // and a handoff this session picked up, which the person should know of
     let picked_line = picked.first().map(|first| {
-        let spec: String = text(first, "message").lines().next().unwrap_or("").chars().take(90).collect();
+        let spec: String = first.message.lines().next().unwrap_or("").chars().take(90).collect();
         let more = if picked.len() > 1 { format!(" (and {} more)", picked.len() - 1) } else { String::new() };
         format!("Cork: this session picked up a handoff{more}: {spec}")
     });
@@ -2510,7 +2543,14 @@ fn run_event(stdin_data: &str, env: &Env) -> i32 {
                 if budget_left().is_zero() {
                     break;
                 }
-                let payload = payload_for(&rel, &content, &meta);
+                let mut payload = payload_for(&rel, &content, &meta);
+                // the edit's own lines, where the workspace shares code with
+                // its agents (editcode.rs; the door drops them otherwise)
+                if crate::privacy::switches(&cfg.server, &cfg.repo_id).share_code {
+                    if let Some(code) = crate::editcode::of(&hook_input, &rel) {
+                        payload["code"] = code;
+                    }
+                }
                 let response = match http::post(&cfg.server, "/report", &cfg.token, &user_agent(), &payload, budget_left()) {
                     Ok(response) => {
                         crate::spool::forget(env, &cfg.server, &cfg.repo_id, &root, &rel);

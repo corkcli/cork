@@ -1,7 +1,7 @@
 //! A workspace's choices about what its machines send, and the server's own
 //! half of keeping them.
 //!
-//! Three switches, owner-set on the dashboard's Settings page:
+//! Four switches, owner-set on the dashboard's Settings page:
 //!
 //! - `closing_messages` (on): an agent's last message of a turn becomes the
 //!   note on the code it changed, which teammates' briefings carry.
@@ -9,6 +9,10 @@
 //!   redacted) instead of shortened to the program and its targets.
 //! - `session_titles` (on): what the harness calls a conversation, and a
 //!   subagent's name, for the roster.
+//! - `share_code` (off): an agent's edits go with the lines they changed
+//!   (`code` on /report), and teammates' agents get those lines under the
+//!   Δ line that tells them of it (sharedcode.rs). Off, an edit is its
+//!   symbols, line counts and hashes, and no code leaves the machine.
 //!
 //! The hooks learn them from the answers to /brief and /report and enforce
 //! them before anything is sent (cork-hooks privacy.rs). The server
@@ -27,17 +31,19 @@ pub struct Switches {
     pub closing_messages: bool,
     pub full_commands: bool,
     pub session_titles: bool,
+    pub share_code: bool,
 }
 
 impl Default for Switches {
     fn default() -> Self {
-        Switches { closing_messages: true, full_commands: false, session_titles: true }
+        Switches { closing_messages: true, full_commands: false, session_titles: true, share_code: false }
     }
 }
 
 impl Switches {
     pub fn to_json(self) -> Value {
-        json!({"closing_messages": self.closing_messages, "full_commands": self.full_commands, "session_titles": self.session_titles})
+        json!({"closing_messages": self.closing_messages, "full_commands": self.full_commands, "session_titles": self.session_titles,
+               "share_code": self.share_code})
     }
 }
 
@@ -53,6 +59,7 @@ pub fn of(store: &Store, workspace: &str) -> Switches {
         closing_messages: flag("closing_messages", d.closing_messages),
         full_commands: flag("full_commands", d.full_commands),
         session_titles: flag("session_titles", d.session_titles),
+        share_code: flag("share_code", d.share_code),
     }
 }
 
@@ -64,6 +71,7 @@ pub fn set(store: &Store, workspace: &str, body: &Value) -> Result<Switches, Str
         ("closing_messages", &mut now.closing_messages),
         ("full_commands", &mut now.full_commands),
         ("session_titles", &mut now.session_titles),
+        ("share_code", &mut now.share_code),
     ] {
         match body.get(key) {
             None | Some(Value::Null) => {}
@@ -75,7 +83,7 @@ pub fn set(store: &Store, workspace: &str, body: &Value) -> Result<Switches, Str
         }
     }
     if !any {
-        return Err("name at least one of closing_messages, full_commands, session_titles".into());
+        return Err("name at least one of closing_messages, full_commands, session_titles, share_code".into());
     }
     store.kv_put(BUCKET, workspace, &now.to_json(), crate::store::now()).map_err(|e| e.to_string())?;
     Ok(now)
@@ -111,6 +119,10 @@ fn shorten_commands(value: &mut Value, full: bool) {
 pub fn enforce(store: &Store, workspace: &str, endpoint: &str, body: &mut Value) {
     let switches = of(store, workspace);
     let Some(map) = body.as_object_mut() else { return };
+    // an edit's lines go only where the workspace shares code
+    if !switches.share_code {
+        map.remove("code");
+    }
     if !switches.session_titles {
         map.remove("title");
         map.remove("worker_name");
@@ -172,7 +184,7 @@ mod tests {
         assert!(set(&store, "w1", &json!({})).is_err());
         assert!(set(&store, "w1", &json!({"full_commands": "yes"})).is_err());
         let now = set(&store, "w1", &json!({"closing_messages": false})).unwrap();
-        assert_eq!(now, Switches { closing_messages: false, full_commands: false, session_titles: true });
+        assert_eq!(now, Switches { closing_messages: false, full_commands: false, session_titles: true, share_code: false });
         assert_eq!(of(&store, "w2"), Switches::default(), "one workspace's choice is its own");
     }
 

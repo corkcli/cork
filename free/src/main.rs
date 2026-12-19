@@ -296,6 +296,8 @@ mod sharing;
 #[path = "free/sharing.rs"]
 mod sharing;
 mod recipes;
+// an edit's lines, for teammates' agents, where the workspace shares code
+mod sharedcode;
 // the SKILL.md folders a server shares with its agents
 mod skills;
 mod briefing;
@@ -1768,6 +1770,9 @@ async fn brief_answer(app: Arc<App>, headers: HeaderMap, body: Value, asker: &mu
     // the prompt's own words, when the hook sends them: used for this one
     // lookup by meaning (embed.rs) and dropped, never stored or logged
     let prompt = text(&body, "prompt");
+    // "continue", "look at Cork": the person wants where their work here
+    // stands, not code that matches the word (hooks v119+ say so)
+    let continues = body.get("continues").and_then(Value::as_bool) == Some(true);
     billing::count_call(&app.store, &caller.workspace);
     // a viewer's agents get no briefing: the notice IS the briefing text
     if caller.read_only {
@@ -1836,6 +1841,22 @@ async fn brief_answer(app: Arc<App>, headers: HeaderMap, body: Value, asker: &mu
         }
         None => since,
     };
+    // where the person's work here stands leads a "continue", and the files
+    // and names it points at are what the briefing is about
+    let continued = if continues {
+        crate::handoff::continued(&app.store, &caller.scope, &caller.user_id, &session)
+    } else {
+        crate::handoff::Continued::default()
+    };
+    for name in &continued.names {
+        if !identifiers.contains(name) {
+            identifiers.push(name.clone());
+        }
+    }
+    let lead = continued.lead(body.get("picked").and_then(Value::as_u64).unwrap_or(0) as usize);
+    if continues && identifiers.is_empty() && prompt.trim().is_empty() {
+        return Json(json!({"ok": true, "text": lead, "modules": 0, "total": 0, "paths": [], "continued": continued.lines.len()}));
+    }
     // code the prompt names only to keep away from is not its target
     let negated = crate::overlap::negated_names(&prompt);
     if !negated.is_empty() {
@@ -1873,7 +1894,7 @@ async fn brief_answer(app: Arc<App>, headers: HeaderMap, body: Value, asker: &mu
         };
         // a conversation, not a task: no briefing (the agent is still marked working above)
         let closest = shown.first().and_then(|h| h.get("score")).and_then(Value::as_f64).unwrap_or(0.0);
-        if !crate::brief::about_the_code(&prompt, names_code, closest >= QUESTION_MEANING_FLOOR) {
+        if !continues && !crate::brief::about_the_code(&prompt, names_code, closest >= QUESTION_MEANING_FLOOR) {
             if !session.is_empty() {
                 presence::note_exchange(
                     &app.store, &caller.scope, &caller.user_id, &session, presence::Step::Latest { kind: "thinking", path: "" },
@@ -1902,7 +1923,8 @@ async fn brief_answer(app: Arc<App>, headers: HeaderMap, body: Value, asker: &mu
             // prompt that names no code needs to look (trail.rs)
             let similar = crate::trail::similar_work(
                 &app.store, &caller.scope, &caller.user_id, &session, &task_q, &BTreeSet::new(), plan.flag("knowledge_sharing", true));
-            let mut said: Vec<String> = warn.into_iter().collect();
+            let mut said: Vec<String> = continues.then(|| lead.clone()).filter(|l| !l.is_empty()).into_iter().collect();
+            said.extend(warn);
             said.extend(similar.as_ref().map(|s| s.lines.join("\n")));
             let said = crate::brief::with_extras("", &said, crate::brief::prompt_ceiling(1));
             let (named, checks) = similar.map(|s| (s.paths, s.checks)).unwrap_or_default();
@@ -2069,6 +2091,12 @@ async fn brief_answer(app: Arc<App>, headers: HeaderMap, body: Value, asker: &mu
         let shown = text(&answer, "text");
         let joined = extra.join("\n");
         answer["text"] = json!(if shown.is_empty() { joined } else { format!("{shown}\n{joined}") });
+    }
+    // a "continue": where the work stands, before the code it is in
+    if continues && !lead.is_empty() {
+        let shown = text(&answer, "text");
+        answer["text"] = json!(if shown.is_empty() { lead.clone() } else { format!("{lead}\n{shown}") });
+        answer["continued"] = json!(continued.lines.len());
     }
     // once a week, who Cork cannot see: the hook prints `text`, so the
     // nudge rides inside it — but only inside a briefing that is being
@@ -2601,6 +2629,13 @@ async fn report_endpoint(
         let visible = visible_for(&app, &caller);
         attach_messages(&app, &scope, &caller.workspace, &user_id, &caller.uid, &text(&body, "session"), &text(&body, "worker"), &visible, &step_msg(&body), &mut answer);
     }
+    // the lines this edit changed, kept a day for teammates' agents' Δ lines
+    // (the switch was held at the door: `code` is gone unless it is on)
+    if !resent {
+        if let Some(code) = body.get("code") {
+            crate::sharedcode::keep(&app.store, &scope, &text(&body, "session"), &path, code, crate::store::now());
+        }
+    }
     // the workspace's switches, for the hook to keep before its next send
     answer["privacy"] = crate::privacy::of(&app.store, &caller.workspace).to_json();
     // the repo's flaky tests, for the next check (flaky.rs); only once any were seen
@@ -3114,7 +3149,9 @@ async fn handoffs_take_endpoint(
     if caller.read_only {
         return Json(open);
     }
-    let taken = local::take_handoffs(&app.store, &caller.scope, &caller.user_id, &text(&body, "session"));
+    // `own`: the person said to continue, so this session takes what it kept too
+    let own = body.get("own").and_then(Value::as_bool) == Some(true);
+    let taken = local::take_handoffs_with(&app.store, &caller.scope, &caller.user_id, &text(&body, "session"), own);
     Json(json!({"ok": true, "handoffs": taken}))
 }
 

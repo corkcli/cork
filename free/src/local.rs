@@ -715,6 +715,9 @@ fn send_unnamed(store: &Store, scope: &str, repo_id: &str, workspace: &str, from
     let own_worker = text("worker");
     // `cork handoff`: work for ONE agent, not news for everyone
     if body.get("handoff").and_then(Value::as_bool) == Some(true) {
+        if body.get("later").and_then(Value::as_bool) == Some(true) && to.trim().is_empty() {
+            return handoff_later(store, scope, from, &own_session, &own_worker, &message, "collide-hook");
+        }
         return handoff_from(store, scope, workspace, from, &to, &own_session, &own_worker, &message, "collide-hook", idle_after_s);
     }
     // `--to NAME`: the agent that name means here, or nothing is sent
@@ -769,7 +772,7 @@ pub fn note_listening(store: &Store, scope: &str, user: &str, session: &str) {
     let _ = store.eph_set(&format!("listening:{scope}:{}", session_inbox(user, session)), &json!({"ts": now()}), Some(LISTENING_TTL_S));
 }
 
-fn handoff_owner(from: &str) -> &str {
+pub(crate) fn handoff_owner(from: &str) -> &str {
     if active() { "" } else { from.split('#').next().unwrap_or(from) }
 }
 
@@ -883,30 +886,71 @@ pub fn handoff_from(
         }
         return sent;
     }
+    keep_handoff(store, scope, from, &signed, own_session, message, agent, false)
+}
+
+/// `cork handoff --later`: where the work stands, kept for the person to come
+/// back to ("store this on Cork"). Never sent to another open session: the
+/// next session started here takes it, and so does any session of theirs
+/// here, the one that kept it included, whose person says to continue
+/// (`take_handoffs_with`).
+pub fn handoff_later(store: &Store, scope: &str, from: &str, own_session: &str, own_worker: &str, message: &str, agent: &str) -> Value {
+    let message = message.trim();
+    if message.is_empty() {
+        return json!({"ok": false, "error": "nothing to keep: pass where the work stands"});
+    }
+    let signed = signer(from, own_session, own_worker);
+    keep_handoff(store, scope, from, &signed, own_session, message, agent, true)
+}
+
+/// A handoff no session took yet, waiting in `HANDOFF_BUCKET`.
+#[allow(clippy::too_many_arguments)]
+fn keep_handoff(store: &Store, scope: &str, from: &str, signed: &str, own_session: &str, message: &str, agent: &str, later: bool) -> Value {
     let id = crate::compat::new_id();
     let ts = now();
     let record = json!({
         "id": id, "to": "", "from": signed, "message": message.chars().take(4000).collect::<String>(), "agent": agent,
-        "ts": ts, "handoff": true, "from_session": own_session, "sender_session": own_session,
+        "ts": ts, "handoff": true, "from_session": own_session, "sender_session": own_session, "later": later,
     });
     let _ = store.kv_put(HANDOFF_BUCKET, &format!("{scope}:{}:{id}", handoff_owner(from)), &record, ts);
-    follow_handoff(store, scope, &id, &signed, message);
+    follow_handoff(store, scope, &id, signed, message);
     let mut row = record.clone();
     row["to"] = json!("the next session");
     crate::agenttools::file_thread(store, scope, &crate::agenttools::with_sender(store, scope, &row, own_session));
     let _ = store.ledger_append(scope, "agent_message", &json!({
-        "to": "", "from": signed, "id": id, "chars": message.chars().count(), "handoff": true,
+        "to": "", "from": signed, "id": id, "chars": message.chars().count(), "handoff": true, "later": later,
     }), ts);
-    json!({
-        "ok": true, "queued": true, "handoff": true, "message_id": id, "sent_to": [],
-        "note": "no other session of yours is open in this repo, so the handoff waits: the next session you start here picks it up",
-    })
+    let note = if later {
+        "kept: the next session you start here picks it up, and so does this one when you say to continue"
+    } else {
+        "no other session of yours is open in this repo, so the handoff waits: the next session you start here picks it up"
+    };
+    json!({"ok": true, "queued": true, "handoff": true, "later": later, "message_id": id, "sent_to": [], "note": note})
+}
+
+/// The handoff `id` its sender's next session (or a "continue") would take,
+/// while no session has: (its key, the record).
+pub(crate) fn waiting_handoff(store: &Store, scope: &str, from: &str, id: &str) -> Option<(String, Value)> {
+    if id.is_empty() {
+        return None;
+    }
+    let key = format!("{scope}:{}:{id}", handoff_owner(from));
+    store.kv_get(HANDOFF_BUCKET, &key).map(|record| (key, record))
 }
 
 /// The handoffs waiting for this person in this repo, taken by `session`
 /// (its start): each is handed to one session only, and one older than a
 /// message's life (`agenttools::MESSAGE_TTL_S`) is dropped, not acted on.
 pub fn take_handoffs(store: &Store, scope: &str, user: &str, session: &str) -> Vec<Value> {
+    take_handoffs_with(store, scope, user, session, false)
+}
+
+/// `take_handoffs`, and with `own` the ones this session sent too: its
+/// person said to continue, so what waits is theirs to pick up, whichever
+/// session kept it. One kept for later (`handoff_later`) is the sender's
+/// own to take back either way: a session back after a restart is who it
+/// was kept for.
+pub fn take_handoffs_with(store: &Store, scope: &str, user: &str, session: &str, own: bool) -> Vec<Value> {
     if scope.is_empty() {
         return Vec::new();
     }
@@ -918,8 +962,10 @@ pub fn take_handoffs(store: &Store, scope: &str, user: &str, session: &str) -> V
             let _ = store.kv_delete(HANDOFF_BUCKET, &key);
             continue;
         }
-        // the session that sent it, back after a restart, is not who it was for
-        if !session.is_empty() && record.get("from_session").and_then(Value::as_str) == Some(session) {
+        // the session that sent it, back after a restart, is not who a
+        // handoff was for, unless it was kept for later or its person asks
+        let later = record.get("later").and_then(Value::as_bool) == Some(true);
+        if !own && !later && !session.is_empty() && record.get("from_session").and_then(Value::as_str) == Some(session) {
             continue;
         }
         let _ = store.kv_delete(HANDOFF_BUCKET, &key);

@@ -332,6 +332,8 @@ fn deltas_inner(store: &Store, scope: &str, user: &str, session: &str, since_ts:
     if ws.is_empty() {
         return json!({"ok": true, "ts": stamp, "lines": [], "count": 0});
     }
+    // a switch turned off shows no more code, though what was kept stays its day
+    let shares_code = crate::privacy::of(store, crate::presence::split_scope(scope).0).share_code;
     let since = if since_ts > 0.0 { since_ts.max(stamp - MAX_LOOKBACK_S) } else { stamp - 120.0 };
     // A change made before the last step, to a file this session had read
     // then and has just written for the first time, is news once now: when
@@ -413,6 +415,8 @@ fn deltas_inner(store: &Store, scope: &str, user: &str, session: &str, since_ts:
         let elsewhere = crate::branches::apart(store, scope, &my_branch, (row_user, &author)).unwrap_or_default();
         let who = if elsewhere.is_empty() { who } else { format!("{who} on branch {elsewhere}") };
         let events: Vec<Value> = row.payload.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
+        // the edit's own lines, where the workspace shares code (sharedcode.rs)
+        let code = if shares_code { crate::sharedcode::near(store, scope, row_session, &path, row.ts) } else { None };
         let changed: Vec<String> = row
             .payload
             .get("symbols_changed")
@@ -547,7 +551,8 @@ fn deltas_inner(store: &Store, scope: &str, user: &str, session: &str, since_ts:
             seen.insert(key, json!({"symbol": symbol, "what": what, "who": who, "user": row_user, "age": age, "ts": row.ts,
                                     "via": via.clone().unwrap_or_default(), "because": because, "fact": fact, "once": once,
                                     "branch": elsewhere, "kind": kind, "new_name": ev("new_name"), "mine": edits_it,
-                                    "before": ev("signature_before"), "after": ev("signature_after"), "fix_in": fix_in}));
+                                    "before": ev("signature_before"), "after": ev("signature_after"), "fix_in": fix_in,
+                                    "code": code.clone().unwrap_or_default()}));
         }
     }
     // one line per file, newest file first: its changes joined, one tail
@@ -629,6 +634,19 @@ fn deltas_inner(store: &Store, scope: &str, user: &str, session: &str, since_ts:
             } else {
                 " · pushed, not in your copy yet: pull before you edit it"
             });
+        }
+        // what the edits wrote, under the line, each edit once
+        let mut shown_code: Vec<String> = Vec::new();
+        for e in entries {
+            let Some(hunks) = e.get("code").and_then(Value::as_array).filter(|h| !h.is_empty()) else { continue };
+            let lines = crate::sharedcode::render(hunks);
+            let block = lines.join("\n");
+            if !shown_code.contains(&block) {
+                shown_code.push(block);
+            }
+        }
+        if !shown_code.is_empty() {
+            text.push_str(&format!("\n{}", shown_code.join("\n")));
         }
         if used + text.len() > budget {
             dropped += entries.len();
@@ -843,6 +861,35 @@ mod tests {
         assert_eq!(deltas_told(&db, scope, "bob", "b3", stamp, 0, &all)["count"], json!(0));
         // a body edit names no fact
         assert!(fact_id("tax.py", "f", "modified", "def f(a)", "def f(a)", "").is_none());
+    }
+
+    /// Code sharing (sharedcode.rs): with the workspace's `share_code` on, the
+    /// agent told of a teammate's edit reads the lines it changed, as written;
+    /// off (the default), the same edit is its name and kind alone.
+    #[test]
+    fn with_code_sharing_on_a_delta_carries_the_lines_it_changed() {
+        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let scope = "w:r";
+        let stamp = now();
+        // two of bob's sessions that changed `config` too: a teammate's edit of it is news
+        for session in ["B", "C"] {
+            touch_as(&db, scope, session, &["app.py".to_string()], true, stamp - 60.0);
+            db.ledger_append(scope, "edit_reported", &json!({"path": "app.py", "user": "bob@x.com", "session": session,
+                "events": [{"symbol": "config", "kind": "modified"}]}), stamp - 60.0).unwrap();
+        }
+        let at = stamp - 30.0;
+        db.ledger_append(scope, "edit_reported", &json!({"path": "app.py", "user": "ana@x.com", "session": "A",
+            "events": [{"symbol": "config", "kind": "modified"}]}), at).unwrap();
+        crate::sharedcode::keep(&db, scope, "A", "app.py", &json!([{"at": 4, "lines": ["-# temporary", "+# nottemp"]}]), at + 0.2);
+        let lines = |session: &str| -> String {
+            deltas_told(&db, scope, "bob@x.com", session, stamp - 45.0, 0, &BTreeSet::new())["lines"]
+                .as_array().unwrap().iter().filter_map(Value::as_str).filter(|l| l.starts_with('Δ')).collect::<Vec<_>>().join("\n")
+        };
+        let off = lines("B");
+        assert!(off.starts_with("Δ app.py::config") && !off.contains("temporary"), "no code by default: {off}");
+        crate::privacy::set(&db, "w", &json!({"share_code": true})).unwrap();
+        let on = lines("C");
+        assert!(on.starts_with("Δ app.py::config") && on.contains("\n    @ line 4\n    - # temporary\n    + # nottemp"), "{on}");
     }
 
     /// The field report (v104): sessions A and B in one checkout, on one

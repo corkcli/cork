@@ -217,8 +217,14 @@ pub fn retract_message(store: &Store, scope: &str, by_user: &str, session: &str,
         text(&row, "from")
     );
     let (mut withdrawn, mut told) = (Vec::new(), Vec::new());
+    // a handoff still waiting for the sender's next session: no session has
+    // it, so taking it back is taking it out of the wait
+    if let Some((waiting, _)) = crate::local::waiting_handoff(store, scope, &text(&row, "from"), &message_id) {
+        let _ = store.kv_delete(crate::local::HANDOFF_BUCKET, &waiting);
+        withdrawn.push("the next session".to_string());
+    }
     for (who, inbox_id) in copies {
-        if who.is_empty() || who == "*" {
+        if who.is_empty() || who == "*" || who == "the next session" {
             continue;
         }
         let inbox_key = format!("{scope}:{who}:{inbox_id}");
@@ -2024,6 +2030,50 @@ mod tests {
         assert_eq!(text(&taken[0], "message"), spec.trim(), "whole, never cut");
         assert!(is_handoff(&taken[0]));
         assert!(crate::local::take_handoffs(&db, scope, "kevin@x.com", "s6").is_empty(), "taken once");
+    }
+
+    /// "Store this on Cork, I'm restarting": kept for later, it never goes to
+    /// another open session, and the session that kept it takes it back;
+    /// a plain handoff it sent comes back to it only when its person says to
+    /// continue.
+    #[test]
+    fn work_kept_for_later_comes_back_to_the_session_that_kept_it() {
+        let db = store();
+        let scope = "ws:shop";
+        live(&db, scope, "kevin@x.com", "s2", "c.py");
+        let kept = crate::local::handoff_later(&db, scope, "kevin@x.com", "s1", "", "Next: style the studio.", "claude");
+        assert_eq!((kept["queued"].clone(), kept["later"].clone(), kept["sent_to"].clone()), (json!(true), json!(true), json!([])), "{kept}");
+        assert!(text(&kept, "note").contains("when you say to continue"), "{kept}");
+        let back = crate::local::take_handoffs(&db, scope, "kevin@x.com", "s1");
+        assert_eq!(back.len(), 1, "a restart of the session that kept it takes it");
+        assert_eq!(back[0]["later"], json!(true));
+        // a plain handoff, in a repo where no other session of theirs is open
+        let blog = "ws:blog";
+        let plain = crate::local::handoff(&db, blog, "ws", "kevin@x.com", "", "s3", "Build it.", "claude", 600.0);
+        assert_eq!(plain["queued"], json!(true), "{plain}");
+        assert!(crate::local::take_handoffs(&db, blog, "kevin@x.com", "s3").is_empty(), "not to its own sender at a session start");
+        assert!(crate::local::take_handoffs_with(&db, blog, "ana@x.com", "a1", true).is_empty(), "never a teammate's");
+        assert_eq!(crate::local::take_handoffs_with(&db, blog, "kevin@x.com", "s3", true).len(), 1, "its person said to continue");
+    }
+
+    /// A handoff waiting for the next session is not "taken" while it waits
+    /// (it is in no inbox), and taking it back takes it out of the wait: the
+    /// next session never starts on what its person withdrew.
+    #[test]
+    fn a_waiting_handoffs_status_and_retraction_tell_the_truth() {
+        let db = store();
+        let scope = "ws:shop";
+        let status = || crate::headsup::sent_status(&db, scope, "kevin@x.com", "s1", "", 10).join("\n");
+        crate::local::handoff(&db, scope, "ws", "kevin@x.com", "", "s1", "Build the invite panel.", "claude", 600.0);
+        assert!(status().contains("waiting: the next session you start here takes it"), "{}", status());
+        let gone = retract_message(&db, scope, "kevin@x.com", "s1", "last", "collide-hook");
+        assert_eq!(gone["withdrawn"], json!(["the next session"]), "{gone}");
+        assert!(crate::local::take_handoffs(&db, scope, "kevin@x.com", "s2").is_empty(), "withdrawn, not handed on");
+        assert!(inbox_of(&db, scope, "the next session").is_empty(), "no retraction note to nobody");
+        crate::local::handoff_later(&db, scope, "kevin@x.com", "s1", "", "Next: the glass.", "claude");
+        assert!(status().contains("kept: the next session here takes it"), "{}", status());
+        assert_eq!(crate::local::take_handoffs(&db, scope, "kevin@x.com", "s2").len(), 1);
+        assert!(status().contains("taken by a session of yours"), "{}", status());
     }
 
     /// A handoff starts an agent by itself, so who may send one decides who
