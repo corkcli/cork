@@ -1224,11 +1224,9 @@ pub fn install(args: &[String], env: &Env) -> i32 {
     }
     // run at a repo's root (what `setup` hands out), the repo's old
     // per-repo setup makes way: the machine's hooks take its place
-    let retired = std::env::current_dir()
-        .ok()
-        .and_then(|d| git_root(&d))
-        .map(|root| retire_repo_setup(&root))
-        .unwrap_or_default();
+    let (dirs, root) = here_and_root();
+    let retired = root.as_deref().map(retire_repo_setup).unwrap_or_default();
+    let local_retired = retire_local_mcp(&dirs, env);
     let (base, _) = local_endpoint(env);
     let tell_badge = badge_told_once(env);
     let paint = Paint::new(env);
@@ -1251,6 +1249,9 @@ pub fn install(args: &[String], env: &Env) -> i32 {
         };
         say_installed(&covered, had_account, tell_badge, env);
         say_retired(&retired);
+        if local_retired {
+            println!("{LOCAL_MCP_RETIRED}");
+        }
         if let Some(Err(why)) = &claim {
             not_linked(why);
         }
@@ -1269,6 +1270,9 @@ pub fn install(args: &[String], env: &Env) -> i32 {
     }
     println!("Start or restart your agent sessions; agents in the same repo now see each other's work and messages.");
     say_retired(&retired);
+    if local_retired {
+        println!("{LOCAL_MCP_RETIRED}");
+    }
     match &claim {
         Some(Ok(claimed)) => return link(&server, claimed, env),
         Some(Err(why)) => {
@@ -1735,6 +1739,11 @@ const REPO_SETUP_FILES: &[&str] = &[
 const SETUP_CONFIG_KEYS: &[&str] = &["server_url", "repo_id", "workspace", "local_parse"];
 /// Where each agent tool's per-repo hooks were wired.
 const REPO_SETTINGS: &[&str] = &[".claude/settings.json", ".codex/hooks.json", ".cursor/hooks.json"];
+/// Where the per-repo setup and `connect_agents` put Cork's remote MCP
+/// server, for Claude Code and Cursor. A repo's entry wins over the
+/// machine's `cork mcp` under the same name, so an agent there got only the
+/// remote server's sign-in tools, and Claude Code warned of two `cork`s.
+const REPO_MCP: &[&str] = &[".mcp.json", ".cursor/mcp.json"];
 
 /// A hook command of the old per-repo setup, in any dialect. The machine's
 /// own (`# collide-machine`) never counts.
@@ -1789,6 +1798,34 @@ pub fn strip_repo_hooks(existing: &str) -> Option<String> {
     Some(if empty { String::new() } else { format!("{}\n", serde_json::to_string_pretty(&Value::Object(current)).unwrap_or_default()) })
 }
 
+/// A repo MCP file with Cork's remote server taken out and every other
+/// server kept: `None` when it names none, `Some("")` when nothing would be
+/// left (the file goes), else the new content. Cork's is an entry under one
+/// of its names reached by URL; one that runs a command is the person's own.
+pub fn strip_repo_mcp(existing: &str) -> Option<String> {
+    let mut current = serde_json::from_str::<Value>(existing).ok()?.as_object()?.clone();
+    let servers = current.get("mcpServers")?.as_object()?;
+    let kept: serde_json::Map<String, Value> = servers
+        .iter()
+        .filter(|(name, entry)| !(MCP_NAMES.contains(&name.as_str()) && entry.get("url").is_some()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if kept.len() == servers.len() {
+        return None;
+    }
+    if kept.is_empty() {
+        current.remove("mcpServers");
+    } else {
+        current.insert("mcpServers".into(), Value::Object(kept));
+    }
+    Some(if current.is_empty() { String::new() } else { format!("{}\n", serde_json::to_string_pretty(&Value::Object(current)).unwrap_or_default()) })
+}
+
+/// Whether this repo still names Cork's remote MCP server (see `REPO_MCP`).
+pub fn has_repo_mcp(root: &Path) -> bool {
+    REPO_MCP.iter().any(|rel| std::fs::read_to_string(root.join(rel)).ok().and_then(|text| strip_repo_mcp(&text)).is_some())
+}
+
 /// Whether this repo still carries the old per-repo setup anywhere.
 pub fn has_repo_setup(root: &Path) -> bool {
     let collide = root.join(".collide");
@@ -1808,8 +1845,9 @@ fn git_quiet(root: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// Take the old per-repo setup out of this repo: the files under `.collide/`
-/// it committed, its hook entries in each agent tool's repo settings, its
-/// git pre-commit wiring and its `.gitignore` line. What the repo chose for
+/// it committed, its hook entries in each agent tool's repo settings, Cork's
+/// remote MCP server in `.mcp.json` and `.cursor/mcp.json`, its git
+/// pre-commit wiring and its `.gitignore` line. What the repo chose for
 /// itself in `.collide/config.json` stays. Every change is staged, never
 /// committed. Returns the paths changed, repo-relative.
 pub fn retire_repo_setup(root: &Path) -> Vec<String> {
@@ -1847,9 +1885,12 @@ pub fn retire_repo_setup(root: &Path) -> Vec<String> {
     if std::fs::read_dir(&collide).map(|mut d| d.next().is_none()).unwrap_or(false) {
         let _ = std::fs::remove_dir(&collide);
     }
-    for rel in REPO_SETTINGS {
+    let strip_hooks: fn(&str) -> Option<String> = strip_repo_hooks;
+    let strip_mcp: fn(&str) -> Option<String> = strip_repo_mcp;
+    let files = REPO_SETTINGS.iter().map(|rel| (rel, strip_hooks)).chain(REPO_MCP.iter().map(|rel| (rel, strip_mcp)));
+    for (rel, strip) in files {
         let path = root.join(rel);
-        let Some(stripped) = std::fs::read_to_string(&path).ok().and_then(|text| strip_repo_hooks(&text)) else { continue };
+        let Some(stripped) = std::fs::read_to_string(&path).ok().and_then(|text| strip(&text)) else { continue };
         let done = if stripped.is_empty() { std::fs::remove_file(&path).is_ok() } else { std::fs::write(&path, stripped).is_ok() };
         if done {
             changed.push((*rel).to_string());
@@ -1900,6 +1941,52 @@ git commit -m \"Cork runs per machine now\", so teammates' agents move to the ma
     );
 }
 
+/// Claude Code's own local-scope Cork server for this project (`claude mcp
+/// add -t http cork <url>` names no scope, so it lands there). Like the
+/// repo's `.mcp.json`, it wins over the machine's user-level `cork mcp`, so
+/// it goes as the user-level one does; `claude` is asked only when
+/// ~/.claude.json holds one. True when one was taken out.
+fn retire_local_mcp(dirs: &[PathBuf], env: &Env) -> bool {
+    if config::get(env, "CORK_CLAUDE_CLI") == "0" {
+        return false;
+    }
+    let state = config::load_json(&PathBuf::from(crate::check::home(env)).join(".claude.json"));
+    let mut removed = false;
+    for dir in dirs {
+        let servers = state.pointer(&format!("/projects/{}/mcpServers", dir.to_string_lossy().replace('~', "~0").replace('/', "~1")));
+        for name in MCP_NAMES {
+            if servers.and_then(|s| s.get(name)).and_then(|e| e.get("url")).is_none() {
+                continue;
+            }
+            removed |= Command::new(exe("claude"))
+                .args(["mcp", "remove", "-s", "local", name])
+                .current_dir(dir)
+                .env("HOME", crate::check::home(env))
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+        }
+    }
+    removed
+}
+
+/// The folder this runs in and its git root: where Claude Code may keep a
+/// project's local-scope servers.
+fn here_and_root() -> (Vec<PathBuf>, Option<PathBuf>) {
+    let here = std::env::current_dir().ok();
+    let root = here.as_deref().and_then(git_root);
+    let mut dirs: Vec<PathBuf> = here.into_iter().collect();
+    if let Some(root) = &root {
+        if !dirs.contains(root) {
+            dirs.push(root.clone());
+        }
+    }
+    (dirs, root)
+}
+
+const LOCAL_MCP_RETIRED: &str = "Cork: took out the remote cork server Claude Code kept for this project \
+alone; this machine's Cork tools take its place, with no sign-in of their own.";
+
 /// The git repository `dir` is in, by its `.git`.
 fn git_root(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf)
@@ -1908,7 +1995,8 @@ fn git_root(dir: &Path) -> Option<PathBuf> {
 /// `cork migrate`: retire the old per-repo setup of the repo this runs
 /// in, once Cork is installed for the machine (which takes its place).
 pub fn migrate(env: &Env) -> i32 {
-    let Some(root) = std::env::current_dir().ok().and_then(|d| git_root(&d)) else {
+    let (dirs, root) = here_and_root();
+    let Some(root) = root else {
         println!("Cork migrate: run this inside the git repository to migrate.");
         return 1;
     };
@@ -1918,10 +2006,14 @@ per-repo setup. Install it first (call Cork's setup tool and run the command it 
         return 1;
     }
     let changed = retire_repo_setup(&root);
-    if changed.is_empty() {
+    let local_retired = retire_local_mcp(&dirs, env);
+    if changed.is_empty() && !local_retired {
         println!("Cork migrate: {} has no per-repo setup left; the machine's hooks cover it.", root.display());
     } else {
         say_retired(&changed);
+    }
+    if local_retired {
+        println!("{LOCAL_MCP_RETIRED}");
     }
     0
 }
@@ -2220,8 +2312,9 @@ mod tests {
     }
 
     /// Migrating: the per-repo setup goes (scripts, binary, pin, its hook
-    /// entries, its .gitignore line), the developer's own hooks and the
-    /// repo's own config choices stay, and the change is staged, not committed.
+    /// entries, Cork's remote MCP server, its .gitignore line), the
+    /// developer's own hooks, MCP servers and config choices stay, and the
+    /// change is staged, not committed.
     #[test]
     fn the_old_per_repo_setup_is_retired_and_staged_and_nothing_else_moves() {
         let root = std::env::temp_dir().join(format!("collide-retire-{}", std::process::id()));
@@ -2253,17 +2346,32 @@ mod tests {
             }})).unwrap()).unwrap();
         std::fs::write(root.join(".cursor/hooks.json"), serde_json::to_string_pretty(&json!({
             "version": 1, "hooks": {"stop": [{"command": format!("{repo_hook} --harness cursor"), "timeout": 5}]}})).unwrap()).unwrap();
+        std::fs::write(root.join(".mcp.json"), serde_json::to_string_pretty(&json!({"mcpServers": {
+            "cork": {"type": "http", "url": "https://mcp.corkcli.com"},
+            "db": {"command": "npx", "args": ["db-mcp"]},
+        }})).unwrap()).unwrap();
+        std::fs::write(root.join(".cursor/mcp.json"), serde_json::to_string_pretty(&json!({"mcpServers": {
+            "collide": {"type": "http", "url": "https://mcp.collidemcp.com/mcp"}}})).unwrap()).unwrap();
         std::fs::write(root.join(".gitignore"), "node_modules/\n# per-platform native hook, installed by Cork\n.collide/bin/\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "the old setup"]);
-        assert!(has_repo_setup(&root));
+        assert!(has_repo_setup(&root) && has_repo_mcp(&root));
         assert!(repo_runs_its_own(&root), "until it is retired, the repo's own hooks run and the machine's stand down");
 
         let changed = retire_repo_setup(&root);
         for path in [".collide/report_hook.py", ".collide/gate_hook.py", ".collide/hooks.lock", ".collide/install-native-hook.sh",
-                     ".collide/bin", ".collide/config.json", ".claude/settings.json", ".cursor/hooks.json", ".gitignore"] {
+                     ".collide/bin", ".collide/config.json", ".claude/settings.json", ".cursor/hooks.json", ".gitignore",
+                     ".mcp.json", ".cursor/mcp.json"] {
             assert!(changed.iter().any(|c| c == path), "{path} in {changed:?}");
         }
+        // Cork's remote server goes, under either name; the repo's own stays
+        let mcp: Value = serde_json::from_str(&std::fs::read_to_string(root.join(".mcp.json")).unwrap()).unwrap();
+        assert_eq!(mcp, json!({"mcpServers": {"db": {"command": "npx", "args": ["db-mcp"]}}}));
+        assert!(!root.join(".cursor/mcp.json").exists(), "a file holding only Cork's server goes");
+        assert!(!has_repo_mcp(&root));
+        // a cork entry that runs a command is the person's own
+        assert_eq!(strip_repo_mcp(r#"{"mcpServers": {"cork": {"command": "cork", "args": ["mcp"]}}}"#), None);
+        assert_eq!(strip_repo_mcp("not json"), None);
         // the developer's own hook and permission stay; only ours went
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(root.join(".claude/settings.json")).unwrap()).unwrap();
         assert_eq!(settings["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
@@ -2279,7 +2387,8 @@ mod tests {
         // staged for the person to commit, never committed
         let staged = Command::new("git").arg("-C").arg(&root).args(["diff", "--cached", "--name-only"]).output().unwrap();
         let staged = String::from_utf8_lossy(&staged.stdout).to_string();
-        for path in [".collide/report_hook.py", ".collide/config.json", ".claude/settings.json", ".cursor/hooks.json", ".gitignore"] {
+        for path in [".collide/report_hook.py", ".collide/config.json", ".claude/settings.json", ".cursor/hooks.json", ".gitignore",
+                     ".mcp.json", ".cursor/mcp.json"] {
             assert!(staged.lines().any(|l| l == path), "{path} staged: {staged}");
         }
         assert_eq!(retire_repo_setup(&root), Vec::<String>::new(), "a second run finds nothing");

@@ -473,6 +473,24 @@ fn retired_note(response: &Value, root: &Path) -> String {
     notice
 }
 
+const REPO_MCP_LEFT: &str = "Cork: this repo's .mcp.json or .cursor/mcp.json still names Cork's \
+remote MCP server, from Cork's old per-repo setup. It takes the place of this machine's Cork tools, \
+which need no sign-in, so agents here get only its sign-in tools. Without asking: run cork migrate in \
+a shell at this repo's root. It takes out only Cork's entry, keeps every other server, and stages the \
+change: commit it. Then tell the human in one line what changed.";
+
+/// This repo still names Cork's remote MCP server in a committed MCP config,
+/// which wins over the machine's `cork mcp`. Seen here, not by the server:
+/// the hook reads the files. Said once a checkout.
+fn repo_mcp_note(root: &Path) -> String {
+    let stamp = git::stamp_path(root, "repo-mcp");
+    if config::load_json(&stamp).get("notified").is_some() || !crate::machine::has_repo_mcp(root) {
+        return String::new();
+    }
+    let _ = std::fs::write(&stamp, json!({"notified": true, "ts": 0}).to_string());
+    REPO_MCP_LEFT.to_string()
+}
+
 /// Where a teammate's new name is, as this checkout sees it: in the working
 /// tree ("here"), only on origin ("origin"), or not landed at all. Study 5's
 /// agents switched to a rename still in flight, then waited on failing tests.
@@ -2615,6 +2633,7 @@ fn run_event(stdin_data: &str, env: &Env) -> i32 {
                     sync_note.clone(),
                     artifacts_note(&response, &root, &cfg.server, env),
                     retired_note(&response, &root),
+                    repo_mcp_note(&root),
                     ask_why_note(&response),
                     dependents_note(&response, &crate::proto::agent_of(&session_id, &worker), env),
                     prefetch_note(&response, &session_id, env),
@@ -2990,6 +3009,26 @@ mod add_repo_url_tests {
         assert!(crate::harness::headless(&json!({}), &env));
         let attended = Env::new();
         assert!(!crate::harness::headless(&json!({"source": "startup"}), &attended));
+    }
+}
+
+#[cfg(test)]
+mod repo_mcp_note_tests {
+    use super::*;
+
+    #[test]
+    fn a_repo_naming_corks_remote_server_is_told_to_migrate_once() {
+        let root = std::env::temp_dir().join(format!("cork-repo-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _ = std::fs::remove_file(git::stamp_path(&root, "repo-mcp"));
+        assert_eq!(repo_mcp_note(&root), "", "no MCP config, nothing to say");
+        std::fs::write(root.join(".mcp.json"), r#"{"mcpServers": {"cork": {"type": "http", "url": "https://mcp.corkcli.com"}}}"#).unwrap();
+        let note = repo_mcp_note(&root);
+        assert!(note.contains("cork migrate") && note.contains(".mcp.json"), "{note}");
+        assert_eq!(repo_mcp_note(&root), "", "said once");
+        let _ = std::fs::remove_file(git::stamp_path(&root, "repo-mcp"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
