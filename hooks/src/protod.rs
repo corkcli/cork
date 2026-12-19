@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use cork_protocol::ws_client::BlockingClient;
 use cork_protocol::{ClientConfig, ClientFrame, ServerFrame, Welcome};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::config::{self, Env};
 use crate::proto::{self, Planned};
@@ -365,7 +365,7 @@ impl Daemon<'_> {
         if planned.is_empty() && deps.is_empty() {
             return (Vec::new(), Vec::new());
         }
-        let mut keys: Vec<Value> = planned.iter().map(|p| json!({"key": p.key, "base": p.base(), "kind": p.kind})).collect();
+        let mut keys: Vec<Value> = planned.iter().map(|p| json!({"key": p.key, "base": p.base(), "kind": p.kind, "public": p.public})).collect();
         keys.extend(deps.iter().map(|d| json!({"key": text(d, "key"), "base": d.get("base").cloned().unwrap_or(Value::Null)})));
         let mut pushed: Vec<ServerFrame> = Vec::new();
         let results = match self.client.as_mut() {
@@ -408,13 +408,21 @@ impl Daemon<'_> {
     /// arrive as pushes.
     fn lease(&mut self, planned: &[Planned]) {
         let mut by_kind: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        // a body edit holds only the lines it changes (SPEC §5.3)
+        let mut lines: BTreeMap<&str, Map<String, Value>> = BTreeMap::new();
         for p in planned {
             by_kind.entry(p.kind).or_default().push(p.key.clone());
             self.leased.insert(p.key.clone(), Instant::now());
+            if let Some(hunks) = p.public.get("hunks") {
+                lines.entry(p.kind).or_default().insert(p.key.clone(), json!({"base": p.base(), "hunks": hunks}));
+            }
         }
         for (kind, keys) in by_kind {
             let req = self.req();
             let mut frame = json!({"t": "lease", "req": req, "keys": keys, "kinds": [kind]});
+            if let Some(lines) = lines.remove(kind) {
+                frame["lines"] = Value::Object(lines);
+            }
             // why, for whoever runs into the lease
             if !self.intent.is_empty() {
                 frame["intent"] = json!({"text": self.intent});

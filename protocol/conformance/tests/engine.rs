@@ -2,6 +2,7 @@
 //! rekey chains, batches, leases and grace, subscriptions over the graph,
 //! promotion, idempotency, the log chain, snapshots, and a speed check.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use cork_protocol::*;
@@ -413,6 +414,7 @@ fn lease(keys: &[&str], kinds: &[&str], intent: &str) -> ClientFrame {
         keys: keys.iter().map(|s| s.to_string()).collect(),
         kinds: kinds.iter().map(|s| s.to_string()).collect(),
         intent: Some(Intent { id: Some("i-42".into()), text: Some(intent.into()) }),
+        ..Default::default()
     })
 }
 
@@ -623,11 +625,11 @@ fn check_answers_the_gate_question() {
     let check = ClientFrame::Check(Check {
         req: Some("q".into()),
         keys: vec![
-            CheckKey { key: F.into(), base: Some(Base::at(1, String::new())), kind: Some("modify_body".into()) },
-            CheckKey { key: F.into(), base: Some(Base::at(0, String::new())), kind: Some("modify_body".into()) },
-            CheckKey { key: F.into(), base: Some(Base::at(0, String::new())), kind: Some("rename".into()) },
-            CheckKey { key: "code:src/cli.py::leased".into(), base: None, kind: Some("modify_body".into()) },
-            CheckKey { key: "code:src/cli.py::fresh".into(), base: None, kind: None },
+            CheckKey { key: F.into(), base: Some(Base::at(1, String::new())), kind: Some("modify_body".into()), ..Default::default() },
+            CheckKey { key: F.into(), base: Some(Base::at(0, String::new())), kind: Some("modify_body".into()), ..Default::default() },
+            CheckKey { key: F.into(), base: Some(Base::at(0, String::new())), kind: Some("rename".into()), ..Default::default() },
+            CheckKey { key: "code:src/cli.py::leased".into(), base: None, kind: Some("modify_body".into()), ..Default::default() },
+            CheckKey { key: "code:src/cli.py::fresh".into(), base: None, kind: None, ..Default::default() },
         ],
     });
     let out = h.send("a", check, 2);
@@ -663,7 +665,7 @@ fn a_readers_check_lists_what_its_copy_missed() {
     assert_eq!(landed.key, "code:src/tax.py::tax_of");
     ack(&h.send("c", op("c.1", "code:src/tax.py::tax_of", "modify_body", landed.version), 3), "c");
     let read = |h: &mut Harness, who: &str, version: u64| {
-        let check = ClientFrame::Check(Check { req: None, keys: vec![CheckKey { key: k.into(), base: Some(Base::at(version, String::new())), kind: None }] });
+        let check = ClientFrame::Check(Check { req: None, keys: vec![CheckKey { key: k.into(), base: Some(Base::at(version, String::new())), kind: None, ..Default::default() }] });
         let out = h.send(who, check, 4);
         let ServerFrame::CheckResult(r) = only(&out, who)[0] else { panic!() };
         r.results[0].clone()
@@ -964,7 +966,7 @@ fn check_reports_unknown_content_bases() {
     let mut h = three();
     ack(&h.send("a", content_op("a.1", F, "H0", "H1"), 1), "a");
     let ck =
-        |key: &str, content: &str| CheckKey { key: key.into(), base: Some(Base::of_content(content)), kind: Some("modify_body".into()) };
+        |key: &str, content: &str| CheckKey { key: key.into(), base: Some(Base::of_content(content)), kind: Some("modify_body".into()), ..Default::default() };
     let out = h.send(
         "b",
         ClientFrame::Check(Check {
@@ -1013,7 +1015,7 @@ fn an_ended_sessions_drafts_stop_reading_as_unpushed_work() {
     // carol is still here, so hers may still be in her checkout
     ack(&h.send("b", content_op("git.abc.0", F, "H2", "H5"), 80_000), "b");
     assert_eq!(unknown(&mut h, "b.2", F, 90_000), vec!["c.1"]);
-    let ck = CheckKey { key: G.into(), base: Some(Base::of_content("by-hand")), kind: Some("modify_body".into()) };
+    let ck = CheckKey { key: G.into(), base: Some(Base::of_content("by-hand")), kind: Some("modify_body".into()), ..Default::default() };
     let out = h.send("b", ClientFrame::Check(Check { req: None, keys: vec![ck.clone()] }), 90_000);
     let ServerFrame::CheckResult(r) = only(&out, "b")[0] else { panic!() };
     assert_eq!((r.results[0].status, ids(&r.results[0].theirs)), (CheckStatus::UnknownBase, vec!["a.2".to_string()]));
@@ -1041,7 +1043,7 @@ fn a_draft_walked_away_from_is_no_conflict() {
     let r = reject(&h.send("b", content_op("b.1", F, "H0", "H2"), 70_000), "b");
     assert_eq!((r.reason, r.theirs[0].op_id.as_str()), (RejectReason::Conflict, "a.1"));
     // a week on, it is in nobody's way: no conflict, and nothing to rebase over
-    let ck = CheckKey { key: F.into(), base: Some(Base::of_content("H0")), kind: Some("rename".into()) };
+    let ck = CheckKey { key: F.into(), base: Some(Base::of_content("H0")), kind: Some("rename".into()), ..Default::default() };
     let out = h.send("b", ClientFrame::Check(Check { req: None, keys: vec![ck] }), 1_000 + ttl);
     let ServerFrame::CheckResult(c) = only(&out, "b")[0] else { panic!() };
     assert_eq!((c.results[0].would, c.results[0].theirs.len()), (Some(Would::Accept), 0), "{c:?}");
@@ -1051,6 +1053,71 @@ fn a_draft_walked_away_from_is_no_conflict() {
     ack(&h.send("c", content_op("c.1", F, "H2", "H3"), 2_000 + ttl), "c");
     let r = reject(&h.send("b", content_op("b.3", F, "H2", "H4"), 3 * ttl), "b");
     assert_eq!((r.reason, r.theirs.iter().map(|t| t.op_id.as_str()).collect::<Vec<_>>()), (RejectReason::Conflict, vec!["c.1"]));
+}
+
+// ------------------------------------------------------------------ lines inside a key (§5.3)
+
+fn body(id: &str, base: u64, hunks: Value) -> ClientFrame {
+    op_p(id, F, "modify_body", base, json!({ "hunks": hunks }))
+}
+
+fn body_check(base: u64, hunks: Value) -> ClientFrame {
+    let public = json!({ "hunks": hunks }).as_object().cloned().unwrap();
+    ClientFrame::Check(Check {
+        req: None,
+        keys: vec![CheckKey { key: F.into(), base: Some(Base::at(base, String::new())), kind: Some("modify_body".into()), public }],
+    })
+}
+
+fn checked(out: &[(String, ServerFrame)], conn: &str) -> CheckEntry {
+    let ServerFrame::CheckResult(r) = only(out, conn)[0] else { panic!("{out:?}") };
+    r.results[0].clone()
+}
+
+#[test]
+fn body_edits_on_lines_apart_commute_and_adjacent_ones_conflict() {
+    let mut h = three();
+    // alice turns line 1 of the function into three lines
+    ack(&h.send("a", body("a.1", 0, json!([[1, 2, 3]])), 1), "a");
+    // bob, on the same base, changes line 6: apart, so it goes in over hers
+    let b = ack(&h.send("b", body("b.1", 0, json!([[6, 7, 1]])), 2), "b");
+    assert_eq!(b.rebased_over.iter().map(|t| t.op_id.as_str()).collect::<Vec<_>>(), vec!["a.1"]);
+    // kept as lines of the version before it: alice's two new lines moved it down
+    let st = h.engine.key_state(SCOPE, F).unwrap();
+    assert_eq!(st.history.back().unwrap().public["hunks"], json!([[8, 9, 1]]));
+    // line 2 sits right under alice's change: a merge cannot keep both
+    assert_eq!(reject(&h.send("b", body("b.2", 0, json!([[2, 3, 1]])), 3), "b").reason, RejectReason::Conflict);
+    // so does bob's line 6 for carol, who edits line 6 from the base too
+    assert_eq!(reject(&h.send("c", body("c.1", 0, json!([[6, 7, 2]])), 4), "c").reason, RejectReason::Conflict);
+    // an edit that names no lines is a whole-body edit, as before
+    assert_eq!(reject(&h.send("c", op("c.2", F, "modify_body", 0), 5), "c").reason, RejectReason::Conflict);
+    let e = checked(&h.send("c", body_check(0, json!([[12, 13, 1]])), 6), "c");
+    assert_eq!((e.would, e.theirs.len()), (Some(Would::Rebase), 2), "{e:?}");
+}
+
+#[test]
+fn a_body_lease_holds_only_its_lines() {
+    let mut h = three();
+    let lease = |hunks: Value| {
+        let mut lines = BTreeMap::new();
+        lines.insert(F.to_string(), LeaseLines { base: Base::at(0, String::new()), hunks });
+        ClientFrame::Lease(Lease { req: None, keys: vec![F.into()], kinds: vec!["modify_body".into()], lines, ..Default::default() })
+    };
+    assert!(matches!(only(&h.send("a", lease(json!([[1, 2, 1]])), 1), "a")[0], ServerFrame::LeaseGranted(_)));
+    // bob's line 6 is not alice's: no lease in the way, and his own lease is granted
+    assert_eq!(checked(&h.send("b", body_check(0, json!([[6, 7, 1]])), 2), "b").status, CheckStatus::Ok);
+    assert!(matches!(only(&h.send("b", lease(json!([[6, 7, 1]])), 3), "b")[0], ServerFrame::LeaseGranted(_)));
+    // her line 2 is next to alice's: held
+    assert_eq!(checked(&h.send("c", body_check(0, json!([[2, 3, 1]])), 4), "c").status, CheckStatus::Leased);
+    assert!(matches!(only(&h.send("c", lease(json!([[2, 3, 1]])), 5), "c")[0], ServerFrame::LeaseDenied(_)));
+    // a body write with no lines is held by any body lease, as before
+    let whole = ClientFrame::Check(Check { req: None, keys: vec![CheckKey { key: F.into(), kind: Some("modify_body".into()), ..Default::default() }] });
+    assert_eq!(checked(&h.send("c", whole, 6), "c").status, CheckStatus::Leased);
+    // alice writes her line as three: her lease moves onto the lines she wrote
+    ack(&h.send("a", body("a.1", 0, json!([[1, 2, 3]])), 7), "a");
+    assert_eq!(reject(&h.send("c", body("c.1", 1, json!([[3, 4, 1]])), 8), "c").reason, RejectReason::Leased);
+    // bob's op, written on the old base, is carried past hers and goes in
+    ack(&h.send("b", body("b.1", 0, json!([[6, 7, 1]])), 9), "b");
 }
 
 // ------------------------------------------------------------------ the same result, and landed history
@@ -1169,6 +1236,7 @@ fn integrators_read_leases_keys_and_deliver_messages() {
         keys: vec![F.into()],
         kinds: vec!["modify_body".into()],
         intent: Some(Intent { id: None, text: Some("tighten".into()) }),
+        ..Default::default()
     });
     assert!(matches!(only(&h.send("a", lease, 1), "a")[0], ServerFrame::LeaseGranted(_)));
     ack(&h.send("a", op("a.1", F, "modify_body", 0), 2), "a");

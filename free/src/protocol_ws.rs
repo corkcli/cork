@@ -1588,6 +1588,7 @@ mod tests {
             keys: vec![K.into()],
             kinds: kinds.iter().map(|k| k.to_string()).collect(),
             intent: None,
+            ..Default::default()
         });
         a.send(&lease(&["modify_body"])).unwrap();
         wait_for(&mut a, |f| matches!(f, ServerFrame::LeaseGranted(_)).then_some(()));

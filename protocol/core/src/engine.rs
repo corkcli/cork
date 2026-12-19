@@ -16,12 +16,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::domain::Domain;
 use crate::frames::*;
 use crate::hash::{sha256_hex, ZERO_HASH};
 use crate::hlc::{Clock, Hlc};
+use crate::lines::{self, Hunk};
 use crate::log::{entry_hash, Accepted, Log, LogEntry, LogError, LogRecord, MemLog, Snapshot};
 use crate::store::{HistoryEntry, KeyState, MemStore, MovedTo, OpLoc, Store};
 use crate::table::Relation;
@@ -72,11 +73,28 @@ impl Default for Config {
     }
 }
 
+/// The kind whose ops may name the lines they changed (`public.hunks`,
+/// SPEC §5.3): two of them on lines apart commute.
+const BODY: &str = "modify_body";
+
+/// `mine` moved past an op between its base and the head: `theirs` is
+/// `None` for a rename or move (every line stays), `Some(None)` for an op
+/// that says nothing about its lines.
+fn carry_over(mine: Option<Vec<Hunk>>, theirs: Option<Option<Vec<Hunk>>>) -> Option<Vec<Hunk>> {
+    match theirs {
+        None => mine,
+        Some(t) => lines::over(&mine?, &t?),
+    }
+}
+
 struct LeaseEntry {
     session: String,
     peer: Peer,
     kinds: Vec<String>,
     intent: Option<Intent>,
+    /// The lines of the key the holder is on, and the version they are
+    /// lines of (SPEC §5.3); `None` holds the whole key.
+    lines: Option<(u64, Vec<Hunk>)>,
 }
 
 struct Session {
@@ -104,6 +122,8 @@ struct ScopeRt {
 struct Resolved {
     final_key: String,
     rebased: Vec<TheirOp>,
+    /// A body edit's hunks, moved onto the head of `final_key`.
+    hunks: Option<Vec<Hunk>>,
 }
 
 enum Failure {
@@ -435,15 +455,36 @@ impl Engine {
     }
 
     /// Another session's lease on `key` that `kind` would conflict with.
-    fn lease_conflict(&self, scope: &str, sid: &str, key: &str, kind: Option<&str>, d: &dyn Domain) -> Option<&LeaseEntry> {
+    /// `mine`: a body edit's hunks on the head of `key`.
+    fn lease_conflict(&self, scope: &str, sid: &str, key: &str, kind: Option<&str>, mine: Option<&[Hunk]>, d: &dyn Domain) -> Option<&LeaseEntry> {
         let rt = self.scopes.get(scope)?;
+        let head = self.store.get(scope, key).map(|st| st.version).unwrap_or(0);
         rt.leases.get(key)?.iter().find(|l| {
             l.session != sid
                 && match kind {
                     None => true,
-                    Some(k) => l.kinds.iter().any(|lk| !d.table().compatible(k, lk)),
+                    Some(k) => {
+                        l.kinds.iter().any(|lk| !d.table().compatible(k, lk))
+                            && !self.lines_apart(scope, key, k, mine.map(|m| (head, m)), &l.kinds, l.lines.as_ref().map(|(v, h)| (*v, h.as_slice())))
+                    }
                 }
         })
+    }
+
+    /// Whether two body edits of `key`, each as (version, hunks on it), are
+    /// on lines apart (SPEC §5.3): carried onto the later version, no hunk
+    /// of one touches the other.
+    fn lines_apart(&self, scope: &str, key: &str, kind: &str, mine: Option<(u64, &[Hunk])>, theirs_kinds: &[String], theirs: Option<(u64, &[Hunk])>) -> bool {
+        let (Some((va, a)), Some((vb, b))) = (mine, theirs) else { return false };
+        if kind != BODY || theirs_kinds.iter().any(|k| k != BODY) {
+            return false;
+        }
+        let Some(st) = self.store.get(scope, key) else { return !lines::touching(a, b) };
+        let to = va.max(vb);
+        match (lines::carry(st, a, va, to), lines::carry(st, b, vb, to)) {
+            (Some(a), Some(b)) => !lines::touching(&a, &b),
+            _ => false,
+        }
     }
 
     fn lease_intent(&self, scope: &str, session: &str, key: &str) -> Option<Intent> {
@@ -639,8 +680,20 @@ impl Engine {
     }
 
     /// The accept/rebase/reject walk (SPEC.md, "Resolving an op"). Pure.
-    fn resolve(&self, scope: &str, sid: &str, kind: &str, key: &str, base: &Base, d: &dyn Domain, now_ms: u64) -> Result<Resolved, Failure> {
+    fn resolve(
+        &self,
+        scope: &str,
+        sid: &str,
+        kind: &str,
+        key: &str,
+        base: &Base,
+        public: &Map<String, Value>,
+        d: &dyn Domain,
+        now_ms: u64,
+    ) -> Result<Resolved, Failure> {
         let table = d.table();
+        // a body edit's lines, carried along the walk (SPEC §5.3)
+        let mut mine = if kind == BODY { lines::hunks_of(public) } else { None };
         let mut key = key.to_string();
         // a base named by content or hash alone was resolved by `start_of`
         let named = KeyState::named_hash(base).is_some();
@@ -683,6 +736,7 @@ impl Engine {
                     conflicts.push(e.their_op(&key));
                     continue;
                 }
+                let theirs_lines = if e.moved_to.is_some() || e.arrived_from.is_some() { None } else { Some(lines::hunks_of(&e.public)) };
                 if e.author.session == sid {
                     // pipelined ops of the writer's own: never a conflict, and
                     // its own rename is always followed
@@ -692,14 +746,28 @@ impl Engine {
                             break;
                         }
                     }
+                    mine = carry_over(mine, theirs_lines);
                     continue;
                 }
                 if e.moved_to.is_none() && !e.promoted && !self.live_draft(st, e, now_ms) {
                     // a draft walked away from (`live_draft`): nobody is
                     // building on it, so it is in nobody's way
+                    mine = carry_over(mine, theirs_lines);
                     continue;
                 }
-                let rel = table.relation(kind, &e.kind).unwrap_or(Relation::Conflict);
+                let mut rel = table.relation(kind, &e.kind).unwrap_or(Relation::Conflict);
+                // two body edits on lines apart commute (SPEC §5.3)
+                let apart = match (&mine, &theirs_lines) {
+                    (Some(m), Some(Some(t))) if e.kind == BODY => lines::over(m, t),
+                    _ => None,
+                };
+                if rel == Relation::Conflict && apart.is_some() {
+                    rel = Relation::Commute;
+                }
+                mine = match apart {
+                    Some(moved) => Some(moved),
+                    None => carry_over(mine, theirs_lines),
+                };
                 match (rel, &e.moved_to) {
                     (Relation::Commute, _) => rebased.push(e.their_op(&key)),
                     (Relation::Rekey, Some(m)) if conflicts.is_empty() => {
@@ -729,7 +797,7 @@ impl Engine {
                     key = m.key;
                     from = m.version;
                 }
-                None => return Ok(Resolved { final_key: key, rebased }),
+                None => return Ok(Resolved { final_key: key, rebased, hunks: mine }),
             }
         }
         Err(Failure::Invalid("rekey chain longer than 32 hops".into()))
@@ -808,7 +876,7 @@ impl Engine {
                 message: format!("no version of `{}` the server keeps has the content your base names", op.key),
             }));
         }
-        let resolved = match self.resolve(scope, sid, &op.kind, &op.key, &op.base, &*d, now) {
+        let resolved = match self.resolve(scope, sid, &op.kind, &op.key, &op.base, &op.public, &*d, now) {
             Ok(r) => r,
             Err(Failure::Invalid(m)) => {
                 let cur = self.head_of(scope, &op.key);
@@ -816,7 +884,7 @@ impl Engine {
             }
             // history that landed is the truth: it goes over the drafts it
             // meets, whose authors hear it as a delta
-            Err(Failure::Conflict { key, .. }) if landed => Resolved { final_key: key, rebased: vec![] },
+            Err(Failure::Conflict { key, .. }) if landed => Resolved { final_key: key, rebased: vec![], hunks: None },
             Err(Failure::Conflict { key, theirs }) => {
                 let current = self.head_of(scope, &key);
                 let first = theirs.first().map(|t| t.author.clone());
@@ -844,7 +912,8 @@ impl Engine {
             lease_keys.push(t.clone());
         }
         for k in lease_keys.iter().filter(|_| !landed) {
-            if let Some(l) = self.lease_conflict(scope, sid, k, Some(&op.kind), &*d) {
+            let mine = resolved.hunks.as_deref().filter(|_| *k == resolved.final_key);
+            if let Some(l) = self.lease_conflict(scope, sid, k, Some(&op.kind), mine, &*d) {
                 return Err(Box::new(Reject {
                     op_id: op.op_id.clone(),
                     key: k.clone(),
@@ -1021,6 +1090,14 @@ impl Engine {
             let prev = self.head_of(scope, &final_key);
             let rekeyed_from = (final_key != op.key).then(|| op.key.clone());
             op.key = final_key.clone();
+            // a body edit's lines as kept are lines of the version before
+            // it: carried past what it was rebased over, or none (§5.3)
+            if op.kind == BODY {
+                match &p.resolved.hunks {
+                    Some(h) => op.public.insert("hunks".into(), lines::to_value(h)),
+                    None => op.public.remove("hunks"),
+                };
+            }
             let version = prev.version + 1;
             let hash = key_hash(&prev.hash, &op, None);
             let moved_to = p.moves_to.as_ref().map(|t| {
@@ -1073,6 +1150,7 @@ impl Engine {
             ack.seq = seq;
             self.apply_accepted(a, &person, ack.clone());
             self.move_runtime(scope, a);
+            self.anchor_lease(scope, sid, a);
             self.send(sid, ServerFrame::Ack(ack), out);
         }
         self.maybe_snapshot();
@@ -1174,6 +1252,18 @@ impl Engine {
         );
         if let Some(d) = self.domain_for(&a.op.key) {
             d.observe(&a.scope, &a.op.key, &a.op);
+        }
+    }
+
+    /// After the holder's own body edit: the lines its lease holds are the
+    /// lines that edit wrote, on the version it made (SPEC §5.3).
+    fn anchor_lease(&mut self, scope: &str, sid: &str, a: &Accepted) {
+        let Some(l) = self.scopes.get_mut(scope).and_then(|rt| rt.leases.get_mut(&a.op.key)).and_then(|v| v.iter_mut().find(|l| l.session == sid))
+        else {
+            return;
+        };
+        if l.lines.is_some() && a.op.kind == BODY {
+            l.lines = lines::hunks_of(&a.op.public).map(|h| (a.version, lines::written(&h)));
         }
     }
 
@@ -1342,11 +1432,29 @@ impl Engine {
             return;
         }
         let mut conflicts = Vec::new();
-        let rt = self.scopes.entry(scope.clone()).or_default();
-        for (k, d) in keys.iter().zip(&doms) {
+        // the lines each key's lease holds, on the version its base names
+        let held: Vec<Option<(u64, Vec<Hunk>)>> = keys
+            .iter()
+            .map(|k| {
+                let ll = l.lines.get(k)?;
+                let hunks = lines::hunks_of(&Map::from_iter([("hunks".to_string(), ll.hunks.clone())]))?;
+                let at = match (KeyState::named_hash(&ll.base), self.store.get(&scope, k)) {
+                    // any copy of a key nobody wrote is a copy of version 0
+                    (Some(_), None) => 0,
+                    (Some(_), Some(st)) => st.base_start(&ll.base)?,
+                    (None, _) => ll.base.version,
+                };
+                Some((at, hunks))
+            })
+            .collect();
+        self.scopes.entry(scope.clone()).or_default();
+        let rt = &self.scopes[&scope];
+        for ((k, d), mine) in keys.iter().zip(&doms).zip(&held) {
             let kinds = if l.kinds.is_empty() { d.table().kind_names() } else { l.kinds.clone() };
             for e in rt.leases.get(k).into_iter().flatten().filter(|e| e.session != sid) {
-                if kinds.iter().any(|a| e.kinds.iter().any(|b| !d.table().compatible(a, b))) {
+                let apart = kinds.len() == 1
+                    && self.lines_apart(&scope, k, &kinds[0], mine.as_ref().map(|(v, h)| (*v, h.as_slice())), &e.kinds, e.lines.as_ref().map(|(v, h)| (*v, h.as_slice())));
+                if !apart && kinds.iter().any(|a| e.kinds.iter().any(|b| !d.table().compatible(a, b))) {
                     conflicts.push(LeaseConflict {
                         key: k.clone(),
                         holder: e.peer.clone(),
@@ -1357,6 +1465,7 @@ impl Engine {
             }
         }
         if !conflicts.is_empty() {
+            let rt = self.scopes.get_mut(&scope).unwrap();
             for c in &conflicts {
                 rt.waiters.entry(c.key.clone()).or_default().insert(sid.to_string());
             }
@@ -1367,12 +1476,12 @@ impl Engine {
         let peer = self.peer_of(sid);
         let rt = self.scopes.get_mut(&scope).unwrap();
         let mut granted_kinds = l.kinds.clone();
-        for (k, d) in keys.iter().zip(&doms) {
+        for ((k, d), held) in keys.iter().zip(&doms).zip(held) {
             let kinds = if l.kinds.is_empty() { d.table().kind_names() } else { l.kinds.clone() };
             granted_kinds = kinds.clone();
             let v = rt.leases.entry(k.clone()).or_default();
             v.retain(|e| e.session != sid);
-            v.push(LeaseEntry { session: sid.to_string(), peer: peer.clone(), kinds, intent: l.intent.clone() });
+            v.push(LeaseEntry { session: sid.to_string(), peer: peer.clone(), kinds, intent: l.intent.clone(), lines: held });
             if let Some(w) = rt.waiters.get_mut(k) {
                 w.remove(sid);
             }
@@ -1568,9 +1677,11 @@ impl Engine {
                 e.status = CheckStatus::Stale;
             }
             let mut lease_key = key.clone();
+            let mut mine = None;
             if let (Some(kind), None) = (&ck.kind, &unknown) {
-                match self.resolve(&scope, sid, kind, &key, &base, &*d, now_ms) {
+                match self.resolve(&scope, sid, kind, &key, &base, &ck.public, &*d, now_ms) {
                     Ok(r) => {
+                        mine = r.hunks.clone();
                         e.would = Some(if r.final_key != key {
                             Would::Rekey
                         } else if !r.rebased.is_empty() {
@@ -1609,7 +1720,7 @@ impl Engine {
                 e.status = CheckStatus::UnknownBase;
                 e.theirs = theirs;
             }
-            if let Some(l) = self.lease_conflict(&scope, sid, &lease_key, ck.kind.as_deref(), &*d) {
+            if let Some(l) = self.lease_conflict(&scope, sid, &lease_key, ck.kind.as_deref(), mine.as_deref(), &*d) {
                 e.status = CheckStatus::Leased;
                 e.holder = Some(l.peer.clone());
                 e.intent = l.intent.clone();
