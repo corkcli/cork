@@ -500,7 +500,7 @@ const FIREBASE_JWKS: &str =
 /// Fetch Google's signing keys. Network only — the lock is taken afterwards,
 /// for the swap, so a slow fetch never holds every other request behind it.
 fn refresh_firebase_keys(now: f64) -> bool {
-    let fetched: Option<jsonwebtoken::jwk::JwkSet> = ureq::get(FIREBASE_JWKS)
+    let fetched: Option<jsonwebtoken::jwk::JwkSet> = crate::tls::ureq_builder().build().get(FIREBASE_JWKS)
         .timeout(std::time::Duration::from_secs(5))
         .call()
         .ok()

@@ -228,7 +228,7 @@ mod tests {
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             String::from_utf8(seen).unwrap()
         });
-        let agent = ureq::AgentBuilder::new()
+        let agent = crate::tls::ureq_builder()
             .middleware(move |request: ureq::Request, next: ureq::MiddlewareNext| {
                 let headers = headers_with(key, request.url());
                 next.handle(with_headers(request, headers))

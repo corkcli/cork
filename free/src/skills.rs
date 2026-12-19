@@ -1364,7 +1364,7 @@ fn github_token(_store: &Store, _workspace: &str, _owner: &str) -> Option<(Strin
 }
 
 fn github_get(url: &str, token: Option<&str>, raw: bool) -> Result<String, String> {
-    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(12)).build();
+    let agent = crate::tls::ureq_builder().timeout(std::time::Duration::from_secs(12)).build();
     let mut request = agent.get(url).set("User-Agent", "Cork-skills");
     request = request.set("Accept", if raw { "application/vnd.github.raw" } else { "application/vnd.github+json" });
     if let Some(token) = token {

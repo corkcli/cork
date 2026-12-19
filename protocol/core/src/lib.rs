@@ -38,6 +38,9 @@ pub mod ws_server;
 #[cfg(feature = "ws-client-blocking")]
 pub mod ws_client;
 
+#[cfg(feature = "pq-tls")]
+pub mod tls;
+
 pub use client::{Client, ClientConfig, Coalescer, MergeFn};
 pub use domain::{Domain, Graph, MemGraph, TableDomain};
 pub use engine::{is_landed, Authorizer, Config, ConnId, Engine, EngineBuilder, Outgoing};

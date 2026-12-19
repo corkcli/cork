@@ -75,7 +75,7 @@ libmimalloc-sys = { version = "0.1", optional = true, features = ["extended"] }
 
 # the real-time protocol (protocol_ws.rs): the sans-IO engine and the code
 # domain, both builds
-cork-protocol = { path = "../protocol/core" }
+cork-protocol = { path = "../protocol/core", features = ["pq-tls"] }
 cork-protocol-code = { path = "../protocol/domains/code" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 
@@ -83,7 +83,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 # ServiceExt::oneshot: the route tests drive the router (unread_tests.rs)
 tower = { version = "0.5", features = ["util"] }
 # the protocol's blocking client drives the WebSocket tests
-cork-protocol = { path = "../protocol/core", features = ["ws-client-blocking"] }
+cork-protocol = { path = "../protocol/core", features = ["ws-client-blocking", "pq-tls"] }
 # a plain WebSocket client for the live room's tests (live.rs), the version
 # already in the tree through cork-protocol
 tungstenite = "0.24"

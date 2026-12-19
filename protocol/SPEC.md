@@ -53,6 +53,12 @@ client must merge, and with what.
 
 - One WebSocket per agent session carries everything: ops, gate checks,
   leases, subscriptions, deltas and messages.
+- Off the machine, the WebSocket MUST run over TLS 1.3 (`wss://`), and
+  clients MUST offer the hybrid post-quantum key exchange X25519MLKEM768
+  (X25519 with ML-KEM-768, FIPS 203) first. A server that does not offer it
+  MAY be reached over X25519; clients SHOULD say so to their user. Plain
+  `ws://` is for the loopback only. The reference clients do this
+  (`core/src/tls.rs`, feature `pq-tls`).
 - Each WebSocket message is one UTF-8 JSON **text** frame: an object with a
   string field `t` naming the frame type. Binary messages MUST be ignored.
 - Receivers MUST ignore fields they do not know (forward compatibility).
@@ -718,6 +724,11 @@ ordered by sequence: for the same target the later op wins.
 
 ## 18. Security model
 
+- **Post-quantum transport.** Every connection that leaves the machine is
+  TLS 1.3 with the hybrid X25519MLKEM768 key exchange (§2), so traffic
+  recorded today cannot be read by a quantum computer later, and X25519
+  still protects it if ML-KEM is ever broken. Hashes are SHA-256, whose
+  margin against quantum search stays 128 bits.
 - **The server never sees code.** It sees key names (paths and symbol
   names), versions, hashes, kinds and public fields. The public fields a
   kind declares are deliberately small (a new name, a new signature, a new

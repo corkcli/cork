@@ -304,7 +304,7 @@ fn update(server: &str, env: &Env, asked: bool) -> Result<Outcome, String> {
     // a previous Windows swap left the old binary aside; it is not running now
     let _ = std::fs::remove_file(exe.with_extension("old"));
 
-    let agent = ureq::AgentBuilder::new().timeout(INDEX_TIMEOUT).build();
+    let agent = crate::http::builder().timeout(INDEX_TIMEOUT).build();
     crate::http::audit_raw("GET", &format!("{server}/artifacts/hooks"), "");
     let index: Value = serde_json::from_str(
         &agent
@@ -347,7 +347,7 @@ fn update(server: &str, env: &Env, asked: bool) -> Result<Outcome, String> {
     let download = build.get("url").and_then(Value::as_str).map(str::to_string)
         .unwrap_or_else(|| format!("{server}/artifacts/hooks/{target}"));
     crate::http::audit_raw("GET", &download, "");
-    let response = ureq::AgentBuilder::new()
+    let response = crate::http::builder()
         .timeout(DOWNLOAD_TIMEOUT)
         .build()
         .get(&download)
