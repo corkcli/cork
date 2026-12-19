@@ -11,7 +11,8 @@
 //! - A file's text never goes: a stray `content` beside a `path` on /report
 //!   or /observe is replaced by the structure parsed here.
 //! - The workspace's switches (`closing_messages`, `session_titles`) drop
-//!   what they turn off. The server sends them with its answers (the
+//!   what they turn off, and an edit's own lines (`code` on /report) go only
+//!   where it turned `share_code` on. The server sends them with its answers (the
 //!   briefing, every report) and they are cached here, per server and repo.
 //!
 //! Fails open: anything that cannot be worked out leaves the body as the
@@ -79,11 +80,13 @@ pub struct Switches {
     pub full_commands: bool,
     /// What the harness calls the conversation, and a subagent's name.
     pub session_titles: bool,
+    /// An edit's own lines, for teammates' agents (off unless the owner turns it on).
+    pub share_code: bool,
 }
 
 impl Default for Switches {
     fn default() -> Self {
-        Switches { closing_messages: true, full_commands: false, session_titles: true }
+        Switches { closing_messages: true, full_commands: false, session_titles: true, share_code: false }
     }
 }
 
@@ -96,11 +99,13 @@ impl Switches {
             closing_messages: flag("closing_messages", d.closing_messages),
             full_commands: flag("full_commands", d.full_commands),
             session_titles: flag("session_titles", d.session_titles),
+            share_code: flag("share_code", d.share_code),
         })
     }
 
     pub fn to_json(self) -> Value {
-        json!({"closing_messages": self.closing_messages, "full_commands": self.full_commands, "session_titles": self.session_titles})
+        json!({"closing_messages": self.closing_messages, "full_commands": self.full_commands, "session_titles": self.session_titles,
+               "share_code": self.share_code})
     }
 }
 
@@ -206,6 +211,10 @@ pub fn outbound(server: &str, endpoint: &str, body: &Value) -> Value {
         if !switches.session_titles {
             map.remove("title");
             map.remove("worker_name");
+        }
+        // an edit's lines leave only where the workspace shares code
+        if !switches.share_code {
+            map.remove("code");
         }
         let action = map.get("action").and_then(Value::as_str).unwrap_or("").to_string();
         if path_only == "/presence" && action == "settled" && !switches.closing_messages {
@@ -336,6 +345,11 @@ mod tests {
         assert_eq!(outbound(server, "/presence", &ran)["path"], json!("STRIPE_KEY=[redacted] npm run seed -- --big"));
         // another repo on the same server keeps its own (default) switches
         assert_eq!(outbound(server, "/presence", &json!({"repo_id": "other", "action": "settled", "text": "x"}))["text"], json!("x"));
+        // an edit's own lines leave only once the workspace shares code
+        let edit = json!({"repo_id": "github.com/o/r", "path": "app.py", "code": [{"at": 3, "lines": ["-# temporary", "+# nottemp"]}]});
+        assert!(outbound(server, "/report", &edit).get("code").is_none(), "off by default");
+        learn(server, &sent, &json!({"ok": true, "privacy": {"share_code": true}}));
+        assert_eq!(outbound(server, "/report", &edit)["code"], edit["code"]);
         std::env::remove_var("CORK_HOME");
         let _ = std::fs::remove_dir_all(&dir);
     }

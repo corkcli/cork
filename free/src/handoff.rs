@@ -393,6 +393,106 @@ pub fn brief_lines(store: &Store, r: &Receiver) -> Vec<String> {
     out
 }
 
+/// At most this many open deferred tasks in a "continue".
+const MAX_OPEN: usize = 4;
+
+/// What a "continue" picks up (`continued`): the lines that lead the
+/// briefing, and the files and names they point at, which it is about.
+#[derive(Default)]
+pub struct Continued {
+    pub lines: Vec<String>,
+    pub names: Vec<String>,
+}
+
+impl Continued {
+    /// The briefing's lead. `picked`: the handoffs the hook took for this
+    /// "continue" and printed itself; with none of those and nothing here,
+    /// the person hears that nothing is stored, rather than code that
+    /// matched the word "continue".
+    pub fn lead(&self, picked: usize) -> String {
+        if !self.lines.is_empty() {
+            return format!("Where your work here stands, as Cork kept it:\n{}", self.lines.join("\n"));
+        }
+        if picked > 0 {
+            return String::new();
+        }
+        "Cork: nothing is kept for you in this repo: no handoff waits, no session of yours left work here in the last \
+3 days, and no task you deferred here is open. Continue from your own context; with none, say so to the user."
+            .to_string()
+    }
+}
+
+/// "Continue", "look at Cork": where this person's work in this repo stands,
+/// whatever the prompt names (it names nothing). Their newest session record
+/// here, the asking session's included (one back after a restart lost its
+/// context), with what its closing message said is left, since it is their
+/// own; else the newest trail of theirs; then each task of theirs deferred
+/// here (`defer_intent`) that is still open. Shown whenever it is asked for,
+/// never marked told.
+pub fn continued(store: &Store, scope: &str, viewer: &str, session: &str) -> Continued {
+    let stamp = now();
+    let ended = |h: &Value| h.get("ended").and_then(Value::as_f64).unwrap_or(0.0);
+    let mut out = Continued::default();
+    let mut said_deferred: BTreeSet<String> = BTreeSet::new();
+    let newest = store
+        .kv_list(BUCKET, &format!("{scope}:"))
+        .into_iter()
+        .map(|(_, h)| h)
+        .filter(|h| text(h, "user") == viewer && ended(h) >= stamp - TTL_S)
+        .max_by(|a, b| ended(a).partial_cmp(&ended(b)).unwrap_or(std::cmp::Ordering::Equal));
+    if let Some(h) = newest {
+        let mut line = render(store, scope, viewer, &h, stamp);
+        let left: Vec<String> = strings(&h, "left").into_iter().take(MAX_LEFT).collect();
+        if !left.is_empty() {
+            line.push_str(&format!(" Left, in its words: {}", left.join(" ")));
+        }
+        out.lines.push(line);
+        said_deferred.extend(strings(&h, "deferred"));
+        for key in ["files", "anchors", "symbols"] {
+            out.names.extend(strings(&h, key));
+        }
+    } else if let Some(trail) = crate::trail::newest_of(store, scope, viewer, session) {
+        let lines = crate::trail::render(store, viewer, &trail, stamp);
+        if !lines.is_empty() {
+            out.lines.extend(lines);
+            let task = crate::freshness::session_facts(store, scope, viewer, &text(&trail, "session")).task;
+            if !task.is_empty() {
+                out.lines.push(format!("  its last task: \"{task}\""));
+            }
+            out.names.extend(strings(&trail, "edits"));
+        }
+    }
+    let mut open: Vec<(f64, Value)> = store
+        .kv_list("tripwire", &format!("{scope}:"))
+        .into_iter()
+        .map(|(_, t)| t)
+        .filter(|t| text(t, "owner") == viewer && t.get("fired").map(Value::is_null).unwrap_or(true))
+        .filter(|t| t.get("expires").and_then(Value::as_f64).is_none_or(|at| at > stamp))
+        .filter(|t| !said_deferred.contains(&text(t, "id")))
+        .map(|t| (t.get("created").and_then(Value::as_f64).unwrap_or(0.0), t))
+        .collect();
+    open.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let items: Vec<String> = open
+        .iter()
+        .take(MAX_OPEN)
+        .map(|(created, t)| {
+            let at: Vec<String> = strings(t, "paths").into_iter().chain(strings(t, "symbols")).take(2).collect();
+            let on = if at.is_empty() { String::new() } else { format!(" ({})", at.join(", ")) };
+            format!("\"{}\"{on}, {}", text(t, "note").chars().take(MAX_LEFT_CHARS * 2).collect::<String>(), crate::deltas::age_text(stamp - created))
+        })
+        .collect();
+    if !items.is_empty() {
+        out.lines.push(format!("Deferred and still open: {}.", items.join("; ")));
+        for (_, t) in open.iter().take(MAX_OPEN) {
+            out.names.extend(strings(t, "paths"));
+            out.names.extend(strings(t, "symbols"));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    out.names.retain(|n| !n.is_empty() && seen.insert(n.clone()));
+    out
+}
+
 /// "Handoff from becca's session (ended 2h ago): changed billing/pricing.py
 /// (14h ago, uncommitted): price_for; tests FAILING 14h ago (`pytest -q`).
 /// Left: wire the fee into total_due."
@@ -420,7 +520,8 @@ pub fn render(store: &Store, scope: &str, viewer: &str, h: &Value, stamp: f64) -
         let when = if tests.get("after_last_write").and_then(Value::as_bool).unwrap_or(false) { "" } else { " before its last write" };
         parts.push(if ok { format!("tests passed{ran}{when}{how}") } else { format!("tests FAILING{ran}{when}{how}") });
     }
-    let mut line = format!("Handoff from {who}{on} (ended {age}): {}.", parts.join("; "));
+    let did = if parts.is_empty() { String::new() } else { format!(": {}", parts.join("; ")) };
+    let mut line = format!("Handoff from {who}{on} (ended {age}){did}.");
     let deferred: Vec<String> = strings(h, "deferred")
         .iter()
         .filter_map(|id| store.kv_get("tripwire", &format!("{scope}:{id}")))
@@ -475,6 +576,35 @@ mod tests {
 
     fn receiver<'a>(session: &'a str, paths: &'a [String], identifiers: &'a [String]) -> Receiver<'a> {
         Receiver { scope: "w:r", viewer: "kevin@x.com", session, paths, identifiers, q: &[], share_knowledge: true }
+    }
+
+    /// "Continue" names no code: the person's newest session here leads,
+    /// with what its closing message left (their own), and their open
+    /// deferred tasks, whatever the prompt matched; a teammate's are not
+    /// theirs to continue.
+    #[test]
+    fn continuing_hears_where_the_persons_own_work_stands() {
+        let db = store();
+        let edit = json!({"user": "kevin@x.com", "session": "A", "path": "app/studio.tsx", "events": [{"symbol": "Studio", "kind": "added"}]});
+        db.ledger_append("w:r", "edit_reported", &edit, now()).unwrap();
+        note_closing(&db, "w:r", "A", "The studio renders. Still to do: write its stylesheet.");
+        save(&db, "w:r", "kevin@x.com", "A").unwrap();
+        let wire = json!({"id": "t1", "owner": "kevin@x.com", "note": "ask Kevin what the hooks do wrong", "paths": ["hooks/prompt.rs"],
+                          "created": now() - 60.0, "expires": now() + 3600.0});
+        db.kv_put("tripwire", "w:r:t1", &wire, now()).unwrap();
+        let theirs = json!({"id": "t2", "owner": "ana@x.com", "note": "not Kevin's", "paths": ["x.py"], "created": now()});
+        db.kv_put("tripwire", "w:r:t2", &theirs, now()).unwrap();
+        for session in ["B", "A"] {
+            let got = continued(&db, "w:r", "kevin@x.com", session);
+            let all = got.lines.join("\n");
+            assert!(all.contains("app/studio.tsx") && all.contains("write its stylesheet"), "{all}");
+            assert!(all.contains("ask Kevin what the hooks do wrong") && !all.contains("not Kevin's"), "{all}");
+            assert!(got.names.contains(&"app/studio.tsx".to_string()) && got.names.contains(&"hooks/prompt.rs".to_string()), "{:?}", got.names);
+            assert!(got.lead(0).starts_with("Where your work here stands"), "shown each time it is asked for");
+        }
+        let nobody = continued(&db, "w:r", "zed@x.com", "Z");
+        assert!(nobody.lines.is_empty() && nobody.lead(0).starts_with("Cork: nothing is kept"));
+        assert!(nobody.lead(1).is_empty(), "the hook printed the handoff it took");
     }
 
     #[test]

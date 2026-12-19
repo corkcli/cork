@@ -3278,6 +3278,9 @@ fn send_to_agents(args: &[String], env: &Env, handoff: bool) -> i32 {
     let mut retract = String::new();
     let mut show = String::new();
     let mut status = false;
+    // `cork handoff --later`: kept for the person to come back to, never
+    // sent to another open session
+    let mut later = false;
     let mut channel = String::new();
     let mut attach: Vec<String> = Vec::new();
     let mut words: Vec<String> = Vec::new();
@@ -3296,6 +3299,10 @@ fn send_to_agents(args: &[String], env: &Env, handoff: bool) -> i32 {
             // what this agent sent here lately, and how far each got
             "--status" if !handoff => {
                 status = true;
+                i += 1;
+            }
+            "--later" if handoff => {
+                later = true;
                 i += 1;
             }
             "--to" => {
@@ -3331,6 +3338,8 @@ fn send_to_agents(args: &[String], env: &Env, handoff: bool) -> i32 {
         if handoff {
             println!("usage: cork handoff [--to AGENT] \"the spec: goal, context, decisions, files, what done looks like\"");
             println!("       it goes to one agent: your other session open in this repo, or the next one you start here");
+            println!("       cork handoff --later \"where the work stands and what is next\"");
+            println!("       kept for you: the next session here takes it, or this one when you say to continue");
         } else {
             println!("usage: cork message [--to AGENT | --about path.py::symbol] \"what to tell them\"");
             println!("       cork message --channel NAME [--to @user] [--attach PATH]... \"words\"");
@@ -3363,6 +3372,9 @@ fn send_to_agents(args: &[String], env: &Env, handoff: bool) -> i32 {
     if handoff {
         payload["handoff"] = json!(true);
     }
+    if later {
+        payload["later"] = json!(true);
+    }
     if status {
         payload["status"] = json!(true);
     }
@@ -3376,7 +3388,7 @@ fn send_to_agents(args: &[String], env: &Env, handoff: bool) -> i32 {
     // classes waits for approval there, and Cork's own delivery needs none
     let me = running_session(env);
     let class = crate::peer::mode_class(&crate::peer::mode_of(&me, env));
-    let peers = if retract.is_empty() && !status && show.trim().is_empty() && (handoff || !to.is_empty()) && class.is_some() {
+    let peers = if retract.is_empty() && !status && show.trim().is_empty() && ((handoff && !later) || !to.is_empty()) && class.is_some() {
         crate::listen::peers(env)
     } else {
         Vec::new()

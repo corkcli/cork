@@ -692,6 +692,58 @@ pub fn asks_to_hand_off(prompt: &str) -> bool {
     .is_match(prompt)
 }
 
+/// Whether the prompt asks to pick the work back up: "continue", "ok keep
+/// going", "where were we", "look at Cork", "refer to Cork", "what did you
+/// store in Cork". What was kept for the person (a handoff, a session's
+/// leftovers, a deferred task) is what it is about, not code that matches
+/// the word.
+pub fn asks_to_continue(prompt: &str) -> bool {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            // said as a sentence of its own: "continue", "ok continue", "my bad, keep going"
+            r"(?i)(?:^|[.!?\n,;:])\s*(?:(?:ok(?:ay)?|alright|yes|yeah|yep|sure|cool|great|good|thanks|now|so|and|also|pls|please|lets|let's|go)\W+){0,3}",
+            r"(?:continue|contine|contnue|keep going|carry on|go on|resume|proceed|pick (?:it|this|that|things) (?:back )?up)\b",
+            r"|\bpick up where\b|\bwhere (?:we|you|i) left off\b|\bwhere were we\b|\bwhat were (?:we|you) (?:doing|working on)\b",
+            r"|\b(?:look|check|refer|go|see|read|ask|consult)\s+(?:at\s+|to\s+|in\s+|into\s+|on\s+|with\s+)?(?:the\s+)?cork\b",
+            r"|\b(?:continue|resume|pick up)\b[^.?!\n]{0,40}\b(?:from|in|on|with|via|using)\s+(?:the\s+)?cork\b",
+            r"|\bwhat(?:'s| is| did (?:you|we|i))\b[^.?!\n]{0,24}\b(?:stored?|saved?|kept|keep|in)\b[^.?!\n]{0,24}\bcork\b"
+        ))
+        .expect("continue pattern")
+    })
+    .is_match(prompt)
+}
+
+/// Whether the prompt says nothing but to continue ("ok continue", "look at
+/// cork"): its words then mean no code, and are not matched against it.
+pub fn only_continues(prompt: &str) -> bool {
+    static WORD: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    const SAID: [&str; 40] = [
+        "ok", "okay", "alright", "yes", "yeah", "yep", "sure", "cool", "great", "good", "thanks", "now", "so", "and", "also",
+        "pls", "please", "lets", "let's", "go", "continue", "contine", "contnue", "keep", "going", "carry", "on", "resume",
+        "proceed", "look", "check", "refer", "to", "at", "the", "cork", "from", "where", "left", "off",
+    ];
+    let word = WORD.get_or_init(|| Regex::new(r"[A-Za-z']+").expect("word pattern"));
+    asks_to_continue(prompt) && word.find_iter(prompt).all(|w| w.as_str().len() <= 3 || SAID.contains(&w.as_str().to_lowercase().as_str()))
+}
+
+/// Whether the prompt asks to keep where the work stands on Cork for later:
+/// "store this on Cork", "save the latest updates to Cork", "park our
+/// progress".
+pub fn asks_to_store(prompt: &str) -> bool {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            // the verb with what is kept right after it, not "the store page on cork"
+            r"(?i)\b(?:store|save|stash|park|keep|log|record|write|jot|note|put)\s+(?:this|it|that|these|everything|all|the|our|my|your|latest|current|what|where|progress|updates?|notes?|state|work|plan|spec|context|stuff)\b",
+            r"[^.?!\n]{0,40}\b(?:on|in|to|into|with|via|inside)\s+(?:the\s+)?cork\b",
+            r"|\b(?:store|save|stash|park)\b[^.?!\n]{0,30}\b(?:progress|where (?:we|you|i) (?:are|left off)|for later|for the next session)\b"
+        ))
+        .expect("store pattern")
+    })
+    .is_match(prompt)
+}
+
 /// UserPromptSubmit: the briefing narrows to what the prompt names.
 pub fn run_user_prompt(hook_input: &Value, env: &Env) -> i32 {
     let prompt = text(hook_input, "prompt");
@@ -709,15 +761,25 @@ pub fn run_user_prompt(hook_input: &Value, env: &Env) -> i32 {
         return 0;
     }
     let identifiers = prompt_identifiers(&prompt);
+    // "continue", "look at Cork": what was kept for the person leads, and a
+    // prompt that says only that means no code (it once briefed every symbol
+    // named like "Continue")
+    let continues = asks_to_continue(&prompt);
     // the prompt's words too, capped: a request that names no code ("the
     // revenue on the dashboard is too high") is matched by meaning on the
     // server, used for that lookup and dropped. Twin of report_hook.py.
     // What it says not to touch is not what it is about.
-    let meaning: String = without_off_limits(&prompt).chars().take(PROMPT_CHARS).collect();
-    if identifiers.is_empty() && meaning.trim().is_empty() {
+    let meaning: String = if continues && only_continues(&prompt) {
+        String::new()
+    } else {
+        without_off_limits(&prompt).chars().take(PROMPT_CHARS).collect()
+    };
+    if identifiers.is_empty() && meaning.trim().is_empty() && !continues {
         return 0;
     }
     let session = text(hook_input, "session_id");
+    // what waited for this person here, this session's own kept work too
+    let picked = if continues { crate::report::picked_handoffs(&cfg, &root, &session, true, env) } else { Vec::new() };
     let state = config::load_json(&state_path(&session, env));
     let exclude: Vec<String> = state
         .get("briefed_paths")
@@ -737,11 +799,25 @@ pub fn run_user_prompt(hook_input: &Value, env: &Env) -> i32 {
     if !crate::harness::headless(hook_input, env) {
         payload["here"] = json!(true);
     }
-    let Ok(brief) = http::post(&cfg.server, "/brief", &cfg.token, &user_agent(), &payload, BRIEF_TIMEOUT) else { return 0 };
+    if continues {
+        payload["continues"] = json!(true);
+        payload["picked"] = json!(picked.len());
+    }
+    let brief = match http::post(&cfg.server, "/brief", &cfg.token, &user_agent(), &payload, BRIEF_TIMEOUT) {
+        Ok(brief) => brief,
+        // the handoffs it took are this session's now, briefing or not
+        Err(_) if !picked.is_empty() => json!({}),
+        Err(_) => return 0,
+    };
     // the map holds each file as some checkout last reported it: what this
     // copy does not have is never printed (mapcheck.rs)
     let checked = crate::mapcheck::apply(&root, &brief).text;
     let mut said = checked.clone();
+    if !picked.is_empty() {
+        let notes: Vec<String> = picked.into_iter().map(|p| p.note).collect();
+        let notes = notes.join("\n");
+        said = if said.is_empty() { notes } else { format!("{notes}\n{said}") };
+    }
     // trunk mode: the setting it carried kept, and a session on the trunk
     // caught up with it when it moved (trunk.rs)
     let caught = crate::trunk::at_prompt(&root, &cfg, &session, &brief, env);
@@ -760,9 +836,21 @@ it names no code. Say what changed for them, not your plan.",
         );
         said = if said.is_empty() { line } else { format!("{said}\n{line}") };
     }
-    // the prompt hands work to another agent: through Cork, as one spec,
-    // never by asking the person to copy and paste it
-    if asks_to_hand_off(&prompt) {
+    // the prompt asks to keep where things stand on Cork: kept for this
+    // person, for the next session or this one after a restart, never
+    // started on by another agent
+    if asks_to_store(&prompt) {
+        let line = format!(
+            "Cork: the user wants where the work stands kept on Cork for later. Write it as one self-contained note (the \
+goal, what is done and where it lives, what is uncommitted, what is next in order, open questions) and run `{} --later \
+\"<note>\"`. Cork keeps it for the user in this repo: the next session they start here gets it, and so does this one \
+when they say to continue. Then tell the user in one line that it is kept.",
+            crate::machine::own_command(env, "handoff")
+        );
+        said = if said.is_empty() { line } else { format!("{said}\n{line}") };
+    } else if asks_to_hand_off(&prompt) {
+        // the prompt hands work to another agent: through Cork, as one spec,
+        // never by asking the person to copy and paste it
         let line = format!(
             "Cork: the user wants this handed to another agent. Write it as one self-contained spec (the goal, what was \
 decided and why, the files involved, what done looks like) and run `{} \"<spec>\"`: it reaches the user's other session \
@@ -1148,7 +1236,37 @@ callers: src/api.rs::create_issue · another `emit` in static/js/store.js"));
         }
     }
 
-    use super::asks_to_hand_off;
+    use super::{asks_to_continue, asks_to_hand_off, asks_to_store, only_continues};
+
+    #[test]
+    fn continuing_and_looking_at_cork_are_heard_in_the_prompt() {
+        for asked in ["continue", "ok continue", "Continue.", "keep going", "my bad. keep going and then do this", "ok continue look at cork",
+                      "refer to cork", "look at Cork", "check cork for what we stored", "where were we?", "pick up where we left off",
+                      "what did you store in cork", "resume from cork", "also contine"] {
+            assert!(asks_to_continue(asked), "{asked}");
+        }
+        for not in ["the continue statement in parse_args is wrong", "ContinuingHeader renders twice", "cork the bottle",
+                    "make the cork app look premium", "fix the go on-call rotation page"] {
+            assert!(!asks_to_continue(not), "{not}");
+        }
+        for only in ["continue", "ok continue", "ok, continue look at cork", "refer to cork", "keep going"] {
+            assert!(only_continues(only), "{only}");
+        }
+        for more in ["continue the studio redesign", "ok continue, and make dark mode the default"] {
+            assert!(asks_to_continue(more) && !only_continues(more), "{more}");
+        }
+    }
+
+    #[test]
+    fn keeping_work_on_cork_is_heard_in_the_prompt() {
+        for asked in ["store the latest updates on cork real quick im updating claude", "save this to Cork", "put the plan in cork for later",
+                      "stash our progress", "save where we are"] {
+            assert!(asks_to_store(asked), "{asked}");
+        }
+        for not in ["the store page on cork is slow", "save the file", "cork stores files how?", "send this to cork"] {
+            assert!(!asks_to_store(not), "{not}");
+        }
+    }
 
     #[test]
     fn handing_work_to_another_agent_is_heard_in_the_prompt() {

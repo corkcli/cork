@@ -46,6 +46,7 @@ pub mod config;
 pub mod day;
 pub mod history;
 pub mod deps;
+pub mod editcode;
 pub mod branches;
 pub mod fixlines;
 pub mod flaky;

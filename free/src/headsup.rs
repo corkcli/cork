@@ -212,6 +212,19 @@ pub fn sent_status(store: &Store, scope: &str, user: &str, session: &str, worker
             let seen = store.eph_get(&crate::agenttools::seen_key(&id));
             let at = |field: &str| seen.as_ref().and_then(|s| s.get(field)).and_then(Value::as_f64);
             let waiting = store.kv_get("inbox", &format!("{scope}:{to}:{id}")).is_some();
+            // one no session was open for waits apart from every inbox, for
+            // the next session (or a "continue"): it is not taken until one does
+            if to == "the next session" {
+                let state = match crate::local::waiting_handoff(store, scope, &text(&row, "from"), &id) {
+                    Some((_, kept)) if kept.get("later").and_then(Value::as_bool) == Some(true) => {
+                        "kept: the next session here takes it, or this one when you say to continue".to_string()
+                    }
+                    Some(_) => "waiting: the next session you start here takes it".to_string(),
+                    None => "taken by a session of yours".to_string(),
+                };
+                lines.push(format!("to the next session, {} (\"{said}\"): {state}", ago(sent, stamp)));
+                continue;
+            }
             let state = match (at("delivered_at"), at("seen_at").or(at("read_at"))) {
                 (Some(got), Some(past)) => format!("delivered {}, seen {}", ago(got, stamp), ago(past, stamp)),
                 (Some(got), None) => format!("delivered {}, not seen yet", ago(got, stamp)),

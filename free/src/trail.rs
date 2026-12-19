@@ -286,6 +286,22 @@ pub fn brief_lines(store: &Store, scope: &str, viewer: &str, session: &str) -> V
     render(store, viewer, &trail, stamp)
 }
 
+/// The newest trail this person left in this repo from another session
+/// (a "continue": handoff.rs), at work right now or not.
+pub fn newest_of(store: &Store, scope: &str, viewer: &str, session: &str) -> Option<Value> {
+    let stamp = now();
+    store
+        .kv_list_since(BUCKET, &format!("{scope}:"), stamp - OFFER_TTL_S)
+        .into_iter()
+        .map(|(_, record, _)| record)
+        .filter(|r| text(r, "user") == viewer && (session.is_empty() || text(r, "session") != session))
+        .filter(|r| !strings(r, "edits").is_empty() || r.get("reads").and_then(Value::as_array).is_some_and(|a| !a.is_empty()))
+        .max_by(|a, b| {
+            let at = |r: &Value| r.get("updated").and_then(Value::as_f64).unwrap_or(0.0);
+            at(a).partial_cmp(&at(b)).unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
 /// One trail as briefing lines (see `brief_lines`).
 pub fn render(store: &Store, viewer: &str, trail: &Value, stamp: f64) -> Vec<String> {
     let user = text(trail, "user");
