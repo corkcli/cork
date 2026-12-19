@@ -1577,6 +1577,12 @@ const RULE: &str = "Say what you use: when something here changes what you do (a
 /// The prompt briefing's shorter reminder of the same rule.
 pub(crate) const PROMPT_TAIL: &str = "Say so to the user, in one sentence naming who, when any of this changes what you do.";
 
+/// The roster's last line. A roster line ("working on server/tests/…") read
+/// as news to an agent that had changed that file: it told the user and
+/// offered to message the teammate, which Cork's Δ lines and gate already
+/// do. Said with the roster only, so a solo session pays nothing for it.
+const ROSTER_TAIL: &str = "  Cork already shows them your edits: an overlap with your work is not news.";
+
 /// Other agents working in this repo right now, one line each, for the
 /// briefing: who (by nickname when the reader has one for them), what they
 /// are doing, their declared task, how long ago. Empty when nobody else is
@@ -1676,6 +1682,7 @@ fn right_now(store: &Store, scope: &str, input: &BriefInput, stamp: f64) -> Stri
     // (Study 8, second study: 58-141 message batches per round). The hook
     // says how when the prompt asks to tell others, or when the agent
     // changes code others call.
+    out.push(ROSTER_TAIL.to_string());
     out.join("\n")
 }
 
@@ -1952,6 +1959,7 @@ mod tests {
         crate::freshness::note_session(&store, scope, "kevin@x.com", "s-two", "cork-linear-test-e3", "claude", "m1");
         let text = right_now_for(&store, "s-me");
         assert!(text.contains("another session of yours (\"Cork version number\", cork-linear-test-e3): reading src/api.rs"), "{text}");
+        assert!(text.ends_with(super::ROSTER_TAIL), "the roster says an overlap is not news: {text}");
     }
 
     #[test]

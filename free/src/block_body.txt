@@ -26,6 +26,9 @@ something, and load every one you need in a single ToolSearch:
 - `remember` with `anchor`: a durable decision about specific code.
 - `recap`, `explain_code`: what changed, why, and what it cost. Ask these
   first, not `git log`.
+- `list_activity`: who is at work, on what and since when, across people and
+  machines. Asked what everyone is working on, answer from Cork first (the
+  briefing's "Right now" lines, then this), not a session list or `gh`.
 - `pending_reconciliations`: when told two agents' work collides.
   ADDITIVE RESOLUTION: keep both sides' work and merge them; never delete
   either. Reconcilers never spawn reconcilers.

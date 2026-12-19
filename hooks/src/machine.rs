@@ -1258,6 +1258,10 @@ pub fn install(args: &[String], env: &Env) -> i32 {
     }
     println!("Cork is installed for every repo on this machine.");
     println!("  hooks:  {}", covered.join(", "));
+    let mcp = mcp_tools(&covered);
+    if !mcp.is_empty() {
+        println!("  tools:  MCP for {}, with no login of their own (they use this machine's)", and_list(&mcp));
+    }
     println!("  server: {} ({})", base, if running { "running" } else { "starts with the next session" });
     println!("  data:   {} (stays on this machine)", local_dir(env).display());
     if tell_badge {
@@ -1273,7 +1277,7 @@ pub fn install(args: &[String], env: &Env) -> i32 {
         }
         None => {}
     }
-    println!("To work across your machines and with other people, sign in, free: {}", paint.command(&cork_command(env, "login")));
+    println!("To work across your machines and with other people, sign in once for hooks and MCP tools, free: {}", paint.command(&cork_command(env, "login")));
     0
 }
 
@@ -1295,6 +1299,14 @@ fn claim_machine(server: &str, code: &str, env: &Env) -> Result<Value, String> {
 }
 
 /// "Claude Code, Codex and Cursor".
+/// The tools the install gave Cork's MCP server, by name: every tool it
+/// hooked but Hermes, which has the plugin instead. `cork mcp` relays with
+/// the machine's own credential (mcpbridge.rs), so they have no /mcp
+/// sign-in of their own, which people went looking for.
+fn mcp_tools(covered: &[String]) -> Vec<String> {
+    covered.iter().map(|c| c.split(" (").next().unwrap_or(c).to_string()).filter(|name| name != "Hermes").collect()
+}
+
 fn and_list(names: &[String]) -> String {
     match names {
         [] => String::new(),
@@ -1333,6 +1345,15 @@ fn say_installed(covered: &[String], signed_in: bool, badge: bool, env: &Env) {
         println!("  {tick} installed; Cork is off in every agent tool here ({} says which)", paint.command("cork status"));
     } else {
         println!("  {tick} hooks on for {}", and_list(&tools));
+    }
+    let mcp = mcp_tools(covered);
+    if !mcp.is_empty() {
+        let how = if settings(env).get("account").is_some_and(Value::is_object) {
+            "they use this machine's sign-in".to_string()
+        } else {
+            format!("they work on this machine now, and {} adds your workspace", paint.command("cork login"))
+        };
+        println!("  {tick} MCP tools on for {} {}", and_list(&mcp), paint.dim(&format!("· no login of their own: {how}")));
     }
     let mut after: Vec<&str> = Vec::new();
     if tools.iter().any(|t| t == "Claude Code") {

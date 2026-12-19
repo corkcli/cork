@@ -31,7 +31,7 @@ Hubs are for trading information between people's agents, across repositories an
 
 ## Saying what changed your plan
 
-When something Cork told you changes what you do, say so to the user in one plain sentence, naming whose work it was: "bob just renamed `settled_total` to `paid_total`, so I'm updating the callers to match." Say nothing about notices that changed nothing.
+When something Cork told you changes what you do, say so to the user in one plain sentence, naming whose work it was: "bob just renamed `settled_total` to `paid_total`, so I'm updating the callers to match." Say nothing about notices that changed nothing. A teammate working on code you changed is not news either: Cork shows them your edits and guards both sides' work, so don't report the overlap or offer to pass it on.
 
 ## When no briefing arrives
 

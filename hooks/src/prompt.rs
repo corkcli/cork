@@ -660,7 +660,9 @@ pub fn brief_outcome(hook_input: &Value, env: &Env, started: std::time::Instant,
 
 /// Whether a prompt asks the agent to tell the other agents or people
 /// something ("tell the others", "let the team know", "give everyone a
-/// heads-up", "notify the other agents").
+/// heads-up", "notify the other agents"). A heads-up counts only with whom
+/// it is for: "why did you give me that heads up" is about the agent's own
+/// words, and once offered it to relay a note Cork had already delivered.
 pub fn asks_to_tell_others(prompt: &str) -> bool {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -668,7 +670,8 @@ pub fn asks_to_tell_others(prompt: &str) -> bool {
             r"(?i)\b(?:tell|inform|notify|warn|ping|message|alert)\b[^.?!\n]{0,30}",
             r"\b(?:others|other agents|other sessions|everyone|everybody|team|teammates)\b",
             r"|\blet\b[^.?!\n]{0,30}\b(?:others|other agents|everyone|everybody|team|teammates)\b[^.?!\n]{0,12}\bknow\b",
-            r"|\bheads[- ]up\b"
+            r"|\bheads[- ]up\b[^.?!\n]{0,12}\b(?:to|for)\s+(?:the\s+|all\s+(?:the\s+)?)?(?:others|other agents|other sessions|everyone|everybody|team|teammates)\b",
+            r"|\b(?:give|send)\b[^.?!\n]{0,30}\b(?:others|other agents|other sessions|everyone|everybody|team|teammates)\b[^.?!\n]{0,12}\bheads[- ]up\b"
         ))
         .expect("tell pattern")
     })
@@ -725,6 +728,24 @@ pub fn only_continues(prompt: &str) -> bool {
     ];
     let word = WORD.get_or_init(|| Regex::new(r"[A-Za-z']+").expect("word pattern"));
     asks_to_continue(prompt) && word.find_iter(prompt).all(|w| w.as_str().len() <= 3 || SAID.contains(&w.as_str().to_lowercase().as_str()))
+}
+
+/// The person asks what the agents are doing: everyone, the others, their
+/// own other sessions ("what's everyone working on", "what are the agents
+/// doing", "who is on what"). Cork is the record of that, so it is answered
+/// from Cork first, never from a session list.
+pub fn asks_about_activity(prompt: &str) -> bool {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\bwhat(?:'s|s| is| are)\s+(?:every(?:one|body)|all\s+(?:the\s+)?(?:agents|sessions)|the\s+(?:other\s+)?(?:agents|sessions)",
+            r"|my\s+(?:other\s+)?(?:agents|sessions)|the\s+others|the\s+team|(?:every|each)\s+agent)(?:\s+else)?\s+(?:working\s+on|doing|up\s+to)\b",
+            r"|\bwho(?:'s|s| is)\s+(?:working\s+on|on|doing)\s+what\b",
+            r"|\bwhat(?:'s|s| is)\s+going\s+on\s+(?:in|across|with)\s+(?:this|the|my)\s+(?:repo|workspace|project|team)\b"
+        ))
+        .expect("activity pattern")
+    })
+    .is_match(prompt)
 }
 
 /// Whether the prompt asks to keep where the work stands on Cork for later:
@@ -833,6 +854,18 @@ pub fn run_user_prompt(hook_input: &Value, env: &Env) -> i32 {
 that code. Without --about it reaches the agents whose files the message names, and everyone at work here only when \
 it names no code. Say what changed for them, not your plan.",
             crate::machine::message_command(env)
+        );
+        said = if said.is_empty() { line } else { format!("{said}\n{line}") };
+    }
+    // the prompt asks what the agents are doing: Cork's roster is the
+    // answer, before any session list
+    if asks_about_activity(&prompt) {
+        let line = format!(
+            "Cork: the user is asking what the agents are doing. Answer from Cork first: the \"Right now\" lines above are \
+every agent Cork sees at work in this repo (who, the task, the file, when; none means no other agent is), `{}` is what \
+they did today, and `list_activity` covers the whole workspace, every person and machine. A session list, `ps` or `gh` \
+only fills what Cork cannot see, and say so.",
+            crate::machine::own_command(env, "today")
         );
         said = if said.is_empty() { line } else { format!("{said}\n{line}") };
     }
@@ -1236,7 +1269,34 @@ callers: src/api.rs::create_issue · another `emit` in static/js/store.js"));
         }
     }
 
-    use super::{asks_to_continue, asks_to_hand_off, asks_to_store, only_continues};
+    use super::{asks_about_activity, asks_to_continue, asks_to_hand_off, asks_to_store, asks_to_tell_others, only_continues};
+
+    #[test]
+    fn a_heads_up_is_for_the_others_only_when_it_says_so() {
+        for asked in ["give everyone a heads-up", "send the other agents a heads up about the schema", "heads up to the team: main moved",
+                      "tell the others", "let the team know", "notify the other agents"] {
+            assert!(asks_to_tell_others(asked), "{asked}");
+        }
+        for not in ["Why are you telling me that first heads up?", "So how can we work on that heads up if it didn't need saying?",
+                    "Heads-up: the build is red", "thanks for the heads up"] {
+            assert!(!asks_to_tell_others(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn asking_what_the_agents_are_doing_is_heard_in_the_prompt() {
+        for asked in ["What's everyone else working on?", "what is everyone doing", "whats everybody up to",
+                      "what are the other agents doing?", "what are my other sessions working on", "what are all the agents doing",
+                      "what's the team working on", "who's working on what", "who is on what right now",
+                      "what's going on in this repo", "I just merged. What's everyone else working on?"] {
+            assert!(asks_about_activity(asked), "{asked}");
+        }
+        for not in ["what is this function doing", "what's the gate doing here", "what are you working on",
+                    "everyone on the team should see the billing page", "what is going on with the build",
+                    "who wrote the tax module"] {
+            assert!(!asks_about_activity(not), "{not}");
+        }
+    }
 
     #[test]
     fn continuing_and_looking_at_cork_are_heard_in_the_prompt() {
