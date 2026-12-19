@@ -1,0 +1,225 @@
+name: release
+
+# Cork's downloads, built here and published as one GitHub release per hook
+# artifact version, `hooks-vN`:
+#   cork-<target>       the `cork` program: the hooks and the local server
+#                       (free/), what `curl -fsSL https://corkcli.com/install.sh | sh`
+#                       and `npx corkcli` install
+#   cork-hook-<target>  the hooks alone (hooks/), for repos still on the
+#                       retired per-repo setup
+#   SHA256SUMS, SIGNATURES (CI's Ed25519 signature per build), the licenses
+#
+# The version is HOOK_ARTIFACT_VERSION in free/src/envelope.rs. It is
+# numbered where Cork is developed, when a change to the hooks merges, and
+# arrives here with that change. A version already published is never built
+# again or rewritten: installs pin its SHA-256s, and a change ships as the
+# next number. The Cork server pulls hooks-vN from here and serves it; every
+# install checks each build against SHA256SUMS and the signature before it
+# runs, against the public key compiled into the hooks.
+#
+# The signed statement keeps the names machines installed before the rename
+# check, so they keep updating themselves:
+#   "collide-hook <target> v<N> sha256:<digest>" for cork-hook-<target>
+#   "collide <target> v<N> sha256:<digest>"      for cork-<target>
+on:
+  push:
+    branches: [main]
+    paths:
+      - "hooks/**"
+      - "core/**"
+      - "free/**"
+      - "protocol/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# one release at a time: a second waits, then finds its version published
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: hook artifact version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.read.outputs.tag }}
+      version: ${{ steps.read.outputs.version }}
+      build: ${{ steps.stage.outputs.build }}
+      stage: ${{ steps.stage.outputs.stage }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        shell: bash
+        run: |
+          n="$(sed -n 's/^pub const HOOK_ARTIFACT_VERSION: i64 = \([0-9]*\);.*/\1/p' free/src/envelope.rs)"
+          test -n "$n" || { echo "no HOOK_ARTIFACT_VERSION in free/src/envelope.rs" >&2; exit 1; }
+          echo "version=$n" >> "$GITHUB_OUTPUT"
+          echo "tag=hooks-v$n" >> "$GITHUB_OUTPUT"
+          echo "hook artifact version $n"
+      # The builds meet in a draft release: a draft has no tag, so the server
+      # (releases/tags/<tag>) never sees it, and a rerun replaces its files.
+      - id: stage
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.read.outputs.tag }}
+          STAGE: hooks-staging-${{ github.run_id }}
+        run: |
+          if [ "$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null)" = "false" ]; then
+            echo "$TAG is already published: nothing to build"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh release view "$STAGE" >/dev/null 2>&1 ||
+            gh release create "$STAGE" --draft --title "$STAGE" --notes "The builds of $TAG on their way to it (run $GITHUB_RUN_ID). Deleted once $TAG is published."
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          echo "stage=$STAGE" >> "$GITHUB_OUTPUT"
+          # a run that never finished leaves its draft: clear those after a week
+          cutoff="$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq ".[] | select(.draft and (.tag_name | startswith(\"hooks-staging-\")) and .created_at < \"$cutoff\") | .id" |
+            while read -r id; do gh api -X DELETE "repos/$GH_REPO/releases/$id"; done
+
+  build:
+    name: ${{ matrix.name }}
+    needs: version
+    if: ${{ needs.version.outputs.build == 'true' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the Intel Mac build is cross-built on arm64
+          - { os: macos-15,         name: macos,         targets: "aarch64-apple-darwin x86_64-apple-darwin" }
+          - { os: ubuntu-latest,    name: linux-x64,     targets: "x86_64-unknown-linux-gnu" }
+          - { os: ubuntu-24.04-arm, name: linux-arm64,   targets: "aarch64-unknown-linux-gnu" }
+          - { os: windows-latest,   name: windows-x64,   targets: "x86_64-pc-windows-msvc" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            hooks -> target
+            free -> target
+          key: release-${{ matrix.name }}
+      - name: build the hooks
+        shell: bash
+        working-directory: hooks
+        run: |
+          for t in ${{ matrix.targets }}; do
+            rustup target add "$t"
+            cargo build --release --target "$t"
+          done
+      - name: build cork
+        shell: bash
+        working-directory: free
+        run: |
+          for t in ${{ matrix.targets }}; do
+            cargo build --release --target "$t"
+          done
+      - name: stage
+        shell: bash
+        run: |
+          mkdir -p dist
+          for t in ${{ matrix.targets }}; do
+            for bin in cork-hook:hooks:cork-hook cork:free:cork; do
+              name="${bin%%:*}"; rest="${bin#*:}"; dir="${rest%%:*}"; built="${rest#*:}"
+              src="$dir/target/$t/release/$built"
+              if [ -f "$src.exe" ]; then cp "$src.exe" "dist/$name-$t.exe"; else cp "$src" "dist/$name-$t"; fi
+            done
+          done
+          ls -la dist
+      - name: hand the builds to the publish job
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STAGE: ${{ needs.version.outputs.stage }}
+        run: |
+          command -v gh >/dev/null || { sudo apt-get update -q && sudo apt-get install -yq gh; }
+          gh release upload "$STAGE" dist/* --clobber
+
+  verify:
+    name: hook tests
+    needs: version
+    if: ${{ needs.version.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: hook tests
+        working-directory: hooks
+        run: cargo test --release
+
+  release:
+    name: publish ${{ needs.version.outputs.tag }}
+    needs: [version, build, verify]
+    runs-on: ubuntu-latest
+    # the signing key is this environment's, and only main may use it
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - name: the builds, from this run's draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STAGE: ${{ needs.version.outputs.stage }}
+        run: gh release download "$STAGE" --dir dist --pattern 'cork-*'
+      - name: checksums
+        working-directory: dist
+        run: |
+          ls -la
+          sha256sum cork-* > SHA256SUMS
+          # the hooks and the parser are MIT; the engine inside `cork` is FSL-1.1-MIT
+          cp ../plugin/LICENSE LICENSE
+          cp ../free/LICENSE.md LICENSE-FSL.md
+          cat SHA256SUMS
+      - name: sign every build
+        # Ed25519 over each build's statement (see the top of this file). The
+        # hooks accept a self-update only with this signature, checked against
+        # the public key compiled into them, so no server can hand out a build
+        # CI did not make. No key, no release.
+        working-directory: dist
+        env:
+          HOOKS_SIGNING_KEY: ${{ secrets.HOOKS_SIGNING_KEY }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          test -n "$HOOKS_SIGNING_KEY" || { echo "HOOKS_SIGNING_KEY is not set: refusing to publish unsigned builds" >&2; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/hooks-signing-key.pem"
+          printf '%s\n' "$HOOKS_SIGNING_KEY" > "$key"
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/pub.pem"
+          : > SIGNATURES
+          for f in cork-*; do
+            case "$f" in cork-hook-*) file=cork-hook; signed=collide-hook;; *) file=cork; signed=collide;; esac
+            t="${f#$file-}"; t="${t%.exe}"
+            sha="$(sha256sum "$f" | cut -d' ' -f1)"
+            printf '%s' "$signed $t v$VERSION sha256:$sha" > "$RUNNER_TEMP/statement"
+            openssl pkeyutl -sign -inkey "$key" -rawin -in "$RUNNER_TEMP/statement" -out "$RUNNER_TEMP/sig"
+            openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in "$RUNNER_TEMP/statement" -sigfile "$RUNNER_TEMP/sig"
+            echo "$(base64 -w0 < "$RUNNER_TEMP/sig")  $f" >> SIGNATURES
+          done
+          rm -f "$key"
+          cat SIGNATURES
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already published; leaving it as it is"
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes "Cork $TAG: the \`cork\` program and the hooks for macOS, Linux and Windows, signed by CI. Install with \`curl -fsSL https://corkcli.com/install.sh | sh\` or \`npx corkcli\`; each build is checked against SHA256SUMS and SIGNATURES before it runs." dist/*
+          fi
+      - name: clear the draft the builds came in
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STAGE: ${{ needs.version.outputs.stage }}
+        run: gh release delete "$STAGE" --yes
