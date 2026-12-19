@@ -3,7 +3,7 @@
   "version": "0.4.4",
   "description": "Several coding agents on one repo, without the collisions: each agent is briefed on the code its prompt is about, told the moment another agent or teammate changes what it depends on, and has its pushes rebased, tested and landed in one step.",
   "author": {
-    "name": "Lithometric",
+    "name": "Kevin Vera",
     "url": "https://corkcli.com"
   },
   "homepage": "https://corkcli.com",
@@ -25,7 +25,7 @@
     "displayName": "Cork",
     "shortDescription": "Multiplayer for coding agents",
     "longDescription": "Cork keeps coding agents that work on the same repository, on one machine or across a team, from overwriting each other. Each agent is briefed on the code its task is about, hears when another agent changes code it depends on, and is held from writing over work in progress. Cork's MCP server adds tools to look up any symbol, see what depends on it, and leave notes on code for the next agent.",
-    "developerName": "Lithometric",
+    "developerName": "Kevin Vera",
     "category": "Developer Tools",
     "capabilities": [
       "Read",
