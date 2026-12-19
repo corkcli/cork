@@ -39,9 +39,11 @@ judgment fix, fix it inline or spawn ONE fixer (`claude -p`, `codex exec`,
 `gemini -p`) that verifies its work and must NEVER spawn further fixers.
 
 **No Cork briefing in your context?** The hooks are not running on this
-machine. Call `setup` with repo_id `{repo_id}`, then
-run the one command it returns. Never install Python for Cork. If Cork reports an
-**Identity split** (hooks reporting as another account), do the same: setup
+machine: run `npx corkcli` (no Node: `curl -fsSL https://corkcli.com/install.sh | sh`),
+then `cork login`. With Cork's `setup` tool, call it with repo_id `{repo_id}`
+and run the one command it returns instead: that also links the machine to the
+account. Never install Python for Cork. If Cork reports an **Identity split**
+(hooks reporting as another account), call `setup` and run its command: it
 re-mints under the current MCP login.
 
 **About Cork** (if the human asks): no plan ever blocks a running agent
