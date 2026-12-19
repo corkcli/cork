@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { PROVIDERS, type AgentItem, type ProviderId } from "../../shared/types";
-import { openFile, sendTo, startAgent } from "../actions";
+import { openFile, openSettings, sendTo, startAgent } from "../actions";
 import { agentColor, type AgentView, busy, get, set, toast, useStore } from "../store";
 import { AgentFace, Icon, ProviderLabel } from "./bits";
 
@@ -14,16 +14,16 @@ export function AgentsPanel() {
   const s = get();
 
   return (
-    <aside className="right">
+    <div className="agents-view">
       <div className="agent-strip">
-        <button className={`agent-pill${!view ? " on" : ""}`} onClick={() => set({ selected: null })} title="Start a new agent (⌘N)">
+        <button className={`agent-pill${!view ? " on" : ""}`} onPointerDown={(e) => e.button === 0 && set({ selected: null })} title="Start a new agent (⌘N)">
           <span className="face agent small" style={{ ["--c" as string]: "var(--text-2)" }}>
             <Icon name="plus" size={11} />
           </span>
           New
         </button>
         {list.map((a) => (
-          <button key={a.info.id} className={`agent-pill${selected === a.info.id ? " on" : ""}`} onClick={() => set({ selected: a.info.id })} title={a.remote ? `${peers[a.remote]?.name ?? "A teammate"}'s agent` : "Your agent"}>
+          <button key={a.info.id} className={`agent-pill${selected === a.info.id ? " on" : ""}`} onPointerDown={(e) => e.button === 0 && set({ selected: a.info.id })} title={a.remote ? `${peers[a.remote]?.name ?? "A teammate"}'s agent` : "Your agent"}>
             <AgentFace agent={a.info} color={agentColor(a, s)} small />
             {a.info.name}
           </button>
@@ -31,11 +31,23 @@ export function AgentsPanel() {
       </div>
       {view ? <Timeline view={view} /> : <Start />}
       <Composer view={view} />
-    </aside>
+    </div>
   );
 }
 
-function Start() {
+/** One agent, as a tab: its whole timeline, wide. */
+export function AgentTab({ agentId }: { agentId: string }) {
+  const view = useStore((s) => s.agents[agentId]);
+  if (!view) return <div className="muted pad">This agent has finished and gone.</div>;
+  return (
+    <div className="agents-view agent-tab">
+      <Timeline view={view} />
+      <Composer view={view} />
+    </div>
+  );
+}
+
+export function Start() {
   const peers = useStore((s) => s.peers);
   const teammates = useStore((s) => s.teammates);
   const others = Object.keys(peers).length + teammates.filter((t) => t.online).length;
@@ -51,7 +63,7 @@ function Start() {
   );
 }
 
-function Timeline({ view }: { view: AgentView }) {
+export function Timeline({ view }: { view: AgentView }) {
   const ref = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const peers = useStore((s) => s.peers);
@@ -165,7 +177,7 @@ const Item = memo(function Item({ item }: { item: AgentItem }) {
         item.state === "running" ? <div className="spin" /> : item.state === "blocked" ? <Icon name="shield" size={13} style={{ color: "var(--warn)" }} /> : item.state === "error" ? <Icon name="alert" size={13} style={{ color: "var(--bad)" }} /> : <Icon name="check" size={13} style={{ color: "var(--ok)" }} />;
       return (
         <div>
-          <div className={`tool ${item.state}`} onClick={() => setOpen(!open)} title={item.state === "blocked" ? "Cork stopped this: a teammate is changing the same code" : undefined}>
+          <div className={`tool ${item.state}`} onPointerDown={(e) => e.button === 0 && setOpen(!open)} title={item.state === "blocked" ? "Cork stopped this: a teammate is changing the same code" : undefined}>
             {icon}
             <span className="t">{item.title}</span>
             {(item.added !== undefined || item.removed !== undefined) && (
@@ -194,7 +206,7 @@ const Item = memo(function Item({ item }: { item: AgentItem }) {
   }
 });
 
-function Composer({ view }: { view?: AgentView }) {
+export function Composer({ view }: { view?: AgentView }) {
   const settings = useStore((s) => s.settings);
   const claude = useStore((s) => s.claude);
   const peers = useStore((s) => s.peers);
@@ -244,7 +256,7 @@ function Composer({ view }: { view?: AgentView }) {
       return;
     }
     if (!hasKey) {
-      set({ settingsOpen: true });
+      openSettings();
       return toast(provider === "claude-code" ? "Install Claude Code first, then sign in once." : `Add your ${PROVIDERS[provider].label} key first.`);
     }
     setText("");
@@ -284,7 +296,7 @@ function Composer({ view }: { view?: AgentView }) {
               onChange={(e) => {
                 const [p, m] = e.target.value.split("|") as [ProviderId, string];
                 if (p !== "claude-code" && !settings?.keys?.[p]) {
-                  set({ settingsOpen: true });
+                  openSettings();
                   return;
                 }
                 setProvider(p);

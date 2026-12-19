@@ -122,3 +122,24 @@ export function watch(root: string, onChange: (paths: string[]) => void): () => 
     if (timer) clearTimeout(timer);
   };
 }
+
+export type SearchFlags = { caseSensitive: boolean; word: boolean; regex: boolean };
+
+/** Find in files: git's grep over tracked and untracked-but-not-ignored
+ * files, the first 2000 lines that match. */
+export async function search(root: string, query: string, flags: SearchFlags): Promise<Array<{ path: string; line: number; text: string }>> {
+  if (!query) return [];
+  const args = ["-C", root, "grep", "-n", "-I", "--untracked", "--no-color", "--full-name"];
+  if (!flags.caseSensitive) args.push("-i");
+  if (flags.word) args.push("-w");
+  args.push(flags.regex ? "-E" : "-F", "-e", query, "--", ".");
+  const result = await run("git", args, { timeoutMs: 10_000 });
+  const out: Array<{ path: string; line: number; text: string }> = [];
+  for (const row of result.stdout.split("\n")) {
+    const m = /^(.*?):(\d+):(.*)$/.exec(row);
+    if (!m) continue;
+    out.push({ path: m[1], line: Number(m[2]), text: m[3].slice(0, 400) });
+    if (out.length >= 2000) break;
+  }
+  return out;
+}

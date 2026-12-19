@@ -44,21 +44,51 @@ export function corkBinary(): string | null {
   return process.resourcesPath && fs.existsSync(bundled) ? bundled : null;
 }
 
-/** Whether Claude Code on this machine already runs Cork's hooks (the
- * machine install puts them in its user settings): then a session the app
- * starts needs nothing more, and adding them again would run each twice. */
-export function claudeHasCorkHooks(): boolean {
-  const text = (() => {
-    try {
-      return fs.readFileSync(path.join(os.homedir(), ".claude", "settings.json"), "utf8");
-    } catch {
-      return "";
-    }
-  })();
-  return /cork-machine|\.cork\/bin\/cork|collide-hook/.test(text);
+/** Cork's hooks in a Claude Code settings file's text: the machine
+ * install's mark, the per-repo install's, or a command that runs the cork
+ * binary as a hook (written with / or \\, as JSON escapes it on Windows). */
+const CORK_HOOK = /(?:cork|collide)-machine|collide-hook|[\\/]\.(?:cork|collide)[\\/]+bin[\\/]+cork(?:\.exe)?\\?"?\s+(?:report|gate)\b/;
+
+/** Where Claude Code reads hooks from for a session in `root`: the
+ * person's settings, the repo's own (shared and local), and the managed
+ * settings an organisation installs. */
+function claudeSettingsFiles(root?: string): string[] {
+  const managed =
+    process.platform === "darwin"
+      ? "/Library/Application Support/ClaudeCode/managed-settings.json"
+      : process.platform === "win32"
+        ? path.join(process.env.ProgramData ?? "C:\\ProgramData", "ClaudeCode", "managed-settings.json")
+        : "/etc/claude-code/managed-settings.json";
+  const files = [path.join(os.homedir(), ".claude", "settings.json"), managed];
+  if (root) files.push(path.join(root, ".claude", "settings.json"), path.join(root, ".claude", "settings.local.json"));
+  return files;
 }
 
-/** Cork's hooks as Claude Code settings, for `claude --settings`. */
+/** Whether Claude Code already runs Cork's hooks for a session in `root`:
+ * from any settings file it reads, or from Cork's plugin, turned on. Then a
+ * session the app starts needs nothing more, and adding them again would run
+ * each hook twice (two gates, two reports, every briefing said twice). */
+export function claudeHasCorkHooks(root?: string): boolean {
+  for (const file of claudeSettingsFiles(root)) {
+    let text = "";
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    if (CORK_HOOK.test(text)) return true;
+    try {
+      const plugins = (JSON.parse(text) as Json).enabledPlugins as Record<string, unknown> | undefined;
+      if (plugins && Object.entries(plugins).some(([name, on]) => on === true && /^(?:cork|collide)@/i.test(name))) return true;
+    } catch {
+      /* not JSON: the text check above is all there is */
+    }
+  }
+  return false;
+}
+
+/** Cork's hooks as Claude Code settings, for `claude --settings`: the same
+ * events and matchers the machine install writes (cork-hooks machine.rs). */
 export function claudeHookSettings(binary: string): string {
   const command = (verb: string) => `"${binary}" ${verb}`;
   const report = [{ hooks: [{ type: "command", command: command("report"), timeout: 30 }] }];
@@ -70,7 +100,11 @@ export function claudeHookSettings(binary: string): string {
       PreToolUse: [{ matcher: "Edit|Write|MultiEdit|Bash|Read", hooks: [{ type: "command", command: command("gate"), timeout: 30 }] }],
       PostToolUse: [{ matcher: tools, hooks: [{ type: "command", command: command("report"), timeout: 30 }] }],
       PostToolUseFailure: [{ matcher: tools, hooks: [{ type: "command", command: command("report"), timeout: 30 }] }],
+      PostToolBatch: report,
       Stop: report,
+      // a turn that ended on an API error fires this instead of Stop
+      StopFailure: report,
+      SubagentStop: report,
       SessionEnd: report,
     },
   });
@@ -203,6 +237,27 @@ type ActivityRow = {
   focus?: { path: string; action: string } | null;
   task?: string;
 };
+
+/** The workspace's agent code sharing (its `share_code` switch, off unless
+ * its owner turns it on), and the dashboard page where the owner changes it:
+ * an agent's token may read the switches, never change them. */
+export async function codeSharing(link: Link): Promise<{ on: boolean | null; page: string }> {
+  const site = link.server.match(/^(https?):\/\/(?:mcp|api)\.([^/:]+)/);
+  const dashboard = site ? `${site[1]}://${site[2]}` : link.server;
+  const page = `${dashboard}/dashboard/settings?workspace=${encodeURIComponent(link.workspace)}&section=general`;
+  try {
+    const response = await fetch(`${link.server}/api/workspaces/${encodeURIComponent(link.workspace)}/privacy`, {
+      headers: { Authorization: `Bearer ${link.token}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) return { on: null, page };
+    const body = (await response.json()) as { share_code?: boolean };
+    return { on: body.share_code === true, page };
+  } catch {
+    // the page still says, and still changes it
+    return { on: null, page };
+  }
+}
 
 /** Everyone Cork sees in this repo right now, from the activity API the
  * dashboard and the VS Code extension read. */

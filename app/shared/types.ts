@@ -137,11 +137,41 @@ export type FileEntry = { path: string; dir: boolean };
 
 export type PreviewTarget = { dir: string; command: string; label: string };
 
+/** Something a project runs: a web app, an API, a container, a database. */
+export type ServiceKind = "web" | "api" | "container" | "database" | "worker";
+export type Service = {
+  id: string;
+  name: string;
+  kind: ServiceKind;
+  /** the folder it runs in, from the repo's root ("." for the root) */
+  dir: string;
+  command: string;
+  framework?: string;
+  image?: string;
+  port?: number;
+  /** another script for the same folder, not its main one */
+  alternate?: boolean;
+};
+export type ServiceState = {
+  status: "stopped" | "starting" | "running" | "crashed" | "exited";
+  log: string;
+  url?: string;
+  startedAt?: number;
+  exitCode?: number;
+};
+export type ServicesSnapshot = { services: Service[]; states: Record<string, ServiceState>; preview: string | null };
+
+/** A starting point for a new project. */
+export type Template = { id: string; name: string; blurb: string; tags: string[]; needs?: string };
+export type CreateProject = { template: string; name: string; prompt?: string; repoUrl?: string };
+
+/** Every state carries every way to run the repo, so the window can always
+ * offer something else to run. */
 export type PreviewState =
   | { state: "idle"; targets: PreviewTarget[] }
-  | { state: "starting"; target: PreviewTarget; log: string }
-  | { state: "running"; target: PreviewTarget; url: string; log: string }
-  | { state: "failed"; target: PreviewTarget; log: string };
+  | { state: "starting"; target: PreviewTarget; log: string; targets: PreviewTarget[] }
+  | { state: "running"; target: PreviewTarget; url: string; log: string; targets: PreviewTarget[] }
+  | { state: "failed"; target: PreviewTarget; log: string; targets: PreviewTarget[] };
 
 /** A teammate in Cork's activity feed: agents running anywhere (a terminal,
  * an IDE) that report through Cork's hooks, not only those in this app. */
@@ -164,6 +194,13 @@ export type Settings = {
   access: Access;
   /** which providers have a key stored (the keys themselves never leave main) */
   keys: Partial<Record<ProviderId, boolean>>;
+  /** the window's zoom level (0 is 100%, each step 20%) */
+  zoom?: number;
+  /** the desktop, blurred, behind the window (macOS and Windows; Linux has
+   * no blur behind windows, so the window paints its own light) */
+  glass?: boolean;
+  /** animations kept to a minimum */
+  reduceMotion?: boolean;
 };
 
 export type StartAgent = { provider: ProviderId; model: string; access: Access; prompt: string; name?: string };
