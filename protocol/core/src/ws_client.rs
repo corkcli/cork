@@ -72,11 +72,33 @@ fn set_timeout(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, t: Option<Duration
     }
 }
 
+/// The WebSocket at `url`: TCP to its host, then TLS for `wss://` with
+/// Cork's post-quantum config (tungstenite's own `connect` would build a
+/// default rustls config, classical only).
+fn open(url: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, WsError> {
+    use tungstenite::client::IntoClientRequest;
+    let request = url.into_client_request()?;
+    let uri = request.uri();
+    let secure = uri.scheme_str() == Some("wss");
+    let host = uri.host().unwrap_or("").trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+    let stream = TcpStream::connect((host.as_str(), port)).map_err(|e| WsError::Ws(Box::new(e.into())))?;
+    #[cfg(feature = "ws-client-blocking-tls")]
+    let connector = Some(tungstenite::Connector::Rustls(crate::tls::client_config()));
+    #[cfg(not(feature = "ws-client-blocking-tls"))]
+    let connector = None;
+    match tungstenite::client_tls_with_config(request, stream, None, connector) {
+        Ok((ws, _)) => Ok(ws),
+        Err(tungstenite::HandshakeError::Failure(e)) => Err(e.into()),
+        Err(tungstenite::HandshakeError::Interrupted(_)) => Err(WsError::Timeout),
+    }
+}
+
 impl BlockingClient {
-    /// Connect to `url` (`ws://` or, with the tls feature, `wss://`), say
-    /// hello and wait for `welcome`.
+    /// Connect to `url` (`ws://` or, with the tls feature, `wss://` over
+    /// post-quantum TLS, `tls.rs`), say hello and wait for `welcome`.
     pub fn connect(url: &str, cfg: ClientConfig, resume: bool, timeout: Duration) -> Result<(Self, Welcome), WsError> {
-        let (ws, _) = tungstenite::connect(url)?;
+        let ws = open(url)?;
         let mut me = BlockingClient {
             ws, url: url.to_string(), client: Client::new(cfg), inbox: VecDeque::new(), epoch: Instant::now(), epoch_ms: wall_ms(),
         };

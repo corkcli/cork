@@ -11,8 +11,14 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+/// Every HTTP client the hooks build starts here: Cork's post-quantum TLS
+/// (cork_protocol::tls, the hybrid X25519MLKEM768 key exchange first).
+pub fn builder() -> ureq::AgentBuilder {
+    ureq::AgentBuilder::new().tls_config(cork_protocol::tls::client_config())
+}
+
 fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(timeout).build()
+    builder().timeout(timeout).build()
 }
 
 /// POST JSON, returning the decoded body. `Err(())` means "could not talk to

@@ -15,8 +15,11 @@ default = []
 ws-server = ["dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
 # a small blocking WebSocket client for synchronous callers (the hooks)
 ws-client-blocking = ["dep:tungstenite"]
-# wss:// for the blocking client (rustls + webpki roots, no system OpenSSL)
-ws-client-blocking-tls = ["ws-client-blocking", "tungstenite/rustls-tls-webpki-roots"]
+# wss:// for the blocking client, over the post-quantum TLS below
+ws-client-blocking-tls = ["ws-client-blocking", "tungstenite/rustls-tls-webpki-roots", "pq-tls"]
+# post-quantum TLS for every Cork client (tls.rs): rustls on aws-lc-rs, the
+# hybrid X25519MLKEM768 key exchange first. No system OpenSSL.
+pq-tls = ["dep:rustls", "dep:webpki-roots"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -27,3 +30,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 tokio-tungstenite = { version = "0.24", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 tungstenite = { version = "0.24", optional = true }
+rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"], optional = true }
+webpki-roots = { version = "0.26", optional = true }
