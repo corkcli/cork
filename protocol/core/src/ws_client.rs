@@ -84,10 +84,16 @@ fn open(url: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, WsError> {
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     let stream = TcpStream::connect((host.as_str(), port)).map_err(|e| WsError::Ws(Box::new(e.into())))?;
     #[cfg(feature = "ws-client-blocking-tls")]
-    let connector = Some(tungstenite::Connector::Rustls(crate::tls::client_config()));
+    let shaken = tungstenite::client_tls_with_config(request, stream, None, Some(tungstenite::Connector::Rustls(crate::tls::client_config())));
+    // built without TLS (the engine's tests): plain ws:// only, as
+    // tungstenite::connect answers without its TLS feature
     #[cfg(not(feature = "ws-client-blocking-tls"))]
-    let connector = None;
-    match tungstenite::client_tls_with_config(request, stream, None, connector) {
+    let shaken = if secure {
+        return Err(tungstenite::Error::Url(tungstenite::error::UrlError::TlsFeatureNotEnabled).into());
+    } else {
+        tungstenite::client::client_with_config(request, MaybeTlsStream::Plain(stream), None)
+    };
+    match shaken {
         Ok((ws, _)) => Ok(ws),
         Err(tungstenite::HandshakeError::Failure(e)) => Err(e.into()),
         Err(tungstenite::HandshakeError::Interrupted(_)) => Err(WsError::Timeout),
