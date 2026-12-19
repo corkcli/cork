@@ -124,12 +124,6 @@ pub fn mcp_endpoint(server_url: &str, mcp_url: &str) -> String {
     }
 }
 
-/// Repo-committable MCP configs so each client discovers the server.
-pub fn agent_mcp_files(server_url: &str, mcp_url: &str) -> Value {
-    let cfg = dumps_with_newline(&mcp_json(server_url, mcp_url));
-    json!({".mcp.json": cfg.clone(), ".cursor/mcp.json": cfg})
-}
-
 /// Config that lives outside the repo (user-global) or is a shell command,
 /// returned as copy-paste snippets rather than committable files. The hooks
 /// of every agent tool that has them come from the machine install.
@@ -142,17 +136,17 @@ pub fn agent_snippets(server_url: &str, repo_id: &str, mcp_url: &str) -> Value {
 install (setup's install.command writes them into ~/.codex/hooks.json for every repo), so it gets \
 real per-edit blocking, not just advisory. Codex pins hook trust to a hash of the hook definition \
 and does not reload it mid-session: after the install, start a new Codex session and approve \
-Cork's hooks in /hooks. For the MCP tools, add to ~/.codex/config.toml (in place of an \
-[mcp_servers.collide] table, if one is there):\n\
-[mcp_servers.cork]\nurl = \"{url}\"\n"
+Cork's hooks in /hooks. The same install adds Cork's MCP tools to ~/.codex/config.toml \
+([mcp_servers.cork], which runs cork mcp on this machine's sign-in): add no other cork server.\n"
     );
     let cursor = format!(
         "Cursor reads .cursor/rules/collide.mdc for the protocol. Its report and gate hooks come from \
 the machine install (~/.cursor/hooks.json, for every repo), so it gets real per-edit blocking too. Its \
 preToolUse answer carries allow/deny/ask, and its postToolUse carries the briefing notes back into \
 the agent. There is no batch event, so the repo's own check is spawned after a write and its \
-verdict rides the next tool result. MCP tools come from the committed .cursor/mcp.json: \
-{{\"mcpServers\": {{\"cork\": {{\"type\": \"http\", \"url\": \"{url}\"}}}}}}\n"
+verdict rides the next tool result. Its MCP tools come from the same install (~/.cursor/mcp.json, \
+cork mcp on this machine's sign-in). Commit no .cursor/mcp.json for Cork: a repo's entry takes the \
+machine's place.\n"
     );
     let hermes = format!(
         "Hermes runs Cork through a plugin that the machine install writes under \
@@ -173,11 +167,6 @@ pipx install collide-watch   # or: pip install collide-watch\n\
 collide-watch --repo-id \"{repo_id}\" --server \"{srv}\" --token \"$CORK_TOKEN\"\n"
     );
     json!({"codex": codex, "cursor": cursor, "hermes": hermes, "cline_windsurf": cline_windsurf, "watcher": watcher})
-}
-
-/// Merge target for the repo's `.mcp.json`.
-pub fn mcp_json(server_url: &str, mcp_url: &str) -> Value {
-    json!({"mcpServers": {"cork": {"type": "http", "url": mcp_endpoint(server_url, mcp_url)}}})
 }
 
 /// Return `(new_content, markers_were_present)`. Only the region between
@@ -205,7 +194,7 @@ pub fn sync_agents_content(file_content: &str, repo_id: &str) -> (String, bool) 
 
 /// Pretty JSON (2-space indent, `": "`) plus a trailing newline, for
 /// artifact content that is genuinely written to a file
-/// (`~/.cork/credentials.json`, `.mcp.json`, `.cursor/mcp.json`). This
+/// (`~/.cork/credentials.json`). This
 /// crate's `Map` preserves insertion order (`serde_json` pulls in `indexmap`
 /// here), so keys come out in the order the `Value` was built.
 pub(crate) fn dumps_with_newline(value: &Value) -> String {
@@ -382,12 +371,15 @@ pub fn install_hooks_response(store: &Store, can_write: bool, req: &ArtifactRequ
 }
 
 /// `connect_agents` with mode "files": the protocol written into each agent
-/// tool's own rules file and the MCP configs, for tools the machine install
-/// does not cover (Windsurf, Cline, GitHub Copilot). Hooks are never among
-/// them: every agent tool that has hooks gets them from the machine install
+/// tool's own rules file, for tools the machine install does not cover
+/// (Windsurf, Cline, GitHub Copilot). Hooks and MCP configs are never among
+/// them: every agent tool that has hooks gets both from the machine install
 /// (`setup_tool_response`, which `connect_agents` answers without a mode).
-/// `repo_files` order: `agent_rules_files` (5 entries), then
-/// `agent_mcp_files` (2 entries).
+/// The `.mcp.json` and `.cursor/mcp.json` this once handed out named Cork's
+/// remote server, and a repo's entry wins over the user-level one the
+/// machine install writes: Claude Code warned of two `cork` servers and
+/// loaded the one that needs its own sign-in. `cork migrate` takes those out.
+/// `repo_files` order: `agent_rules_files` (5 entries).
 pub fn connect_agents_response(can_write: bool, req: &ArtifactRequest) -> Result<Value, String> {
     if !can_write {
         return Err(
@@ -398,9 +390,6 @@ pub fn connect_agents_response(can_write: bool, req: &ArtifactRequest) -> Result
     if let Value::Object(rules) = agent_rules_files(req.repo_id) {
         repo_files.extend(rules);
     }
-    if let Value::Object(mcp_files) = agent_mcp_files(req.public_url, req.mcp_url) {
-        repo_files.extend(mcp_files);
-    }
     Ok(json!({
         "repo_files": Value::Object(repo_files),
         "snippets": agent_snippets(req.public_url, req.repo_id, req.mcp_url),
@@ -409,11 +398,13 @@ pub fn connect_agents_response(can_write: bool, req: &ArtifactRequest) -> Result
 so you never clobber existing instructions — use sync_agents_block, or paste the block \
 between its <!-- cork:start/end --> markers (it replaces an old block between \
 <!-- collide:start/end -->). Write the dedicated files \
-(.cursor/rules/collide.mdc, .clinerules/collide.md, .mcp.json, .cursor/mcp.json) as-is. \
+(.cursor/rules/collide.mdc, .clinerules/collide.md) as-is. \
 Commit all of them so every teammate's agent inherits the protocol.",
-            "These are the protocol and the MCP configs only. The hooks (Claude Code, Codex, Cursor, \
-Hermes) come from the machine install: call setup and run the one command it returns.",
-            "snippets.codex and snippets.cline_windsurf are user-global MCP config, not repo files.",
+            "These are the protocol only. The hooks (Claude Code, Codex, Cursor, Hermes) and the MCP \
+tools of Claude Code, Codex and Cursor come from the machine install: call setup and run the one \
+command it returns. Commit no .mcp.json or .cursor/mcp.json for Cork: a repo's entry takes the place \
+of the machine's MCP tools.",
+            "snippets.cline_windsurf is user-global MCP config, not a repo file.",
             "snippets.watcher is the enforcement floor for any agent without hooks: it reports every \
 edit from disk (source: disk).",
             "The server's own MCP instructions push the protocol to any connected MCP agent, so tools \
@@ -455,10 +446,8 @@ mod tests {
     }
 
     #[test]
-    fn agent_mcp_files_and_snippets_match() {
-        let g = golden();
-        assert_eq!(agent_mcp_files("https://x.test", ""), g["agent_mcp_files"]);
-        assert_eq!(agent_snippets("https://x.test", "acme/repo", ""), g["agent_snippets"]);
+    fn agent_snippets_match() {
+        assert_eq!(agent_snippets("https://x.test", "acme/repo", ""), golden()["agent_snippets"]);
     }
 
     /// Every agent tool with hooks gets them from the machine install: no
@@ -478,14 +467,6 @@ mod tests {
         assert_eq!(mcp_endpoint("https://x.test/", ""), g["mcp_endpoint"].as_str().unwrap());
         assert_eq!(mcp_endpoint("", "https://mcp.x.test/mcp/"), g["mcp_endpoint_mcpurl"].as_str().unwrap());
         assert_eq!(mcp_endpoint("", ""), g["mcp_endpoint_default"].as_str().unwrap());
-    }
-
-    #[test]
-    fn mcp_json_matches() {
-        let g = golden();
-        assert_eq!(mcp_json("https://x.test", ""), g["mcp_json"]);
-        assert_eq!(mcp_json("", "https://mcp.x.test/mcp"), g["mcp_json_mcpurl"]);
-        assert_eq!(mcp_json("", ""), g["mcp_json_default"]);
     }
 
     #[test]
@@ -526,14 +507,21 @@ mod tests {
         assert!(install_hooks_response(&db, false, &request("https://x.test")).is_err());
     }
 
+    /// The rules files only: a repo MCP config naming Cork takes the place
+    /// of the machine's MCP tools, so none is handed out, and no snippet for a
+    /// tool the machine install covers points its MCP tools at the server.
     #[test]
-    fn connect_agents_files_are_rules_and_mcp_configs_only() {
+    fn connect_agents_files_are_the_rules_files_only() {
         let answer = connect_agents_response(true, &request("https://x.test")).unwrap();
         let files: Vec<&String> = answer["repo_files"].as_object().unwrap().keys().collect();
         assert_eq!(files, [
             "AGENTS.md", ".cursor/rules/collide.mdc", ".clinerules/collide.md", ".windsurfrules",
-            ".github/copilot-instructions.md", ".mcp.json", ".cursor/mcp.json",
+            ".github/copilot-instructions.md",
         ]);
+        for tool in ["codex", "cursor"] {
+            let snippet = answer["snippets"][tool].as_str().unwrap();
+            assert!(snippet.contains("cork mcp") && !snippet.contains("https://x.test"), "{tool}: {snippet}");
+        }
         assert!(answer.get("user_files").is_none(), "no credential: nothing here reports");
         assert!(connect_agents_response(false, &request("https://x.test")).is_err());
     }
