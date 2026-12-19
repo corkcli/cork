@@ -19,6 +19,8 @@ npx corkcli            # install or update
 npx corkcli status     # what Cork did on this machine
 npx corkcli login      # link this machine to a Cork account
 npx corkcli upgrade    # bring in your team
+cork room host         # a room on this network: cork room join CODE on the others
+cork evals             # each person's agents' record here, and the bar an area asks for
 ```
 
 After install, `cork <command>` works directly in a new terminal.
