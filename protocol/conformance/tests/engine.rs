@@ -1027,6 +1027,32 @@ fn an_ended_sessions_drafts_stop_reading_as_unpushed_work() {
     assert_eq!(unknown(&mut h, "b.4", F, 3 * ttl), vec!["c.1", "c.2"]);
 }
 
+#[test]
+fn a_draft_walked_away_from_is_no_conflict() {
+    // November's session drafted an insert of `comments` and ended; in
+    // December a rename of `comments` conflicted with it, and the gate told
+    // the writer a teammate had added it, "not pushed yet"
+    let ttl = Config::default().draft_ttl_ms;
+    let mut h = three();
+    ack(&h.send("a", content_op("a.1", F, "H0", "H1"), 1_000), "a");
+    h.disconnect("a", 2_000);
+    h.tick(60_000);
+    // while it may still be in alice's checkout, it is a conflict
+    let r = reject(&h.send("b", content_op("b.1", F, "H0", "H2"), 70_000), "b");
+    assert_eq!((r.reason, r.theirs[0].op_id.as_str()), (RejectReason::Conflict, "a.1"));
+    // a week on, it is in nobody's way: no conflict, and nothing to rebase over
+    let ck = CheckKey { key: F.into(), base: Some(Base::of_content("H0")), kind: Some("rename".into()) };
+    let out = h.send("b", ClientFrame::Check(Check { req: None, keys: vec![ck] }), 1_000 + ttl);
+    let ServerFrame::CheckResult(c) = only(&out, "b")[0] else { panic!() };
+    assert_eq!((c.results[0].would, c.results[0].theirs.len()), (Some(Would::Accept), 0), "{c:?}");
+    let a = ack(&h.send("b", content_op("b.2", F, "H0", "H2"), 1_000 + ttl), "b");
+    assert!(a.rebased_over.is_empty(), "{a:?}");
+    // a connected session's draft is never walked away from
+    ack(&h.send("c", content_op("c.1", F, "H2", "H3"), 2_000 + ttl), "c");
+    let r = reject(&h.send("b", content_op("b.3", F, "H2", "H4"), 3 * ttl), "b");
+    assert_eq!((r.reason, r.theirs.iter().map(|t| t.op_id.as_str()).collect::<Vec<_>>()), (RejectReason::Conflict, vec!["c.1"]));
+}
+
 // ------------------------------------------------------------------ the same result, and landed history
 
 fn result_op(id: &str, key: &str, kind: &str, base: u64, after: &str) -> ClientFrame {

@@ -639,7 +639,7 @@ impl Engine {
     }
 
     /// The accept/rebase/reject walk (SPEC.md, "Resolving an op"). Pure.
-    fn resolve(&self, scope: &str, sid: &str, kind: &str, key: &str, base: &Base, d: &dyn Domain) -> Result<Resolved, Failure> {
+    fn resolve(&self, scope: &str, sid: &str, kind: &str, key: &str, base: &Base, d: &dyn Domain, now_ms: u64) -> Result<Resolved, Failure> {
         let table = d.table();
         let mut key = key.to_string();
         // a base named by content or hash alone was resolved by `start_of`
@@ -662,7 +662,12 @@ impl Engine {
                 check_hash = false;
             }
             if !st.covers(from) {
-                let theirs = st.history.iter().filter(|e| e.author.session != sid).map(|e| e.their_op(&key)).collect();
+                let theirs = st
+                    .history
+                    .iter()
+                    .filter(|e| e.author.session != sid && (e.promoted || self.live_draft(st, e, now_ms)))
+                    .map(|e| e.their_op(&key))
+                    .collect();
                 return Err(Failure::Conflict { key, theirs });
             }
             let mut follow: Option<MovedTo> = None;
@@ -687,6 +692,11 @@ impl Engine {
                             break;
                         }
                     }
+                    continue;
+                }
+                if e.moved_to.is_none() && !e.promoted && !self.live_draft(st, e, now_ms) {
+                    // a draft walked away from (`live_draft`): nobody is
+                    // building on it, so it is in nobody's way
                     continue;
                 }
                 let rel = table.relation(kind, &e.kind).unwrap_or(Relation::Conflict);
@@ -798,7 +808,7 @@ impl Engine {
                 message: format!("no version of `{}` the server keeps has the content your base names", op.key),
             }));
         }
-        let resolved = match self.resolve(scope, sid, &op.kind, &op.key, &op.base, &*d) {
+        let resolved = match self.resolve(scope, sid, &op.kind, &op.key, &op.base, &*d, now) {
             Ok(r) => r,
             Err(Failure::Invalid(m)) => {
                 let cur = self.head_of(scope, &op.key);
@@ -1559,7 +1569,7 @@ impl Engine {
             }
             let mut lease_key = key.clone();
             if let (Some(kind), None) = (&ck.kind, &unknown) {
-                match self.resolve(&scope, sid, kind, &key, &base, &*d) {
+                match self.resolve(&scope, sid, kind, &key, &base, &*d, now_ms) {
                     Ok(r) => {
                         e.would = Some(if r.final_key != key {
                             Would::Rekey
