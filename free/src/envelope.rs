@@ -19,7 +19,7 @@ use crate::store::{now, Store};
 /// together). A wrong value means an agent is told to upgrade something that
 /// is already current, or not told when it is stale.
 pub const HOOK_ARTIFACT_VERSION: i64 = 121;
-pub const BLOCK_VERSION: i64 = 27;
+pub const BLOCK_VERSION: i64 = 28;
 
 /// Any hook older than the current release, back to the first version: the
 /// fix is the same machine-level install everyone gets now, and it brings

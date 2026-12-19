@@ -183,7 +183,7 @@ pub fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
          json!({"type": "object", "properties": {"repo_id": {"type": "string"}, "budget": {"type": "integer"}},
                 "required": ["repo_id"]})),
         ("list_activity",
-         "Active intents, workspace roots, last-update timestamps, recent events.",
+         "Who is at work, on what and since when, across people and machines: active intents, workspace roots, last-update timestamps, recent events. When the human asks what everyone is working on, answer from this first.",
          json!({"type": "object", "properties": {"repo_id": {"type": "string"}},
                 "required": ["repo_id"]})),
         ("compliance_report",

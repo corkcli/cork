@@ -546,9 +546,9 @@ mod tests {
         let old = canonical_block("old/repo")
             .replace(START_MARKER, OLD_START_MARKER)
             .replace(END_MARKER, OLD_END_MARKER)
-            .replace("(v27)", "(v26)");
+            .replace(&format!("(v{BLOCK_VERSION})"), &format!("(v{})", BLOCK_VERSION - 1));
         let existing = format!("before\n{old}\nafter\n");
-        assert_eq!(parse_block_version(&existing), Some(26));
+        assert_eq!(parse_block_version(&existing), Some(BLOCK_VERSION - 1));
         let (content, markers) = sync_agents_content(&existing, "acme/repo");
         assert!(markers);
         assert_eq!(content, format!("before\n{}\nafter\n", canonical_block("acme/repo")));

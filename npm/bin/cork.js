@@ -382,7 +382,7 @@ async function install(args) {
   spawnSync(program, ["history", "--summary"], { stdio: ["ignore", "inherit", "ignore"], env: styled });
   const tips = linked()
     ? [`${dim("signed-in machines share one workspace · Free is 10 agent hours a month; more:")} ${command("cork upgrade")}`]
-    : [`${dim("work across your machines and with other people, free:")} ${command("cork login")}`];
+    : [`${dim("one sign-in for hooks and MCP tools, across your machines and with other people, free:")} ${command("cork login")}`];
   if (statuslineUnset()) tips.push(`${dim("status line:")} ${command("cork statusline on")}`);
   console.log(`  ${tips.join(dim(" · "))}\n`);
 }

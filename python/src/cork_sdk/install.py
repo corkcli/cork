@@ -247,7 +247,7 @@ def install(args: Sequence[str] = (), server: Optional[str] = None) -> int:
     if not no_login and sys.stdin.isatty() and sys.stdout.isatty() and not _linked():
         say("\n  Sign in (opens your browser · free · links this machine to your dashboard)")
         if subprocess.run([str(program), "login"]).returncode != 0:
-            say("  Not signed in. Any time: cork login")
+            say("  Not signed in. Any time: cork login (one sign-in for hooks and MCP tools)")
     subprocess.run([str(program), "history", "--summary"], env=styled, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     say("\n  Next")
     say("    1  Open a new terminal, so the cork command works")
