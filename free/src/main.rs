@@ -349,6 +349,7 @@ mod repo;
 mod report;
 mod semantics;
 mod room;
+mod evals;
 mod store;
 mod supervise;
 // every HTTPS client the server builds: post-quantum TLS
@@ -881,6 +882,13 @@ async fn gate_endpoint(
         &app.store, &caller.scope, &caller.user_id, &session, &worker, &path, &app.dashboard_url, &via,
         write.as_ref(), lands == Some(true),
     ).body;
+    // the repo's bar for this area (evals.rs): watch records the write it
+    // would hold, enforce holds it, with the numbers
+    if decision.get("allow").and_then(Value::as_bool) != Some(false) {
+        if let Some(reason) = crate::evals::gate_check(&app.store, &caller.scope, &caller.user_id, &session, &path) {
+            decision = json!({"allow": false, "path": path, "reason": reason, "eval": true});
+        }
+    }
     // the verdict waits for this write's report, which puts it on the step
     gate::note_verdict(&app.store, &caller.scope, &caller.user_id, &session, &path, &decision);
     // what it tells the agent, on the heads-up log
@@ -1093,6 +1101,7 @@ async fn presence_endpoint(
     note_worker(&app.store, &scope, &user_id, &body);
     // the hook saw the repo's tests run in the agent's shell, and their verdict
     if let Some(ok) = body.get("tests_ok").and_then(Value::as_bool) {
+        crate::evals::note_tests(&app.store, &scope, &user_id, &text(&body, "session"), ok);
         crate::examples::note_tests(&app.store, &scope, &user_id, &text(&body, "session"), ok, &path);
     }
     if action == "ended" {
@@ -3241,6 +3250,29 @@ async fn local_room_endpoint(
     })
 }
 
+/// `cork evals`: each person's agents' record in this repo (evals.rs).
+async fn evals_endpoint(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+    let caller = match authorize_full(&app, &headers, &body, json!({"error": "this credential does not reach this repo's workspace"})) {
+        Ok(caller) => caller,
+        Err(refused) => return refused,
+    };
+    Json(crate::evals::scorecards(&app.store, &caller.scope))
+}
+
+/// `cork evals require|drop|watch|enforce`: the repo's bar, which only the
+/// workspace's owner or an admin sets.
+async fn evals_policy_endpoint(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+    let caller = match authorize_full(&app, &headers, &body, json!({"error": "this credential does not reach this repo's workspace"})) {
+        Ok(caller) => caller,
+        Err(refused) => return refused,
+    };
+    let role = auth::member(&app.store, &caller.workspace, &caller.uid).map(|m| text(&m, "role")).unwrap_or_default();
+    if !matches!(role.as_str(), "owner" | "admin") {
+        return Json(json!({"error": "only the workspace's owner or an admin sets the bar"}));
+    }
+    Json(crate::evals::set_policy(&app.store, &caller.scope, &body).unwrap_or_else(|why| json!({"error": why})))
+}
+
 /// One batch of this machine's record, for `cork sync` to send on
 /// (see [`local::export`]).
 async fn local_export_endpoint(
@@ -3750,6 +3782,8 @@ pub(crate) fn build_router(app: &Arc<App>) -> Router {
         .route("/local/room/:action", post(local_room_endpoint))
         // Cork's relay, for room members away from the room's network
         .route("/room/v1/relay", get(crate::room::relay_endpoint))
+        .route("/evals", post(evals_endpoint))
+        .route("/evals/policy", post(evals_policy_endpoint))
         .route("/machine/connect", post(machine_connect_endpoint))
         .route("/machine/status", post(machine_status_endpoint))
         .route("/machine/import", post(machine_import_endpoint))

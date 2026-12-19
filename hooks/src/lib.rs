@@ -56,6 +56,7 @@ pub mod listen;
 pub mod login;
 pub mod machine;
 pub mod room;
+pub mod evals;
 pub mod mapcheck;
 pub mod mcpbridge;
 pub mod git;
@@ -242,6 +243,7 @@ pub fn run(args: Vec<String>) -> ! {
         "sync" => machine::sync(&env),
         "room" => room::run(&args[1..], &env),
         "comms" => room::comms(&args[1..], &env),
+        "evals" => evals::run(&args[1..], &env),
         "uninstall" => machine::uninstall(&env),
         "pre-commit" => {
             let (code, stderr_text) = pre_commit::run(&env);
