@@ -1,7 +1,7 @@
 # cork-core
 
-Cork's code parser and graph, in Rust. The server (`cork-rs`) and the
-hooks (`cork-hooks`) both link it, so a file is read the same way on the
+Cork's code parser and graph, in Rust. The engine (`free/`, which Cork's
+server is built from) and the hooks (`hooks/`) both link it, so a file is read the same way on the
 agent's machine and on the server.
 
 ## What is in it
@@ -37,7 +37,7 @@ TypeScript family; other grammars are refused, not guessed.
 ## Build
 
 ```sh
-cd server/cork-core
+cd core
 cargo build --release
 cargo test --release
 ```

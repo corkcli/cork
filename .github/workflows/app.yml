@@ -1,0 +1,97 @@
+name: app
+
+# The desktop app (app/). Every version gets a GitHub release here,
+# `app-vX.Y.Z`, the one marked Latest: installers for macOS (Apple silicon
+# and Intel: dmg, zip), Windows (installer exe) and Linux (AppImage, deb).
+# The builds meet in a draft release and it is published once all three
+# platforms have built. The macOS app is not signed or notarized yet (that
+# takes an Apple Developer ID): on first open, right-click it → Open.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - ".github/workflows/app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: app
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          v="$(node -p "require('./app/package.json').version")"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [ "$(gh release view "app-v$v" --json isDraft -q .isDraft 2>/dev/null)" = "false" ]; then
+            echo "app-v$v is published already"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh release view "app-v$v" >/dev/null 2>&1 ||
+            gh release create "app-v$v" --draft --target "$GITHUB_SHA" --title "Cork $v" \
+              --notes "Cork, the desktop app, $v. macOS: open the dmg and drag Cork to Applications (not signed yet: the first time, right-click → Open). Windows: run the installer. Linux: the AppImage, or the deb."
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.os }}
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest,   args: "--mac --arm64 --x64" }
+          - { os: windows-latest, args: "--win --x64" }
+          - { os: ubuntu-latest,  args: "--linux --x64" }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - name: build
+        env:
+          # no signing identity yet: build unsigned rather than look for one
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          npm ci
+          npm run build
+          npx electron-builder --publish never ${{ matrix.args }}
+          ls -la release
+      - name: add the installers to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          shopt -s nullglob
+          files=(release/*.dmg release/*.zip release/*.exe release/*.AppImage release/*.deb)
+          test ${#files[@]} -gt 0 || { echo "electron-builder made no installers" >&2; exit 1; }
+          gh release upload "app-v$V" "${files[@]}" --clobber
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          V: ${{ needs.version.outputs.version }}
+        run: gh release edit "app-v$V" --draft=false --latest

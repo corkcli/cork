@@ -12,7 +12,7 @@ graph is links). Tasks are a third (keys are tasks, the graph is
 blockers). You can add your own with a JSON table and a short trait impl.
 
 ```
-server/protocol/
+protocol/
   SPEC.md                  the normative spec
   schema/frames.schema.json  every frame, as JSON Schema
   schema/vectors/*.json    golden scenarios any implementation must replay
@@ -117,7 +117,7 @@ have conflicted. `modify_body × rename = rekey`, so it lands on
 ## Run it
 
 ```sh
-cd server/protocol
+cd protocol
 cargo test                                   # unit, engine, vectors, schema, sockets
 cargo run -p cork-protocol-server -- --addr 127.0.0.1:7878 --grace-ms 5000
 ```

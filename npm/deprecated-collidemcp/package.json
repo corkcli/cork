@@ -1,0 +1,26 @@
+{
+  "name": "collidemcp",
+  "version": "1.1.0",
+  "description": "Renamed to collide-cli. This final version forwards every command to collide-cli.",
+  "bin": {
+    "collidemcp": "bin/collidemcp.js"
+  },
+  "files": [
+    "bin/collidemcp.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "collide-cli": "^1.1.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "homepage": "https://collidemcp.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lithometric/collide"
+  },
+  "license": "MIT",
+  "author": "Lithometric"
+}

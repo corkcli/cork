@@ -1,0 +1,37 @@
+{
+  "name": "corkcli",
+  "version": "2.0.5",
+  "description": "Cork: your coding agents (Claude Code, Codex, Cursor) working as a team. One command installs it for every repo on your machine.",
+  "bin": {
+    "corkcli": "bin/cork.js",
+    "cork": "bin/cork.js",
+    "collide": "bin/cork.js",
+    "collide-cli": "bin/cork.js",
+    "collidemcp": "bin/cork.js"
+  },
+  "files": [
+    "bin/cork.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "claude-code",
+    "codex",
+    "cursor",
+    "mcp",
+    "ai-agents",
+    "multi-agent",
+    "collaboration"
+  ],
+  "homepage": "https://corkcli.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/corkcli/cork",
+    "directory": "npm"
+  },
+  "license": "MIT",
+  "author": "Lithometric"
+}

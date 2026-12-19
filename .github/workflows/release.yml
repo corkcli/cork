@@ -9,13 +9,18 @@ name: release
 #                       retired per-repo setup
 #   SHA256SUMS, SIGNATURES (CI's Ed25519 signature per build), the licenses
 #
-# The version is HOOK_ARTIFACT_VERSION in free/src/envelope.rs. It is
-# numbered where Cork is developed, when a change to the hooks merges, and
-# arrives here with that change. A version already published is never built
-# again or rewritten: installs pin its SHA-256s, and a change ships as the
-# next number. The Cork server pulls hooks-vN from here and serves it; every
-# install checks each build against SHA256SUMS and the signature before it
-# runs, against the public key compiled into the hooks.
+# The version is HOOK_ARTIFACT_VERSION in free/src/envelope.rs. A merge to
+# main that changes the hooks or the parser takes the next number here
+# (`bump`), and that commit is what gets built. A version already published
+# is never built again or rewritten: installs pin its SHA-256s, and a change
+# ships as the next number. Cork's server pulls hooks-vN from here and serves
+# it; every install checks each build against SHA256SUMS and the signature
+# before it runs, against the public key compiled into the hooks.
+#
+# `dev` publishes too, as a pre-release on its own channel, `hooks-dev-vN`,
+# when run by hand on a `dev` branch (Actions → release → Run workflow):
+# staging (CORK_HOOK_CHANNEL=dev) pulls those, so hooks under test reach
+# staging machines the way released ones reach production.
 #
 # The signed statement keeps the names machines installed before the rename
 # check, so they keep updating themselves:
@@ -41,24 +46,93 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  version:
-    name: hook artifact version
+  # A pull request does not number the hooks: two open at once would both
+  # take the next number and conflict on the three lines that hold it. When
+  # a merge to main changes the hooks or the parser without raising the
+  # version, this job raises it to the next unused number (hooks/src/report.rs,
+  # free/src/envelope.rs, free/src/blocks_golden.json), commits that to main,
+  # and the release builds that commit. A merge that raised it itself is
+  # released as it is. Its push starts no workflow (GITHUB_TOKEN pushes never
+  # do), so nothing loops.
+  bump:
+    name: number the hooks at merge
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
+      sha: ${{ steps.bump.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: bump
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          read_v() { sed -n 's/^pub const HOOK_ARTIFACT_VERSION: i64 = \([0-9]*\);.*/\1/p'; }
+          now="$(read_v < free/src/envelope.rs)"
+          was="$(git show "$BEFORE:free/src/envelope.rs" 2>/dev/null | read_v || true)"
+          if [ -z "$was" ] || [ "$now" -gt "$was" ]; then
+            echo "the merge brought v$now itself"
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # only a change to what the hooks are built from takes a number
+          if ! git diff --name-only "$BEFORE" "$GITHUB_SHA" | grep -qE '^(hooks|core)/'; then
+            echo "no hooks change: v$now stays"
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          released="$(gh release list --limit 200 --json tagName --jq '.[].tagName' | sed -n 's/^hooks-v\([0-9]*\)$/\1/p' | sort -n | tail -1)"
+          released="${released:-0}"
+          next=$(( (now > released ? now : released) + 1 ))
+          sed -i "s/^pub const HOOK_VERSION: u32 = [0-9]*;/pub const HOOK_VERSION: u32 = $next;/" hooks/src/report.rs
+          sed -i "s/^pub const HOOK_ARTIFACT_VERSION: i64 = [0-9]*;/pub const HOOK_ARTIFACT_VERSION: i64 = $next;/" free/src/envelope.rs
+          sed -i "s/\"HOOK_ARTIFACT_VERSION\": [0-9]*/\"HOOK_ARTIFACT_VERSION\": $next/" free/src/blocks_golden.json
+          test "$(git diff --name-only | wc -l)" -eq 3 || { git diff --stat; echo "expected exactly the three version files to change" >&2; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "Hooks v$next: numbered at merge"
+          for i in 1 2 3; do
+            git pull -q --rebase origin main && git push -q origin HEAD:main && break
+            sleep 5
+          done
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" || { echo "could not push v$next to main" >&2; exit 1; }
+          echo "v$now -> v$next"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  version:
+    name: hook artifact version
+    needs: bump
+    # a run by hand skips the bump; that must not skip the release with it
+    if: ${{ !cancelled() && (needs.bump.result == 'success' || needs.bump.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ needs.bump.outputs.sha || github.sha }}
       tag: ${{ steps.read.outputs.tag }}
       version: ${{ steps.read.outputs.version }}
+      prerelease: ${{ steps.read.outputs.prerelease }}
       build: ${{ steps.stage.outputs.build }}
       stage: ${{ steps.stage.outputs.stage }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.bump.outputs.sha || github.sha }}
       - id: read
         shell: bash
         run: |
           n="$(sed -n 's/^pub const HOOK_ARTIFACT_VERSION: i64 = \([0-9]*\);.*/\1/p' free/src/envelope.rs)"
           test -n "$n" || { echo "no HOOK_ARTIFACT_VERSION in free/src/envelope.rs" >&2; exit 1; }
           echo "version=$n" >> "$GITHUB_OUTPUT"
-          echo "tag=hooks-v$n" >> "$GITHUB_OUTPUT"
-          echo "hook artifact version $n"
+          if [ "$GITHUB_REF_NAME" = "dev" ]; then
+            echo "tag=hooks-dev-v$n" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=hooks-v$n" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "hook artifact version $n on $GITHUB_REF_NAME"
       # The builds meet in a draft release: a draft has no tag, so the server
       # (releases/tags/<tag>) never sees it, and a rerun replaces its files.
       - id: stage
@@ -67,9 +141,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.read.outputs.tag }}
+          PRERELEASE: ${{ steps.read.outputs.prerelease }}
           STAGE: hooks-staging-${{ github.run_id }}
         run: |
-          if [ "$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null)" = "false" ]; then
+          # dev's pre-release is refreshed on every run; a published hooks-vN never is
+          if [ "$PRERELEASE" != "true" ] && [ "$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null)" = "false" ]; then
             echo "$TAG is already published: nothing to build"
             echo "build=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -87,7 +163,7 @@ jobs:
   build:
     name: ${{ matrix.name }}
     needs: version
-    if: ${{ needs.version.outputs.build == 'true' }}
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.version.outputs.build == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -100,6 +176,8 @@ jobs:
           - { os: windows-latest,   name: windows-x64,   targets: "x86_64-pc-windows-msvc" }
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -147,10 +225,12 @@ jobs:
   verify:
     name: hook tests
     needs: version
-    if: ${{ needs.version.outputs.build == 'true' }}
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.version.outputs.build == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - name: hook tests
         working-directory: hooks
@@ -159,11 +239,14 @@ jobs:
   release:
     name: publish ${{ needs.version.outputs.tag }}
     needs: [version, build, verify]
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.build.result == 'success' && needs.verify.result == 'success' }}
     runs-on: ubuntu-latest
     # the signing key is this environment's, and only main may use it
     environment: release
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
       - name: the builds, from this run's draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -211,11 +294,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
           VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+          REF: ${{ needs.version.outputs.ref }}
+        # Latest stays with the app's release, the download people look for here
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "$TAG is already published; leaving it as it is"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release create "$TAG" --target "$REF" --prerelease --latest=false --title "$TAG" --notes "Cork's hooks from dev, hook artifact version $VERSION, for staging. Refreshed on every run on dev; production never reads this channel." dist/*
+            else
+              gh release create "$TAG" --target "$REF" --latest=false --title "$TAG" --notes "Cork $TAG: the \`cork\` program and the hooks for macOS, Linux and Windows, signed by CI. Install with \`curl -fsSL https://corkcli.com/install.sh | sh\` or \`npx corkcli\`; each build is checked against SHA256SUMS and SIGNATURES before it runs." dist/*
+            fi
+          elif [ "$PRERELEASE" = "true" ]; then
+            gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes "Cork $TAG: the \`cork\` program and the hooks for macOS, Linux and Windows, signed by CI. Install with \`curl -fsSL https://corkcli.com/install.sh | sh\` or \`npx corkcli\`; each build is checked against SHA256SUMS and SIGNATURES before it runs." dist/*
+            echo "$TAG is already published; leaving it as it is"
           fi
       - name: clear the draft the builds came in
         env:

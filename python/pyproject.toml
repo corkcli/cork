@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cork-sdk"
+dynamic = ["version"]
+description = "Python client for Cork's REST API (your coding agents working as a team), and an installer for the native cork program. Formerly collide-sdk."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [{ name = "Lithometric", email = "kevin@lithometric.com" }]
+keywords = ["cork", "corkcli", "collide", "ai-agents", "claude-code", "codex", "cursor", "multi-agent", "mcp", "api-client"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development",
+  "Typing :: Typed",
+]
+dependencies = ["httpx>=0.24,<1"]
+
+[project.optional-dependencies]
+test = ["pytest>=7", "pytest-asyncio>=0.21", "respx>=0.20"]
+
+[project.scripts]
+cork-sdk = "cork_sdk.cli:_entry"
+cork = "cork_sdk.cli:_cork_entry"
+# the pre-rename command names, kept so existing scripts keep working
+collide-sdk = "cork_sdk.cli:_entry"
+collide = "cork_sdk.cli:_cork_entry"
+
+[project.urls]
+Homepage = "https://corkcli.com"
+Documentation = "https://corkcli.com/docs/python"
+Source = "https://github.com/corkcli/cork"
+Changelog = "https://corkcli.com/changelog"
+
+[tool.hatch.version]
+path = "src/cork_sdk/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cork_sdk", "src/collide_sdk"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/cork_sdk", "src/collide_sdk", "tests", "README.md", "LICENSE", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = ["live: runs against a real Cork server (set CORK_LIVE_URL)"]
+
+[tool.mypy]
+python_version = "3.9"
+strict = true
+files = ["src/cork_sdk"]

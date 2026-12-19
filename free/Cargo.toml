@@ -14,9 +14,15 @@ default = ["cli"]
 # the free version's one program, `cork`: this engine's local server (run
 # as `cork local`) with the hooks linked in
 cli = ["dep:cork-hooks"]
-# Cork's cloud (accounts, billing, teams across machines, embeddings) is
-# not in this repository; src/free/ answers in its place
-cloud = []
+# Cork's cloud: accounts, billing, teams across machines, the dashboard's
+# routes, Postgres and object storage. Its modules are not in this
+# repository: Cork's server build puts them in cloud/ (ignored here) and
+# builds with --no-default-features --features cloud,embeddings. Without
+# it, src/free/ answers in their place.
+cloud = ["dep:mimalloc", "dep:libmimalloc-sys", "dep:postgres", "dep:reqwest", "dep:hmac", "dep:tower"]
+# meaning-based matching of prompts to code (embed.rs, a cloud module): a
+# small local model, never in the free version, which matches by names alone
+embeddings = ["dep:fastembed"]
 
 [dependencies]
 axum = { version = "0.7", features = ["json", "ws"] }
@@ -32,6 +38,9 @@ rusqlite = { version = "0.32", features = ["bundled", "session"] }
 # engine snapshots are gzipped before they go to object storage
 flate2 = "1"
 # the parse engine and graph resolution, without the Python extension feature
+# the cloud's durable log (engine.rs): committed changesets shipped to
+# Postgres before a write is acknowledged; sync client on its own thread
+postgres = { version = "0.19", optional = true }
 cork-core = { path = "../core", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -49,6 +58,13 @@ jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
 ed25519-dalek = "2.2"
 tower-http = { version = "0.7.1", features = ["catch-panic", "cors"] }
 cork-hooks = { path = "../hooks", optional = true }
+# the cloud's Client ID Metadata Document fetch (oauth.rs): a GET to a URL
+# the client supplies, so no native-tls/OpenSSL system dependency, rustls only
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
+hmac = { version = "0.12", optional = true }
+# ServiceExt::oneshot: a cloud job runs its route through the router (jobs.rs)
+tower = { version = "0.5", features = ["util"], optional = true }
+fastembed = { version = "7.1.0", optional = true }
 # the graph snapshot resolves each file's imports on its own core (graphview.rs)
 rayon = "1.12"
 # the cloud server's allocator (main.rs): returns freed memory to the system,

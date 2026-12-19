@@ -91,44 +91,52 @@ mod access;
 mod overlap;
 mod examples;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/selfseat.rs"]
 mod selfseat;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/selfseat.rs"]
 mod selfseat;
 mod freshness;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/vectors.rs"]
 mod vectors;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/vectors.rs"]
 mod vectors;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/engine.rs"]
 mod engine;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/engine.rs"]
 mod engine;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/s3.rs"]
 mod s3;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/s3.rs"]
 mod s3;
 mod routestats;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/routes_account.rs"]
 mod routes_account;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/routes_account.rs"]
 mod routes_account;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/routes_observe.rs"]
 mod routes_observe;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/routes_observe.rs"]
 mod routes_observe;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/routes_workspaces.rs"]
 mod routes_workspaces;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/routes_workspaces.rs"]
 mod routes_workspaces;
 // the status page's checks, history and incidents (the free version has none)
 #[cfg(feature = "cloud")]
+#[path = "../cloud/status.rs"]
 mod status;
 // signs the requests the cloud sends to other sites (Web Bot Auth)
 #[cfg(feature = "cloud")]
@@ -139,6 +147,7 @@ mod status;
 mod watch;
 mod hidden_refs;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/github_app.rs"]
 mod github_app;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/github_app.rs"]
@@ -156,6 +165,7 @@ mod dashmsg;
 #[path = "free/dashmsg.rs"]
 mod dashmsg;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/hubs.rs"]
 mod hubs;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/hubs.rs"]
@@ -171,12 +181,14 @@ mod repoicons;
 #[cfg(feature = "cloud")]
 mod uploads;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/crm.rs"]
 mod crm;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/crm.rs"]
 mod crm;
 mod blocks;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/oauth.rs"]
 mod oauth;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/oauth.rs"]
@@ -186,6 +198,7 @@ mod workspaces;
 mod unread;
 mod activity;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/admin.rs"]
 mod admin;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/admin.rs"]
@@ -193,6 +206,7 @@ mod admin;
 mod claims;
 mod advisory;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/artifacts.rs"]
 mod artifacts;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/artifacts.rs"]
@@ -203,8 +217,10 @@ mod tree;
 mod explain;
 mod replay;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/foresight.rs"]
 mod foresight;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/waste.rs"]
 mod waste;
 // coordination types, streaks, badges, Wrapped: the dashboard's alone
 #[cfg(feature = "cloud")]
@@ -215,22 +231,26 @@ mod outcomes;
 mod foresight;
 mod auth;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/analytics.rs"]
 mod analytics;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/analytics.rs"]
 mod analytics;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/email.rs"]
 mod email;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/email.rs"]
 mod email;
 // notification email: what a person must act on (the free version sends none)
 #[cfg(feature = "cloud")]
+#[path = "../cloud/notify.rs"]
 mod notify;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/notify.rs"]
 mod notify;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/billing.rs"]
 mod billing;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/billing.rs"]
@@ -245,6 +265,7 @@ mod check;
 mod flaky;
 mod deltas;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/embed.rs"]
 mod embed;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/embed.rs"]
@@ -252,6 +273,7 @@ mod embed;
 mod inflight;
 mod land;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/ratelimit.rs"]
 mod ratelimit;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/ratelimit.rs"]
@@ -259,13 +281,16 @@ mod ratelimit;
 // the public REST API's contract layer (v1, rate-limit headers,
 // idempotency, async jobs) and its jobs
 #[cfg(feature = "cloud")]
+#[path = "../cloud/jobs.rs"]
 mod jobs;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/restapi.rs"]
 mod restapi;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/restapi.rs"]
 mod restapi;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/sharing.rs"]
 mod sharing;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/sharing.rs"]
@@ -291,11 +316,13 @@ mod knows;
 mod lint;
 mod local;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/machines.rs"]
 mod machines;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/machines.rs"]
 mod machines;
 #[cfg(feature = "cloud")]
+#[path = "../cloud/downloads.rs"]
 mod downloads;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/downloads.rs"]

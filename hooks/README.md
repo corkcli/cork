@@ -63,14 +63,14 @@ Measured on this machine, same input, same work:
 
 ## Tested end to end
 
-`server/tests/test_rust_hooks.py` and `test_hook_responses.py` drive this
+`tests/test_rust_hooks.py` and `tests/test_hook_responses.py` drive this
 binary against a fake server and assert the exit code, stdout, stderr and the
 exact request body it sent: allow and block, fail-open when the server is
 down, repo-root discovery from a subdirectory, shell-write detection,
 `apply_patch` across several files, out-of-repo files, usage-limit reporting,
 turn cost from the transcript, and the credential resolution order.
-`server/scripts/hook_smoke.py` plays one session through the exact machine
-hook commands on every platform, and `free_smoke.py` the whole free version.
+`scripts/hook_smoke.py` plays one session through the exact machine
+hook commands on every platform, and `scripts/free_smoke.py` the whole free version.
 
 A hook decides whether a write is blocked and what teammates see, so a
 behavioural difference here is a correctness bug, not a performance footnote.

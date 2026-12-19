@@ -1,0 +1,84 @@
+name: python
+
+# The Python SDK, cork-sdk (python/). Every version gets a GitHub release
+# here, `python-vX.Y.Z`, with its wheel and sdist (pip install <wheel url>).
+# PyPI gets it too once PyPI trusts this workflow: on pypi.org add a trusted
+# publisher for the project cork-sdk (owner corkcli, repository cork,
+# workflow python.yml, environment pypi), then set this repository's
+# variable PYPI_PUBLISH to true. A version PyPI already has is skipped.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "python/**"
+      - ".github/workflows/python.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: python
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - id: version
+        run: |
+          v="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' python/src/cork_sdk/_version.py)"
+          test -n "$v" || { echo "no __version__ in python/src/cork_sdk/_version.py" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: test
+        working-directory: python
+        run: |
+          pip install -e ".[test]"
+          python -m pytest -q
+      - name: build and release python-v${{ steps.version.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "python-v$V" >/dev/null 2>&1; then
+            echo "python-v$V is released already"
+            exit 0
+          fi
+          pip install build
+          python -m build python --outdir dist
+          gh release create "python-v$V" --target "$GITHUB_SHA" --latest=false --title "cork-sdk $V" \
+            --notes "Cork's Python SDK, cork-sdk $V: the wheel and the sdist. \`pip install\` the wheel's URL, or \`pip install cork-sdk\` once it is on PyPI." dist/*
+
+  pypi:
+    needs: release
+    if: vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - id: listed
+        env:
+          V: ${{ needs.release.outputs.version }}
+        run: |
+          if curl -fsS -o /dev/null "https://pypi.org/pypi/cork-sdk/$V/json"; then
+            echo "cork-sdk $V is on PyPI already"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: the release's files
+        if: steps.listed.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          V: ${{ needs.release.outputs.version }}
+        run: gh release download "python-v$V" --dir dist --pattern '*.whl' --pattern '*.tar.gz'
+      - if: steps.listed.outputs.publish == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
