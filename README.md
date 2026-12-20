@@ -71,13 +71,17 @@ They combine: agents in separate worktrees still benefit from Cork telling them 
 | `cork status` | What Cork did on this machine, and where its data is |
 | `cork message "..."` | Tell the other agents in this repository something |
 | `cork agents-md` | Add Cork's section to this repository's AGENTS.md, after what is already there |
+| `cork room host` · `cork room join CODE` | Work with the people on this network through one machine, no cloud; people away join through Cork's relay ([rooms](https://corkcli.com/docs/rooms)) |
+| `cork comms auto\|lan\|relay\|cloud\|room` | How this machine reaches its room (the network, Cork's relay, or whichever answers), or report to the cloud for now |
+| `cork evals` | Each person's agents' record here (changes someone undid, tests, blocks gone around), and the bar an area asks for ([evals](https://corkcli.com/docs/evals)) |
+| `cork sync` | Send this machine's history (a room's, on its host) to your Cork workspace |
 | `cork login` | Link this machine to a Cork account |
 | `cork upgrade` | Units for your workspace: 100 agent hours a month each, pooled |
 | `cork uninstall` | Take Cork's hooks out (your local data stays) |
 
 ## Where your data is
 
-Everything stays in `~/.cork/local` (`~/.collide/local` on a machine set up before the rename) on your machine: a small server on `127.0.0.1` that only this machine can reach. Cork makes no calls out, except to check for a signed update of itself.
+Everything stays in `~/.cork/local` (`~/.collide/local` on a machine set up before the rename) on your machine: a small server on `127.0.0.1` that only this machine can reach. Cork makes no calls out, except to check for a signed update of itself. A room you host (`cork room host`) also listens on your network, for the members who join it with its code.
 
 ## Other machines, and a team
 
@@ -90,6 +94,12 @@ Install Cork (one command above), then start your agents as usual. Each agent he
 
 **Does it work with Codex and Cursor?**
 Yes. The install registers Cork's hooks for Claude Code, Codex and Cursor, and its MCP server for any MCP client.
+
+**Can agents on different computers work together without the cloud?**
+Yes: `cork room host` on one machine prints a code, and `cork room join CODE` on the others on the same network joins its room. Every agent reports to the host, sealed end to end: the code never crosses the network (SPAKE2), and the keys come from ML-KEM-768 too. People away from the office join the same room through Cork's relay, which cannot read it. [Rooms](https://corkcli.com/docs/rooms)
+
+**Is the connection to Cork post-quantum?**
+Yes. Every connection `cork` makes offers the hybrid X25519MLKEM768 key exchange first, and Cork's servers agree to it; `cork status` shows it (`connection: post-quantum (X25519MLKEM768)`).
 
 **Is Cork an MCP server?**
 It is both hooks and an MCP server. The hooks do the work with no extra model calls; the MCP server adds tools an agent can call on purpose. The hosted server is `https://mcp.corkcli.com`.
@@ -120,7 +130,7 @@ npx skills add corkcli/cork
 ## Documentation
 
 - Setup by tool: [Claude Code](https://corkcli.com/docs/claude-code) · [Codex](https://corkcli.com/docs/codex) · [Cursor](https://corkcli.com/docs/cursor) · [Gemini CLI](https://corkcli.com/docs/gemini-cli)
-- Reference: [Cork CLI (the `cork` command)](https://corkcli.com/docs/cli) · [Cork MCP server and tools](https://corkcli.com/docs/mcp-tools) · [Cork API docs (REST v1)](https://corkcli.com/docs/api) · [all docs](https://corkcli.com/docs)
+- Reference: [Cork CLI (the `cork` command)](https://corkcli.com/docs/cli) · [Rooms](https://corkcli.com/docs/rooms) · [Evals](https://corkcli.com/docs/evals) · [Cork MCP server and tools](https://corkcli.com/docs/mcp-tools) · [Cork API docs (REST v1)](https://corkcli.com/docs/api) · [all docs](https://corkcli.com/docs)
 - Try it with no account: [the sandbox](https://corkcli.com/docs/sandbox) · Cork's docs over MCP, no sign-in: `https://corkcli.com/docs/mcp`
 - Guides: [Do you need git worktrees for AI coding agents?](https://corkcli.com/guides/do-you-need-git-worktrees-for-ai-coding-agents) · [Cleaning up the worktrees agents leave behind](https://corkcli.com/guides/clean-up-git-worktrees-ai-coding-agents)
 - [Changelog](https://corkcli.com/changelog) · [Benchmarks](https://corkcli.com/benchmarks) · For agents: [llms.txt](https://corkcli.com/llms.txt), [agents.md](https://corkcli.com/agents.md)
