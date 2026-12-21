@@ -116,6 +116,26 @@ impl Machine {
         path
     }
 
+    /// What the server logged and what each hook sent (the audit log): every
+    /// call, with its session, branch and whether it got an answer, printed
+    /// when a hold that should happen does not, so a failure on CI says why.
+    fn evidence(&self) -> String {
+        let log = std::fs::read_to_string(self.base.join("server.log")).unwrap_or_default();
+        let mut said = format!("server log (last 40 lines):\n{}", log.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
+        for dot in [".cork", ".collide"] {
+            for entry in std::fs::read_dir(self.home.join(dot).join("audit")).into_iter().flatten().flatten() {
+                said += "\nhook calls:";
+                for line in std::fs::read_to_string(entry.path()).unwrap_or_default().lines() {
+                    let r: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+                    let field = |k: &str| r["body"][k].as_str().unwrap_or("").to_string();
+                    said += &format!("\n  {} {} session={} branch={} ok={} {}ms", r["at"].as_str().unwrap_or(""), r["endpoint"].as_str().unwrap_or(""),
+                        field("session"), field("branch"), r["ok"], r["ms"]);
+                }
+            }
+        }
+        said
+    }
+
     fn env(&self) -> Env {
         let mut env = Env::new();
         for (k, v) in [
@@ -288,7 +308,10 @@ fn different_branches_never_block_and_the_same_branch_holds_once() {
 
     // carol is on feat/x too: the same branch as alice, held once
     sh(&c, &["checkout", "-q", "-b", "feat/x"]);
-    let stopped = carol.edit("total.py", "return sum(lines)", "return sum(lines) * 1").unwrap_err();
+    let stopped = match carol.edit("total.py", "return sum(lines)", "return sum(lines) * 1") {
+        Err(stopped) => stopped,
+        Ok(said) => panic!("carol was not held: {said}\n{}", m.evidence()),
+    };
     assert!(stopped.contains("amount_due") && stopped.contains("not pushed"), "{stopped}");
     carol.edit("total.py", "return sum(lines)", "return sum(lines) * 1").expect("the retry goes through");
 
