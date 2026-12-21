@@ -646,9 +646,12 @@ fn axes(main: &[&Session], git: &Shipping, cork: &CorkView) -> Vec<(String, Opti
         ("Planning".into(), planning, format!(
             "plan mode in {planned} of {} sessions; to-do lists in {listed} of {} longer sessions",
             main.len(), long.len())),
-        ("Coordination".into(), coordination, format!(
-            "{} of {blocks} Cork block(s) gone around (Cork evals, 90 days); {} merge(s), {} conflict fix(es)",
-            cork.overrode.min(blocks), git.merges, git.conflict_fixes)),
+        ("Coordination".into(), coordination, match cork.blocks {
+            Some(_) => format!(
+                "{} of {blocks} Cork block(s) gone around (Cork evals, 90 days); {} merge(s), {} conflict fix(es)",
+                cork.overrode.min(blocks), git.merges, git.conflict_fixes),
+            None => format!("{} merge(s), {} conflict fix(es)", git.merges, git.conflict_fixes),
+        }),
     ]
 }
 
