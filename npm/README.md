@@ -16,6 +16,7 @@ It downloads the `cork` program for your platform, checks it against its SHA-256
 
 ```sh
 npx corkcli            # install or update
+npx corkcli score      # what you missed, who is on what now, merges, and your score
 npx corkcli status     # what Cork did on this machine
 npx corkcli login      # link this machine to a Cork account
 npx corkcli upgrade    # bring in your team

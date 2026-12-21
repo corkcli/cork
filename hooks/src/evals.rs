@@ -60,7 +60,8 @@ pub fn render(answer: &Value, repo: &str) -> Vec<String> {
         } else {
             format!("tests {} passed, {} failed", num(p, "tests_passed"), num(p, "tests_failed"))
         };
-        out.push(format!("  {}: {} · {tests} · went around {} block(s)", text(p, "person"), changes_line(p), num(p, "overrode")));
+        let blocks = if num(p, "blocks") > 0 { format!("went around {} of {} block(s)", num(p, "overrode"), num(p, "blocks")) } else { format!("went around {} block(s)", num(p, "overrode")) };
+        out.push(format!("  {}: {} · {tests} · {blocks}", text(p, "person"), changes_line(p)));
         out.push(format!("    by area:  {}", breakdown(p.get("areas"))));
         out.push(format!("    by model: {}", breakdown(p.get("models"))));
     }

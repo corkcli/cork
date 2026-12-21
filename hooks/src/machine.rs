@@ -4368,6 +4368,7 @@ this in one line."
 /// The commands a person runs, for `cork` with no command (cork.js and the
 /// CLI docs list the same).
 const COMMANDS: &[(&str, &str)] = &[
+    ("cork score", "how you and your agents worked: what you missed, who is on what now, merges, and a score, read on this machine"),
     ("cork status", "what Cork did here, and whether it is running"),
     ("cork message", "tell the other agents in this repo something"),
     ("cork handoff", "hand work to your other session (or the next one) as a spec"),

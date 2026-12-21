@@ -68,6 +68,7 @@ They combine: agents in separate worktrees still benefit from Cork telling them 
 
 | Command | What it does |
 |---|---|
+| `cork score` | How you and your agents worked, read on this machine: what you missed, who is on what now, merges, and a score out of 100 across steering, execution, engineering, planning and coordination |
 | `cork status` | What Cork did on this machine, and where its data is |
 | `cork message "..."` | Tell the other agents in this repository something |
 | `cork agents-md` | Add Cork's section to this repository's AGENTS.md, after what is already there |

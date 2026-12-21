@@ -20,6 +20,8 @@ sha2 = "0.10"
 # lives on this machine, never on the server
 cork-core = { path = "../core", default-features = false }
 regex = "1"
+# cork score: local hours and weekdays (already in the cork program through the engine)
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # the ported patterns use lookahead/lookbehind, which `regex` does not do
 fancy-regex = "0.13"
 ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }
