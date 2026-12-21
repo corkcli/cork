@@ -13,7 +13,8 @@
 //!   later write's own "before" is not needed: the server keeps that per
 //!   session, and a session that never saw the file has none;
 //! - **tests**: runs the hook saw in the agent's shell, passed and failed;
-//! - **overrode**: blocks it went around (`block_outcome`, outcomes.rs).
+//! - **blocks** and **overrode**: the times Cork stopped it, and those it
+//!   went around (`block_outcome`, outcomes.rs).
 //!
 //! An area is the longest path prefix the repo's bar names, else the top
 //! folder. Records are per person (all their agents), with each model's
@@ -110,6 +111,7 @@ struct Tally {
     tests_passed: u64,
     tests_failed: u64,
     overrode: u64,
+    blocks: u64,
 }
 
 impl Tally {
@@ -118,7 +120,7 @@ impl Tally {
         json!({
             "changes": self.changes, "undone": self.undone, "kept": kept,
             "undone_share": if self.changes == 0 { 0.0 } else { self.undone as f64 / self.changes as f64 },
-            "tests_passed": self.tests_passed, "tests_failed": self.tests_failed, "overrode": self.overrode,
+            "tests_passed": self.tests_passed, "tests_failed": self.tests_failed, "overrode": self.overrode, "blocks": self.blocks,
         })
     }
 }
@@ -216,16 +218,16 @@ pub fn scorecards(store: &Store, scope: &str) -> Value {
         let p = &row.payload;
         let entry = people.entry(person(&text(p, "user"))).or_default();
         let model = session_model.get(&text(p, "session")).cloned().unwrap_or_else(|| "unknown".into());
-        let (passed, failed, overrode) = match row.kind.as_str() {
-            "tests_run" if p.get("ok").and_then(Value::as_bool) == Some(true) => (1, 0, 0),
-            "tests_run" => (0, 1, 0),
-            _ if text(p, "outcome") == "overrode" => (0, 0, 1),
-            _ => continue,
+        let (passed, failed, overrode, blocks) = match row.kind.as_str() {
+            "tests_run" if p.get("ok").and_then(Value::as_bool) == Some(true) => (1, 0, 0, 0),
+            "tests_run" => (0, 1, 0, 0),
+            _ => (0, 0, u64::from(text(p, "outcome") == "overrode"), 1),
         };
         for tally in [&mut entry.0, entry.2.entry(model.clone()).or_default()] {
             tally.tests_passed += passed;
             tally.tests_failed += failed;
             tally.overrode += overrode;
+            tally.blocks += blocks;
         }
     }
     let cards: Vec<Value> = people
@@ -355,10 +357,14 @@ mod tests {
         edit(&store, "joe@x", "s1", "web/app.ts", "render", "r0", "r1", t + 120.0);
         edit(&store, "joe@x", "s1", "web/app.ts", "render", "", "r1", t + 130.0); // first sight: not a change
         note_tests(&store, "w:r", "joe@x", "s1", true);
+        for outcome in ["adapted", "overrode", "waited"] {
+            let _ = store.ledger_append_raw("w:r", "block_outcome", &json!({"user": "joe@x", "session": "s1", "outcome": outcome}), t + 200.0);
+        }
         let _ = set_policy(&store, "w:r", &json!({"area": "db/migrations", "min_changes": 3, "max_undone": 0.2}));
         let cards = scorecards(&store, "w:r");
         let joe = cards["people"].as_array().unwrap().iter().find(|c| c["person"] == "joe@x").unwrap().clone();
         assert_eq!((joe["changes"].as_u64(), joe["undone"].as_u64(), joe["tests_passed"].as_u64()), (Some(2), Some(1), Some(1)));
+        assert_eq!((joe["blocks"].as_u64(), joe["overrode"].as_u64()), (Some(3), Some(1)), "every block, and the one gone around");
         assert_eq!(joe["areas"]["db/migrations/"]["undone"], json!(1), "the bar's prefix is the area");
         assert_eq!(joe["areas"]["web/"]["changes"], json!(1), "else the top folder");
         assert_eq!(joe["models"]["opus"]["changes"], json!(2));
