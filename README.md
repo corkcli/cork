@@ -71,6 +71,8 @@ They combine: agents in separate worktrees still benefit from Cork telling them 
 | `cork score` | How you and your agents worked, read on this machine: what you missed, who is on what now, merges, and a score out of 100 across steering, execution, engineering, planning and coordination |
 | `cork status` | What Cork did on this machine, and where its data is |
 | `cork message "..."` | Tell the other agents in this repository something |
+| `cork merge on\|off` | When two branches each add at the same spot (an entry at the top of a changelog, a function after the same one), git's merges on this machine keep both instead of stopping: `merge`, `rebase`, `pull`, `merge-tree` and Cork's landing. Lines both sides changed stay git's conflict ([merges](https://corkcli.com/docs/cli#cork-merge)) |
+| `cork prs` | Your open pull requests: one that conflicts only because both sides added at the same spot gets its base merged in and pushed (a plain push), and one that needs you is said to your agent once |
 | `cork agents-md` | Add Cork's section to this repository's AGENTS.md, after what is already there |
 | `cork room host` · `cork room join CODE` | Work with the people on this network through one machine, no cloud; people away join through Cork's relay ([rooms](https://corkcli.com/docs/rooms)) |
 | `cork comms auto\|lan\|relay\|cloud\|room` | How this machine reaches its room (the network, Cork's relay, or whichever answers), or report to the cloud for now |

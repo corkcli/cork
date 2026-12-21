@@ -673,7 +673,7 @@ fn duration(seconds: f64) -> String {
     if m < 60 { format!("{m}m") } else { format!("{}h {}m", m / 60, m % 60) }
 }
 
-fn ago(seconds: f64) -> String {
+pub(crate) fn ago(seconds: f64) -> String {
     if seconds < 3600.0 { format!("{}m ago", (seconds / 60.0).max(1.0) as i64) } else if seconds < 86_400.0 { format!("{}h ago", (seconds / 3600.0) as i64) } else { format!("{}d ago", (seconds / 86_400.0) as i64) }
 }
 

@@ -22,6 +22,8 @@ npx corkcli login      # link this machine to a Cork account
 npx corkcli upgrade    # bring in your team
 cork room host         # a room on this network: cork room join CODE on the others
 cork evals             # each person's agents' record here, and the bar an area asks for
+cork prs               # open pull requests: Cork merges the base into one that only conflicts because both added
+cork merge off         # git stops on every conflict again (on by default: both sides' additions are kept)
 ```
 
 After install, `cork <command>` works directly in a new terminal.
