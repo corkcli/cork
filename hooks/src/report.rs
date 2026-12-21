@@ -785,13 +785,17 @@ static FIRST_TOUCH: std::sync::Mutex<String> = std::sync::Mutex::new(String::new
 /// The line about this folder's branch moving under the session (switches.rs).
 static SWITCHED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// Another unmerged branch this write meets (branchwatch.rs).
+static MEETS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 fn emit(note: &str) -> i32 {
     if FAILED_CALL.load(std::sync::atomic::Ordering::Relaxed) {
         return 0;
     }
     let first = FIRST_TOUCH.lock().map(|mut slot| std::mem::take(&mut *slot)).unwrap_or_default();
     let switched = SWITCHED.lock().map(|mut slot| std::mem::take(&mut *slot)).unwrap_or_default();
-    let note = crate::prompt::join_notes(&[&switched, &first, note]);
+    let meets = MEETS.lock().map(|mut slot| std::mem::take(&mut *slot)).unwrap_or_default();
+    let note = crate::prompt::join_notes(&[&switched, &first, &meets, note]);
     let note = note.as_str();
     // teammates' live changes and refused ops, queued by the session's daemon
     let live = NOTICES_FOR
@@ -2126,7 +2130,27 @@ fn run_event(stdin_data: &str, env: &Env) -> i32 {
         // only at the next session
         let moved = crate::machine::plan_check(env);
         // a session's first prompt hears where its repo stands, once
-        let notes: Vec<String> = moved.into_iter().chain(crate::machine::status_once(&hook_input, env)).collect();
+        // the repo's open pull requests and unmerged branches, checked in the
+        // background; what the last check did is said here (branchwatch.rs)
+        let watched = {
+            let cwd = text(&hook_input, "cwd");
+            let cwd = if cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { PathBuf::from(cwd) };
+            let project_dir = config::get(env, "CLAUDE_PROJECT_DIR");
+            let project = (!project_dir.is_empty()).then(|| PathBuf::from(project_dir));
+            // rooted as a write is: the nearest set-up repo, else the folder
+            let root = config::find_repo_root(&[Some(cwd.clone()), project]).unwrap_or(cwd);
+            if root.join(".git").exists() && config::config(Some(&root), env).usable() {
+                crate::branchwatch::spawn_if_due(&root, env);
+                crate::branchwatch::take_notes(&root, env)
+            } else {
+                String::new()
+            }
+        };
+        let notes: Vec<String> = moved
+            .into_iter()
+            .chain(crate::machine::status_once(&hook_input, env))
+            .chain((!watched.is_empty()).then_some(watched))
+            .collect();
         let moved = (!notes.is_empty()).then(|| notes.join("\n\n"));
         let code = crate::prompt::run_user_prompt(&hook_input, env);
         // plain text joins the briefing; a JSON harness gets one object per
@@ -2244,6 +2268,18 @@ fn run_event(stdin_data: &str, env: &Env) -> i32 {
     // drift arbitrarily far behind with no signal. Cost is bounded — the
     // network fetch is throttled and the local fast-forward is microseconds.
     let sync_note = git::sync_note_with(&root, git::auto_pull_enabled(&root, &config::get(env, "CORK_AUTO_PULL")), crate::land::lands(&root, env));
+    // another unmerged branch changed the file this write changed: merged
+    // with it in memory, and said once when they will meet (branchwatch.rs)
+    if is_write {
+        if let Some(rel) = targets.first().and_then(|t| t.strip_prefix(&root).ok()).map(|r| r.to_string_lossy().replace('\\', "/")) {
+            let meets = crate::branchwatch::write_note(&root, &rel, &session_id, env);
+            if !meets.is_empty() {
+                if let Ok(mut slot) = MEETS.lock() {
+                    *slot = meets;
+                }
+            }
+        }
+    }
     // commits that arrived from elsewhere become ops on the protocol (detached)
     crate::proto::maybe_ingest(&root, &cfg, env, &session_id);
     if crate::proto::enabled(&root, &cfg, env) {

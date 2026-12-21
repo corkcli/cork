@@ -59,6 +59,8 @@ pub mod room;
 pub mod score;
 pub mod evals;
 pub mod mapcheck;
+pub mod mergefile;
+pub mod branchwatch;
 pub mod mcpbridge;
 pub mod git;
 pub mod origin;
@@ -246,6 +248,9 @@ pub fn run(args: Vec<String>) -> ! {
         "comms" => room::comms(&args[1..], &env),
         "evals" => evals::run(&args[1..], &env),
         "score" => score::run(&args[1..], &env),
+        "merge-file" => mergefile::driver(&args[1..], &env),
+        "merge" => mergefile::command(&args[1..], &env),
+        "prs" => branchwatch::command(&args[1..], &env),
         "uninstall" => machine::uninstall(&env),
         "pre-commit" => {
             let (code, stderr_text) = pre_commit::run(&env);

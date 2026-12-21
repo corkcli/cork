@@ -237,7 +237,7 @@ fn audit(url: &str, method: &str, body: Value) {
 /// The GitHub CLI: `CORK_GH` when set (and only it), else `gh` on the
 /// PATH, else where Homebrew and Linux packages put it (an agent app
 /// started from the Dock may run its hooks with a short PATH).
-fn find_gh(env: &Env) -> Option<PathBuf> {
+pub(crate) fn find_gh(env: &Env) -> Option<PathBuf> {
     let named = config::get(env, "CORK_GH");
     if !named.is_empty() {
         return Path::new(named).is_file().then(|| PathBuf::from(named));

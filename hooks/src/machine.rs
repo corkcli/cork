@@ -2037,6 +2037,8 @@ pub fn uninstall(env: &Env) -> i32 {
     }
     write_mcp(env, None, true);
     crate::wake::off(env);
+    // git's merges in each clone go back to git's own
+    crate::mergefile::remove_everywhere(env);
     uninstall_hermes(env);
     let path = data_dir(env).join("machine.json");
     let _ = std::fs::remove_file(path);
@@ -4373,6 +4375,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("cork message", "tell the other agents in this repo something"),
     ("cork handoff", "hand work to your other session (or the next one) as a spec"),
     ("cork commit --mine -m MSG", "commit only the lines this session wrote"),
+    ("cork merge on|off", "when two branches add at the same spot, git's merges keep both instead of stopping"),
+    ("cork prs", "your open pull requests: Cork merges the base into one that conflicts only because both sides added"),
     ("cork trunk on|off|status", "trunk mode: agents work on one branch, and Cork lands the ones they make into it"),
     ("cork branches", "the agents' branches: open, landed, conflicted; land or delete one"),
     ("cork promote", "open or update the one pull request from the trunk to main (Cork never merges it)"),
