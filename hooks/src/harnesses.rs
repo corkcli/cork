@@ -179,6 +179,7 @@ fn update(env: &Env, key: &str, change: impl FnOnce(&mut serde_json::Map<String,
 pub fn record(env: &Env, key: &str, state: &str, by: &str) {
     let now = now_s().round();
     update(env, key, |one| {
+        keep_since(one, state, now);
         one.insert("state".into(), json!(state));
         one.insert("by".into(), json!(by));
         one.insert("at".into(), json!(now));
@@ -186,6 +187,36 @@ pub fn record(env: &Env, key: &str, state: &str, by: &str) {
         one.remove("removed_at");
         one.remove("from");
     });
+}
+
+/// A tool's `since`: when Cork went on in it, kept while it stays on (a
+/// reinstall rewrites `at`, never this) and dropped when it goes off. A
+/// record from before `since` existed that is on already starts from its
+/// `at`, the latest Cork could have gone on.
+fn keep_since(one: &mut serde_json::Map<String, Value>, state: &str, now: f64) {
+    let was_on = matches!(one.get("state").and_then(Value::as_str), Some("on" | "plugin"));
+    if !matches!(state, "on" | "plugin") {
+        one.remove("since");
+    } else if !was_on {
+        one.insert("since".into(), json!(now));
+    } else if !one.contains_key("since") {
+        let at = one.get("at").cloned().unwrap_or(json!(now));
+        one.insert("since".into(), at);
+    }
+}
+
+/// Since when Cork has been on in the tool whose settings folder holds
+/// `transcript`, or None when it is not on there or the transcript is in no
+/// tool's folder: what the transcript holds from before then ran without
+/// Cork, and is no one's to bill.
+pub fn on_since(transcript: &str, env: &Env) -> Option<f64> {
+    let path = Path::new(transcript);
+    let key = ALL.iter().find(|key| path.starts_with(config_dir(key, env)))?;
+    let one = record_of(key, env);
+    if !matches!(one.get("state").and_then(Value::as_str), Some("on" | "plugin")) {
+        return None;
+    }
+    one.get("since").or_else(|| one.get("at")).and_then(Value::as_f64).filter(|since| *since > 0.0)
 }
 
 /// `record` for a tool named as `install` names it.
@@ -290,6 +321,7 @@ pub fn scan(env: &Env, every_s: f64, wait: bool) -> Vec<&'static str> {
         let mcp_only = mcp_on(key, env);
         if add(key, env, wait) {
             update(env, key, |one| {
+                keep_since(one, "on", now.round());
                 one.insert("state".into(), json!("on"));
                 one.insert("by".into(), json!("detected"));
                 one.insert("at".into(), json!(now.round()));
@@ -527,6 +559,38 @@ mod tests {
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_reinstall_keeps_when_cork_went_on_and_turning_it_back_on_starts_again() {
+        let (home, env) = machine_env("since");
+        let transcript = home.join(".claude/projects/p/s.jsonl").to_string_lossy().into_owned();
+        assert_eq!(on_since(&transcript, &env), None, "never on");
+        record(&env, "claude", "on", "install");
+        let since = on_since(&transcript, &env).expect("on since now");
+        assert!((since - now_s()).abs() < 5.0);
+        // a reinstall rewrites `at`, never `since`
+        update(&env, "claude", |one| {
+            one.insert("since".into(), json!(1000.0));
+        });
+        record(&env, "claude", "on", "install");
+        assert_eq!(on_since(&transcript, &env), Some(1000.0));
+        // a record from before `since` was kept goes by its `at`, and keeps it
+        update(&env, "claude", |one| {
+            one.remove("since");
+            one.insert("at".into(), json!(500.0));
+        });
+        assert_eq!(on_since(&transcript, &env), Some(500.0));
+        record(&env, "claude", "on", "install");
+        assert_eq!(on_since(&transcript, &env), Some(500.0));
+        // taken out, then back on: since then
+        record(&env, "claude", "off", "you");
+        assert_eq!(on_since(&transcript, &env), None);
+        record(&env, "claude", "on", "you");
+        assert!(on_since(&transcript, &env).is_some_and(|t| t > 1000.0));
+        // a transcript in no tool's folder, or another tool's
+        assert_eq!(on_since(&home.join("elsewhere/s.jsonl").to_string_lossy(), &env), None);
+        assert_eq!(on_since(&home.join(".codex/sessions/r.jsonl").to_string_lossy(), &env), None);
     }
 
     fn codex_after_install(home: &Path) {

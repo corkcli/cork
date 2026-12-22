@@ -532,16 +532,21 @@ pub fn epoch_of(stamp: &str) -> Option<f64> {
     Some((days * 86_400 + h * 3600 + mi * 60) as f64 + sec)
 }
 
+/// A line's `timestamp`, as epoch seconds, read off the string.
+fn line_ts(line: &str) -> Option<f64> {
+    let at = line.find("\"timestamp\":\"")?;
+    let rest = &line[at + 13..];
+    let end = rest.find('"')?;
+    epoch_of(&rest[..end])
+}
+
 /// A line's timestamp and beat, from the strings it carries (no JSON parse:
 /// a tool result's line can be megabytes). Claude Code: a `user` line is a
 /// prompt unless it carries a tool result; an `assistant` line ends the turn
 /// when its stop reason does. Codex: a user `response_item` is a prompt, an
 /// assistant one with output text ends the turn, events are work.
 pub fn beat_of(line: &str) -> Option<(f64, Beat)> {
-    let at = line.find("\"timestamp\":\"")?;
-    let rest = &line[at + 13..];
-    let end = rest.find('"')?;
-    let ts = epoch_of(&rest[..end])?;
+    let ts = line_ts(line)?;
     let beat = if line.contains("\"type\":\"assistant\"") {
         if line.contains("\"stop_reason\":\"end_turn\"") || line.contains("\"stop_reason\":\"stop_sequence\"") {
             Beat::TurnEnd
@@ -897,7 +902,13 @@ pub fn take_unbilled(transcript: &str, env: &Env) -> Vec<Value> {
         return Vec::new();
     }
     let mut owed: Vec<Value> = state.get("owed").and_then(Value::as_array).cloned().unwrap_or_default();
-    let offset = state.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let offset = match state.get("offset").and_then(Value::as_u64) {
+        Some(offset) => offset,
+        // a first bill starts at the first line written once Cork was on in
+        // its tool: a session from before the install, used again since,
+        // bills only what it did since
+        None => crate::harnesses::on_since(transcript, env).map_or(0, |since| first_line_since(transcript, since)),
+    };
     let counted = state.get("seen_counts").and_then(Value::as_object).cloned().unwrap_or_default();
     let seen: Vec<Seen> = state.get("seen").and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<String>>())
@@ -1155,6 +1166,29 @@ fn quiet_since_before_cork(transcript: &str) -> bool {
         .ok()
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age.as_secs() > QUIET_BEFORE_CORK_S)
+}
+
+/// Where in `transcript` the first line timed at or after `since` starts,
+/// or the end of its last whole line when none is: the lines before it, timed
+/// or not, were written before Cork was on.
+fn first_line_since(transcript: &str, since: f64) -> u64 {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(transcript) else { return 0 };
+    let mut reader = std::io::BufReader::new(file);
+    let (mut at, mut line) = (0u64, Vec::new());
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return at,
+            Ok(_) if line.last() != Some(&b'\n') => return at, // still being written
+            Ok(read) => {
+                if line_ts(&String::from_utf8_lossy(&line)).is_some_and(|ts| ts >= since) {
+                    return at;
+                }
+                at += read as u64;
+            }
+        }
+    }
 }
 
 /// A marker at the transcript's end, nothing billed: what it holds is
@@ -1939,6 +1973,52 @@ mod tests {
         let usage = take_unbilled(&path_str, &env);
         assert_eq!(usage.len(), 1);
         assert_eq!((usage[0]["input_tokens"].as_i64(), usage[0]["output_tokens"].as_i64()), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn a_session_from_before_the_install_used_again_since_bills_only_what_it_did_since() {
+        // open since December 5, Cork on in Claude Code on the 17th, used
+        // again on the 21st: its file is fresh, so only the dates tell
+        let dir = scratch("used-again");
+        let mut env = Env::new();
+        env.insert("CORK_HOME".into(), dir.to_string_lossy().into_owned());
+        let since = epoch_of("2026-12-17T22:10:00Z").unwrap();
+        crate::machine::save_settings(&env, &json!({"harnesses": {"claude": {"state": "on", "since": since}}}));
+        let project = dir.join(".claude").join("projects").join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join("s.jsonl");
+        let mut text = timed("2026-12-05T09:00:00.000Z", "user", "text", "", "");
+        text += &timed("2026-12-05T09:04:00.000Z", "assistant", "text", "end_turn", "m_old");
+        text += &timed("2026-12-21T10:00:00.000Z", "user", "text", "", "");
+        text += &timed("2026-12-21T10:01:00.000Z", "assistant", "text", "end_turn", "m_new");
+        std::fs::write(&path, &text).unwrap();
+        let usage = take_unbilled(&path.to_string_lossy(), &env);
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0]["messages"], 1, "only the message from after the install: {usage:?}");
+        assert_eq!(usage[0]["from_ts"].as_i64(), epoch_of("2026-12-21T10:00:00Z").map(|t| t as i64));
+        assert_eq!(usage[0]["active_s"].as_f64(), Some(60.0));
+
+        // the same transcript where Cork can't tell which tool wrote it is
+        // billed from its start, as before
+        let elsewhere = dir.join("s.jsonl");
+        std::fs::write(&elsewhere, &text).unwrap();
+        assert_eq!(take_unbilled(&elsewhere.to_string_lossy(), &env)[0]["messages"], 2);
+    }
+
+    #[test]
+    fn a_first_bill_starts_at_the_first_line_since_and_never_mid_line() {
+        let dir = scratch("first-line-since");
+        let path = dir.join("s.jsonl");
+        let old = timed("2026-12-05T09:00:00.000Z", "user", "text", "", "");
+        let new = timed("2026-12-21T10:00:00.000Z", "user", "text", "", "");
+        let since = epoch_of("2026-12-17T22:10:00Z").unwrap();
+        std::fs::write(&path, format!("{old}{{\"type\":\"summary\"}}\n{new}")).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        assert_eq!(first_line_since(&path_str, since), (old.len() + "{\"type\":\"summary\"}\n".len()) as u64);
+        assert_eq!(first_line_since(&path_str, 0.0), 0);
+        // nothing since: the end of the last whole line, not into one being written
+        std::fs::write(&path, format!("{old}{{\"type\":\"assis")).unwrap();
+        assert_eq!(first_line_since(&path_str, since), old.len() as u64);
     }
 
     #[test]

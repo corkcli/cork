@@ -757,7 +757,7 @@ mod tests {
 
     #[test]
     fn a_bill_keeps_when_its_work_was_done() {
-        // the hooks (v128+) say when the lines a bill counts were written:
+        // the hooks (v129+) say when the lines a bill counts were written:
         // its arrival alone does not tell yesterday's work from last month's
         let store = Store::open(std::path::Path::new(":memory:")).expect("store");
         let scope = "w:github.com/acme/a";
@@ -768,6 +768,40 @@ mod tests {
         let rows = store.ledger_since_kinds(scope, 0.0, &["turn_usage"]);
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].payload["from_ts"].as_i64(), rows[0].payload["to_ts"].as_i64()), (Some(1_797_890_400), Some(1_797_890_430)));
+    }
+
+    #[test]
+    fn work_dated_from_before_the_hooks_reported_here_is_never_metered() {
+        // 2026-12-21: sessions open since before the install, closed after
+        // it, billed two weeks of earlier work. A client that ever does that
+        // again dates it, and the meter keeps it off
+        let store = Store::open(std::path::Path::new(":memory:")).expect("store");
+        let scope = "w:github.com/acme/a";
+        let since = 1_797_545_400.0;
+        let _ = store.kv_put("hookseen", &format!("{scope}:u1"), &json!({"ts": since}), since);
+        let s = since as i64;
+        let entry = |turn: &str, from: i64, to: i64| {
+            let mut entry = json!({"turn_id": turn, "model": "claude-opus-5-5", "output_tokens": 10, "messages": 2, "active_s": 600.0});
+            if from > 0 {
+                entry["from_ts"] = json!(from);
+                entry["to_ts"] = json!(to);
+            }
+            entry
+        };
+        let bill = |user: &str, turn: &str, from: i64, to: i64| {
+            crate::report::bill_usage(&store, scope, user, "s1", "hook", "", &[entry(turn, from, to)], now()).active_s
+        };
+        assert_eq!(bill("u1", "bill:old", s - 14 * 86_400, s - 14 * 86_400 + 3600), 0.0, "two weeks before");
+        // across it: only what was done after, give or take the slack
+        assert_eq!(bill("u1", "bill:across", s - 86_400, s - 800), 100.0);
+        assert_eq!(bill("u1", "bill:after", s + 60, s + 660), 600.0);
+        assert_eq!(bill("u1", "bill:undated", 0, 0), 600.0, "hooks before v129 send no dates");
+        assert_eq!(bill("u2", "bill:unknown", s - 14 * 86_400, s - 14 * 86_400 + 3600), 600.0, "no first report known");
+        // the row says what was held back
+        let rows = store.ledger_since_kinds(scope, 0.0, &["turn_usage"]);
+        let old = rows.iter().find(|r| r.payload["turn_id"] == "bill:old").expect("row").payload.clone();
+        assert_eq!((old.get("active_s"), old["before_hooks_s"].as_f64()), (None, Some(600.0)));
+        assert!(rows.iter().find(|r| r.payload["turn_id"] == "bill:after").unwrap().payload.get("before_hooks_s").is_none());
     }
 
     #[test]

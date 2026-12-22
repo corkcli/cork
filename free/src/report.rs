@@ -84,6 +84,26 @@ pub fn bounded_active(active_s: f64, messages: i64) -> f64 {
     active_s.max(floor).min(cap)
 }
 
+/// How long before this person's hooks first reported in a repo a bill's
+/// work may be dated and still be metered: the client's clock against the
+/// server's, and the gap a bill's first message carries from the bill before.
+pub const BEFORE_HOOKS_SLACK_S: f64 = 900.0;
+
+/// A bill entry's active seconds, less what it dates from before this
+/// person's hooks first reported in the repo (`since`, 0 when unknown):
+/// Cork was not watching then, so none of it is Cork's to bill. An entry the
+/// hooks did not date (before v129) is taken as it is.
+pub fn held_after_hooks(seconds: f64, from_ts: i64, to_ts: i64, since: f64) -> f64 {
+    if since <= 0.0 || from_ts <= 0 || to_ts <= 0 {
+        return seconds;
+    }
+    let start = since - BEFORE_HOOKS_SLACK_S;
+    if from_ts as f64 >= start {
+        return seconds;
+    }
+    seconds.min((to_ts as f64 - start).max(0.0))
+}
+
 /// An unchanged re-report writes no edit, but the turn it rode in on still
 /// cost tokens, and costs read them off ledger rows (one per turn). The
 /// first time a turn is seen it gets one usage-only row; a turn already on
@@ -131,6 +151,7 @@ pub fn bill_usage(
 ) -> Billed {
     let mut tokens = 0;
     let mut active_s = 0.0;
+    let since = crate::hooks_seen_since(store, scope, user);
     for entry in entries {
         let turn_id = entry.get("turn_id").and_then(Value::as_str).unwrap_or("");
         let count = |field: &str| entry.get(field).and_then(Value::as_i64).unwrap_or(0).max(0);
@@ -160,7 +181,7 @@ pub fn bill_usage(
         // and the effort that model ran at: costs split a model by it
         crate::presence::Effort::of(entry).tag(&mut row);
         // hooks v79+: the 1-hour share of the cache writes and the long-
-        // context bucket, which price differently (pricing.rs); v128+: when
+        // context bucket, which price differently (pricing.rs); v129+: when
         // the work it bills was done, which its arrival does not say
         for field in ["messages", "context", "cache_creation_1h_tokens", "prompt_over", "from_ts", "to_ts"] {
             let value = count(field);
@@ -183,6 +204,12 @@ pub fn bill_usage(
         let messages = entry.get("messages").and_then(Value::as_i64).unwrap_or(0);
         let reported = entry.get("active_s").and_then(Value::as_f64).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.0);
         let seconds = if reported > 0.0 || entry.get("active_s").is_some() { bounded_active(reported, messages) } else { 0.0 };
+        // and never for work dated from before Cork watched here
+        let held = held_after_hooks(seconds, count("from_ts"), count("to_ts"), since);
+        if held < seconds {
+            row.insert("before_hooks_s".into(), json!(seconds - held));
+        }
+        let seconds = held;
         if seconds > 0.0 {
             row.insert("active_s".into(), json!(seconds));
             active_s += seconds;
