@@ -18,7 +18,7 @@ use crate::store::{now, Store};
 /// Lives here and in `blocks_golden.json` (blocks.rs's tests hold the two
 /// together). A wrong value means an agent is told to upgrade something that
 /// is already current, or not told when it is stale.
-pub const HOOK_ARTIFACT_VERSION: i64 = 127;
+pub const HOOK_ARTIFACT_VERSION: i64 = 128;
 pub const BLOCK_VERSION: i64 = 29;
 
 /// Any hook older than the current release, back to the first version: the
