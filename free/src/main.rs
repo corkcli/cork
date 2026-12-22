@@ -1282,6 +1282,16 @@ pub(crate) fn hooks_seen(store: &Store, scope: &str, user_id: &str) -> bool {
     compat::truthy(store.kv_get("hookseen", &format!("{scope}:{user_id}")).as_ref())
 }
 
+/// When this person's hooks first reported in this repo, or 0 when unknown
+/// (never, or a record from before it kept the time): the earliest Cork
+/// could have watched their agents work here.
+pub(crate) fn hooks_seen_since(store: &Store, scope: &str, user_id: &str) -> f64 {
+    store
+        .kv_get("hookseen", &format!("{scope}:{user_id}"))
+        .and_then(|seen| seen.get("ts").and_then(Value::as_f64))
+        .unwrap_or(0.0)
+}
+
 /// An account's first connected agent: the month's bonus hours land now
 /// (not at sign-up, so a throwaway account with no agent earns nothing).
 fn first_agent_bonus(app: &App, caller: &Caller) {
