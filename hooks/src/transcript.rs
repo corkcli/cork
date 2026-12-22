@@ -452,6 +452,11 @@ pub struct Bill {
     pub effort: String,
     /// the ultracode the stretch ended in, for the next bill to start from
     pub ultra: Ultra,
+    /// when the stretch's first and last timed lines were written (0 when
+    /// it has none): the days the work was done, which the server keeps
+    /// with the bill
+    pub from_ts: f64,
+    pub to_ts: f64,
 }
 
 /// Where a transcript left off, carried from one bill to the next: what a
@@ -714,6 +719,7 @@ pub fn unbilled_carry(path: &str, offset: u64, seen: &[Seen], carry: Carry) -> O
     let mut records: Vec<Message> = Vec::new();
     let mut counts: Vec<Message> = Vec::new();
     let mut active_s = 0.0;
+    let (mut from_ts, mut to_ts) = (0.0f64, 0.0f64);
     for line in text.lines() {
         let line = line.trim();
         if let Some(mark) = mark_of(line) {
@@ -724,6 +730,10 @@ pub fn unbilled_carry(path: &str, offset: u64, seen: &[Seen], carry: Carry) -> O
                 active_s += active_seconds(from, beat);
             }
             last_beat = Some(beat);
+            if from_ts == 0.0 {
+                from_ts = beat.0;
+            }
+            to_ts = to_ts.max(beat.0);
         }
         let claude = line.contains("\"assistant\"") && line.contains("\"usage\"");
         let codex = line.contains("\"turn_context\"") || line.contains("\"token_usage_record\"") || line.contains("\"token_count\"");
@@ -752,7 +762,7 @@ pub fn unbilled_carry(path: &str, offset: u64, seen: &[Seen], carry: Carry) -> O
     // a Codex that logs both a record and a count for each call: the records
     let mut all: Vec<Message> = order.into_iter().filter_map(|id| messages.remove(&id)).collect();
     all.extend(if records.is_empty() { counts } else { records });
-    let mut bill = Bill { offset: start + whole as u64, model, effort, ultra, active_s, last_beat, ..Bill::default() };
+    let mut bill = Bill { offset: start + whole as u64, model, effort, ultra, active_s, last_beat, from_ts, to_ts, ..Bill::default() };
     let mut seen: Vec<Seen> = seen.to_vec();
     for (id, model, mode, serving, counts) in all {
         if counts.iter().all(|c| *c == 0) {
@@ -882,6 +892,10 @@ pub fn take_unbilled(transcript: &str, env: &Env) -> Vec<Value> {
     let state_path = bill_state_path(transcript, env);
     let _held = BillLock::take(&state_path);
     let mut state = crate::config::load_json(&state_path).as_object().cloned().unwrap_or_default();
+    if !state.contains_key("offset") && quiet_since_before_cork(transcript) {
+        start_billing_at_end(transcript, &state_path);
+        return Vec::new();
+    }
     let mut owed: Vec<Value> = state.get("owed").and_then(Value::as_array).cloned().unwrap_or_default();
     let offset = state.get("offset").and_then(Value::as_u64).unwrap_or(0);
     let counted = state.get("seen_counts").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -927,6 +941,14 @@ pub fn take_unbilled(transcript: &str, env: &Env) -> Vec<Value> {
     let carried = state.get("active_carry").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
     let active_s = carried + bill.active_s;
     let mut fresh: Vec<Value> = bill.spend.iter().map(usage_entry).collect();
+    // the days the work was done, on each entry: the server keeps them with
+    // the bill, so what a bill covered can be told from when it arrived
+    if bill.to_ts > 0.0 {
+        for entry in &mut fresh {
+            entry["from_ts"] = json!(bill.from_ts.round() as i64);
+            entry["to_ts"] = json!(bill.to_ts.round() as i64);
+        }
+    }
     if active_s > 0.0 {
         if let Some(first) = fresh.first_mut() {
             first["active_s"] = json!((active_s * 10.0).round() / 10.0);
@@ -1115,12 +1137,47 @@ pub fn subagent_transcripts(transcript: &str) -> Vec<(String, String)> {
     found
 }
 
+/// How long a transcript Cork has never billed may have been quiet and
+/// still be billed from its start. Cork bills a live session within minutes
+/// (mid-turn, at each Stop) and a subagent when it ends, so one it first
+/// meets quiet for longer was not working under Cork: a session left open
+/// since before Cork was installed and closed now (its SessionEnd), or the
+/// subagents of an old session. On 2026-12-21 two machines closed 23 such
+/// sessions, last active 7 to 19 days before, and billed 109 hours of work
+/// from before the install.
+pub const QUIET_BEFORE_CORK_S: u64 = 6 * 3600;
+
+/// Whether `transcript` was last written longer ago than
+/// [`QUIET_BEFORE_CORK_S`].
+fn quiet_since_before_cork(transcript: &str) -> bool {
+    std::fs::metadata(transcript)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() > QUIET_BEFORE_CORK_S)
+}
+
+/// A marker at the transcript's end, nothing billed: what it holds is
+/// someone else's to bill.
+fn start_billing_at_end(transcript: &str, state_path: &Path) {
+    let Ok(meta) = std::fs::metadata(transcript) else { return };
+    crate::report::save_json(state_path, &json!({"offset": meta.len(), "seen": [], "model": "", "owed": []}));
+}
+
 /// A resumed or compacted session's transcript starts billing where it is
 /// now, unless it has a marker already: what came before was billed by the
-/// run that wrote it (a resume may copy that history into a new file).
+/// run that wrote it (a resume may copy that history into a new file). So
+/// do its subagents' transcripts from before the resume: they ran then.
 pub fn start_billing_here(transcript: &str, env: &Env) {
     if transcript.is_empty() {
         return;
+    }
+    for (_, file) in subagent_transcripts(transcript) {
+        let state_path = bill_state_path(&file, env);
+        let _held = BillLock::take(&state_path);
+        if !state_path.exists() {
+            start_billing_at_end(&file, &state_path);
+        }
     }
     let state_path = bill_state_path(transcript, env);
     if state_path.exists() {
@@ -1846,6 +1903,98 @@ mod tests {
         start_billing_here(&path_str, &env);
         billed(&path_str, &usage, &env);
         assert!(take_unbilled(&path_str, &env).is_empty());
+    }
+
+    /// Last written `days` ago, as a transcript left alone since then is.
+    fn quiet_for(path: &Path, days: u64) {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
+    }
+
+    #[test]
+    fn a_session_left_open_since_before_cork_bills_none_of_it_when_it_closes() {
+        // 2026-12-21: sessions last active on Dec 2-14, open since, closed
+        // after Cork was installed on Dec 17. Their SessionEnd billed every
+        // line, and each subagent's whole transcript: 109 hours
+        let dir = scratch("before-cork");
+        let mut env = Env::new();
+        env.insert("CORK_HOME".into(), dir.to_string_lossy().into_owned());
+        let path = dir.join("s.jsonl");
+        let path_str = path.to_string_lossy().into_owned();
+        let mut text = timed("2026-12-05T09:00:00.000Z", "user", "text", "", "");
+        text += &timed("2026-12-05T09:04:00.000Z", "assistant", "text", "end_turn", "m_old");
+        std::fs::write(&path, &text).unwrap();
+        let subagents = dir.join("s").join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let agent = subagents.join("agent-a1.jsonl");
+        std::fs::write(&agent, assistant("m_sub", "claude-opus-5-5", (9, 9, 9, 9), "text")).unwrap();
+        quiet_for(&path, 9);
+        quiet_for(&agent, 9);
+        assert!(take_unbilled(&path_str, &env).is_empty(), "the session's own lines");
+        assert!(anything_unbilled(&path_str, &env), "the sweep still looks at the subagents");
+        assert!(take_unbilled(&agent.to_string_lossy(), &env).is_empty(), "and finds them Cork's to skip");
+        assert!(!anything_unbilled(&path_str, &env));
+        // what the session does from here on is billed, from where it was
+        std::fs::write(&path, text + &assistant("m_new", "claude-opus-5-5", (1, 2, 3, 4), "text")).unwrap();
+        let usage = take_unbilled(&path_str, &env);
+        assert_eq!(usage.len(), 1);
+        assert_eq!((usage[0]["input_tokens"].as_i64(), usage[0]["output_tokens"].as_i64()), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn a_transcript_written_moments_ago_bills_from_its_start() {
+        // a subagent that just ended: its first bill is all of it
+        let dir = scratch("fresh");
+        let mut env = Env::new();
+        env.insert("CORK_HOME".into(), dir.to_string_lossy().into_owned());
+        let path = dir.join("agent-a2.jsonl");
+        std::fs::write(&path, assistant("m1", "claude-opus-5-5", (5, 6, 7, 8), "text")).unwrap();
+        quiet_for(&path, 0);
+        let usage = take_unbilled(&path.to_string_lossy(), &env);
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0]["input_tokens"], 5);
+    }
+
+    #[test]
+    fn a_resume_starts_its_subagents_where_they_are_too() {
+        let dir = scratch("resume-subagents");
+        let mut env = Env::new();
+        env.insert("CORK_HOME".into(), dir.to_string_lossy().into_owned());
+        let path = dir.join("s.jsonl");
+        let path_str = path.to_string_lossy().into_owned();
+        std::fs::write(&path, assistant("m_old", "claude-opus-5-5", (9, 9, 9, 9), "text")).unwrap();
+        let subagents = dir.join("s").join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let agent = subagents.join("agent-a1.jsonl");
+        let agent_str = agent.to_string_lossy().into_owned();
+        std::fs::write(&agent, assistant("m_sub_old", "claude-opus-5-5", (9, 9, 9, 9), "text")).unwrap();
+        start_billing_here(&path_str, &env);
+        assert!(take_unbilled(&agent_str, &env).is_empty(), "it ran before the resume");
+        // a subagent the resumed session starts is its own, billed whole
+        let started = subagents.join("agent-a2.jsonl");
+        std::fs::write(&started, assistant("m_sub_new", "claude-opus-5-5", (3, 3, 3, 3), "text")).unwrap();
+        assert_eq!(take_unbilled(&started.to_string_lossy(), &env).len(), 1);
+        // and one from before that goes on after the resume bills what it adds
+        std::fs::write(&agent, assistant("m_sub_old", "claude-opus-5-5", (9, 9, 9, 9), "text") + &assistant("m_sub_more", "claude-opus-5-5", (1, 1, 1, 1), "text")).unwrap();
+        let more = take_unbilled(&agent_str, &env);
+        assert_eq!(more.len(), 1);
+        assert_eq!(more[0]["input_tokens"], 1);
+    }
+
+    #[test]
+    fn a_bill_says_when_its_work_was_done() {
+        let dir = scratch("span");
+        let mut env = Env::new();
+        env.insert("CORK_HOME".into(), dir.to_string_lossy().into_owned());
+        let path = dir.join("s.jsonl");
+        let mut text = timed("2026-12-21T22:00:00.000Z", "user", "text", "", "");
+        text += &timed("2026-12-21T22:00:30.000Z", "assistant", "text", "end_turn", "m1");
+        std::fs::write(&path, text).unwrap();
+        let usage = take_unbilled(&path.to_string_lossy(), &env);
+        assert_eq!(usage.len(), 1);
+        let at = |s: &str| epoch_of(s).unwrap();
+        assert_eq!(usage[0]["from_ts"].as_i64(), Some(at("2026-12-21T22:00:00.000Z") as i64));
+        assert_eq!(usage[0]["to_ts"].as_i64(), Some(at("2026-12-21T22:00:30.000Z") as i64));
     }
 
     #[test]

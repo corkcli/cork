@@ -756,6 +756,21 @@ mod tests {
     }
 
     #[test]
+    fn a_bill_keeps_when_its_work_was_done() {
+        // the hooks (v128+) say when the lines a bill counts were written:
+        // its arrival alone does not tell yesterday's work from last month's
+        let store = Store::open(std::path::Path::new(":memory:")).expect("store");
+        let scope = "w:github.com/acme/a";
+        let stamp = now();
+        let entries = [json!({"turn_id": "bill:span", "model": "claude-opus-5-5", "input_tokens": 1, "output_tokens": 2,
+                              "messages": 1, "active_s": 30.0, "from_ts": 1_797_890_400, "to_ts": 1_797_890_430})];
+        crate::report::bill_usage(&store, scope, "u1", "s1", "hook", "", &entries, stamp);
+        let rows = store.ledger_since_kinds(scope, 0.0, &["turn_usage"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].payload["from_ts"].as_i64(), rows[0].payload["to_ts"].as_i64()), (Some(1_797_890_400), Some(1_797_890_430)));
+    }
+
+    #[test]
     fn a_bill_keeps_the_effort_its_model_ran_at_and_costs_split_the_model_by_it() {
         let store = Store::open(std::path::Path::new(":memory:")).expect("store");
         let scope = "w:github.com/acme/a";
