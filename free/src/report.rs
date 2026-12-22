@@ -160,8 +160,9 @@ pub fn bill_usage(
         // and the effort that model ran at: costs split a model by it
         crate::presence::Effort::of(entry).tag(&mut row);
         // hooks v79+: the 1-hour share of the cache writes and the long-
-        // context bucket, which price differently (pricing.rs)
-        for field in ["messages", "context", "cache_creation_1h_tokens", "prompt_over"] {
+        // context bucket, which price differently (pricing.rs); v128+: when
+        // the work it bills was done, which its arrival does not say
+        for field in ["messages", "context", "cache_creation_1h_tokens", "prompt_over", "from_ts", "to_ts"] {
             let value = count(field);
             if value != 0 {
                 row.insert(field.into(), json!(value));
