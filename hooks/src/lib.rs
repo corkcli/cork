@@ -239,7 +239,7 @@ pub fn run(args: Vec<String>) -> ! {
         "ping" => pings::ping_command(&args, &env),
         "mcp" => mcpbridge::run(&env),
         "audit" => audit::command(&args[1..]),
-        "agents-md" => machine::agents_md(&env),
+        "agents-md" => machine::agents_md(&args[1..], &env),
         "status" if args.iter().any(|a| a == "--mine") => journal::status_command(&args[1..], &env),
         "status" => machine::status(&env),
         "commit" => journal::commit_command(&args[1..], &env),
