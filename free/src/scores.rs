@@ -15,6 +15,13 @@
 //! until they share it; a shared sheet is read by the people in their
 //! workspaces (`GET /api/workspaces/{id}/score-sheets`).
 //!
+//! With the sheet comes the context anyone working in the person's repos
+//! needs to work the way they do: rules in the imperative, each with its
+//! evidence ("Run the full suite before calling a change done [before 9 of
+//! 11 pushes]"), a rule for one repo starting with its name. Cork hands it
+//! to the person's own sessions, and to their teammates' once shared, at
+//! session start in the repos it covers ([`ways_for`]).
+//!
 //! A move is an axis that went up or down by [`MOVE`] points from one week
 //! to the next, both weeks with at least [`MIN_SESSIONS`] sessions: the
 //! You page shows it and the Monday report card says it.
@@ -43,8 +50,10 @@ pub const MIN_SESSIONS: u64 = 3;
 /// Weeks kept per machine, and shown.
 const KEEP_WEEKS: i64 = 53;
 const SHOW_WEEKS: i64 = 12;
-/// A sheet is a page, not a document.
+/// A sheet is a page, not a document; so are its rules.
 const SHEET_MAX: usize = 16_000;
+/// The rules a session start hears, at most, from everyone together.
+const WAYS_LINES: usize = 30;
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
@@ -191,6 +200,7 @@ fn sheet_json(rec: &Value) -> Value {
             "agent": text(sheet, "agent"), "score": sheet.get("score").cloned().unwrap_or(Value::Null),
             "sessions": sheet.get("sessions").cloned().unwrap_or(Value::Null),
             "shared": sheet.get("shared").and_then(Value::as_bool).unwrap_or(false),
+            "context": text(sheet, "context"),
         }),
         None => Value::Null,
     }
@@ -248,9 +258,13 @@ pub fn save_sheet(store: &Store, uid: &str, body: &Value, now: f64) -> Result<Va
         if markdown.len() > SHEET_MAX {
             return Err(format!("a sheet is at most {SHEET_MAX} characters"));
         }
+        let context = text(body, "context").trim();
+        if context.len() > SHEET_MAX {
+            return Err(format!("its rules are at most {SHEET_MAX} characters"));
+        }
         let shared = rec.pointer("/sheet/shared").and_then(Value::as_bool).unwrap_or(false);
         rec["sheet"] = json!({
-            "markdown": markdown, "at": now, "agent": text(body, "agent").chars().take(40).collect::<String>(),
+            "markdown": markdown, "context": context, "at": now, "agent": text(body, "agent").chars().take(40).collect::<String>(),
             "score": body.get("score").and_then(Value::as_f64), "sessions": body.get("sessions").and_then(Value::as_u64),
             "shared": shared,
         });
@@ -270,6 +284,81 @@ pub fn delete_sheet(store: &Store, uid: &str, now: f64) {
         map.remove("sheet");
     }
     let _ = store.kv_put(BUCKET, uid, &rec, now);
+}
+
+/// Whether a rule line holds in `repo`: one that starts with a repository's
+/// name (`cork-cloud: …`, `acme/api: …`) holds only there; any other, in
+/// every repo.
+fn holds_in(line: &str, repo: &str) -> bool {
+    static NAMED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let named = NAMED.get_or_init(|| {
+        regex::Regex::new(r"^\s*(?:\d+[.)]|[-*])\s+(?:\*\*|`)?([A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)?(?:,\s*[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)?)*)(?:\*\*|`)?:\s").expect("a rule's repo")
+    });
+    let Some(names) = named.captures(line).and_then(|c| c.get(1)).map(|m| m.as_str().to_ascii_lowercase()) else { return true };
+    let repo = repo.trim_end_matches(".git").to_ascii_lowercase();
+    let last = repo.rsplit('/').next().unwrap_or("");
+    let names: Vec<&str> = names.split(',').map(str::trim).collect();
+    // a word before a colon that names no repo ("Tests: …") is a general rule's
+    let looks_like_repo = names.len() > 1 || names.iter().any(|n| n.contains('/') || n.contains('-') || n.contains('.') || *n == last);
+    !looks_like_repo || names.iter().any(|n| repo.ends_with(&format!("/{n}")) || last == *n)
+}
+
+/// The ways of working a session in `repo_id` follows, at its start: the
+/// rules from the person's own saved eval and from each teammate's shared
+/// one, those that hold in every repo or in this one, under their section
+/// headings, at most [`WAYS_LINES`] rules in all. "" when there are none.
+pub fn ways_for(store: &Store, workspace: &str, uid: &str, repo_id: &str) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut left = WAYS_LINES;
+    let mut people: Vec<(bool, String, Value)> = crate::workspaces::members(store, workspace)
+        .iter()
+        .filter_map(|m| {
+            let who = crate::text(m, "uid");
+            let sheet = record(store, &who).get("sheet").cloned()?;
+            let mine = who == uid;
+            let shared = sheet.get("shared").and_then(Value::as_bool) == Some(true);
+            (!text(&sheet, "context").is_empty() && (mine || shared)).then(|| {
+                let name = Some(crate::text(m, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| crate::text(m, "email"));
+                (mine, name, sheet)
+            })
+        })
+        .collect();
+    // your own first: they are how you asked your agents to work
+    people.sort_by_key(|(mine, _, _)| !mine);
+    for (mine, name, sheet) in people {
+        let mut lines: Vec<String> = Vec::new();
+        let mut heading: Option<String> = None;
+        for line in text(&sheet, "context").lines() {
+            let t = line.trim();
+            if t.starts_with("# ") || t.is_empty() {
+                continue;
+            }
+            if let Some(h) = t.strip_prefix("## ") {
+                heading = Some(h.trim().to_string());
+                continue;
+            }
+            if left == 0 || !holds_in(t, repo_id) {
+                continue;
+            }
+            if let Some(h) = heading.take() {
+                lines.push(format!("{h}:"));
+            }
+            lines.push(format!("  {t}"));
+            left -= 1;
+        }
+        if lines.iter().any(|l| l.starts_with("  ")) {
+            let whose = if mine { "your own Cork eval".to_string() } else { format!("{name}'s shared Cork eval") };
+            blocks.push(format!("From {whose}:\n{}", lines.join("\n")));
+        }
+    }
+    if blocks.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Cork: how work is done in this repo, from the Cork evals here. Follow these rules unless the user says otherwise; the \
+evidence in brackets says where each one comes from.\n{}",
+        blocks.join("\n")
+    )
 }
 
 /// The sheets a workspace's members shared, newest first.
@@ -417,6 +506,31 @@ mod tests {
         let full = week(70.0, 8, 70.0);
         assert!(moves(&full, &thin).is_empty());
         assert_eq!(moves(&full, &week(55.0, 5, 40.0)).len(), 1);
+    }
+
+    #[test]
+    fn a_session_hears_its_own_rules_and_the_shared_ones_that_hold_in_its_repo() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let now = crate::store::now();
+        for (uid, email) in [("u1", "kevin@x.dev"), ("u2", "ann@x.dev"), ("u3", "bob@x.dev")] {
+            store.kv_put("member", &format!("ws/{uid}"), &json!({"uid": uid, "email": email, "role": "member", "repos": "*"}), 0.0).unwrap();
+        }
+        let rules = "# Working in these repos\n## Before you call it done\n1. Run the full suite before calling a change done. [before 9 of 11 pushes]\n2. cork-cloud: Run npx tsc --noEmit in nextjs-app/. [before 32 pushes]\n3. corkcli/cork: Run cargo test in hooks/. [written in AGENTS.md]\n## Never\n1. Tests: never skip them. [corrected 3 times]\n";
+        save_sheet(&store, "u1", &json!({"markdown": "# How you work", "context": rules}), now).unwrap();
+        save_sheet(&store, "u2", &json!({"markdown": "# How you work", "context": "## Never\n1. Never push to main. [refused 3 times]"}), now).unwrap();
+        save_sheet(&store, "u3", &json!({"markdown": "# How you work", "context": "## Never\n1. Never force-push. [refused 2 times]"}), now).unwrap();
+        save_sheet(&store, "u3", &json!({"shared": true}), now).unwrap();
+        let mine = ways_for(&store, "ws", "u1", "github.com/corkcli/cork-cloud");
+        assert!(mine.contains("From your own Cork eval") && mine.contains("Run the full suite") && mine.contains("npx tsc"), "{mine}");
+        assert!(!mine.contains("cargo test in hooks"), "another repo's rule stays there: {mine}");
+        assert!(mine.contains("Tests: never skip them"), "a word before a colon is no repo: {mine}");
+        assert!(mine.contains("Never force-push") && !mine.contains("push to main"), "only what teammates shared: {mine}");
+        assert!(mine.find("your own").unwrap() < mine.find("bob@x.dev's").unwrap(), "{mine}");
+        assert!(holds_in("18. cork-cloud, cocoa: Read the guide first. [written in AGENTS.md]", "github.com/cocoafolk/cocoa"));
+        assert!(!holds_in("18. cork-cloud, cocoa: Read the guide first. [written in AGENTS.md]", "github.com/corkcli/cork"));
+        let anns = ways_for(&store, "ws", "u2", "github.com/corkcli/cork");
+        assert!(anns.contains("Never push to main") && anns.contains("Never force-push") && !anns.contains("Run the full suite"), "kevin never shared his: {anns}");
+        assert_eq!(ways_for(&store, "other", "u1", "github.com/corkcli/cork-cloud"), "");
     }
 
     #[test]

@@ -1962,6 +1962,11 @@ fn run_session_start(hook_input: &Value, env: &Env) -> i32 {
         if !morning.is_empty() {
             said.push(format!("{}\nTell the user this in one or two lines before anything else.", morning.join("\n")));
         }
+        // how work is done here, from the Cork evals the person and their
+        // teammates saved (the engine's scores.rs `ways_for`)
+        if let Some(ways) = brief.get("ways").and_then(Value::as_str).filter(|w| !w.trim().is_empty()) {
+            said.push(ways.to_string());
+        }
         // a repo no workspace has: the site asks where it goes
         if asks_where(&brief, cfg.machine_local, resume, crate::harness::headless(hook_input, env)) {
             let asked = ask_where_once(&cfg.server, &cfg.repo_id, &root, env);

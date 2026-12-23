@@ -9,7 +9,7 @@ Cork evals how a person works with coding agents (steering, execution, engineeri
 
 ## Write the sheet
 
-Run this in a shell, with a 5-minute timeout (it takes about a minute):
+Run this in a shell, with a 10-minute timeout (it takes a few minutes):
 
 ```sh
 "${CLAUDE_PLUGIN_ROOT}/bin/cork" eval --write

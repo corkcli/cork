@@ -1341,13 +1341,14 @@ fn task_path(session: &str, env: &Env) -> PathBuf {
 /// sentence that is not about who the agent is ("You are session B ...").
 /// "" for a prompt that names no task: a slash command, "still?", "yes".
 /// What a harness writes into the person's turn that the person did not
-/// type: commands, hook output, reminders, a background task's notice.
+/// type: commands, hook output, reminders, a background task's notice, a
+/// teammate's message delivered to the session, the summary a compacted
+/// session starts again from, a skill's text: anything that opens with a
+/// tag (`<teammate-message …>`) except what the person pasted.
 pub fn not_typed(prompt: &str) -> bool {
     let p = prompt.trim_start();
-    p.is_empty()
-        || ["<command-", "<local-command", "<system-reminder", "<task-notification", "<environment_context", "<user_instructions", "Caveat:", "<bash-"]
-            .iter()
-            .any(|tag| p.starts_with(tag))
+    let tagged = p.strip_prefix('<').and_then(|rest| rest.chars().next()).is_some_and(|c| c.is_ascii_lowercase()) && !p.starts_with("<pasted");
+    p.is_empty() || tagged || ["Caveat:", "[SYSTEM NOTIFICATION", "Another Claude session sent a message", "This session is being continued from a previous conversation", "Base directory for this skill"].iter().any(|tag| p.starts_with(tag))
 }
 
 pub fn task_of(prompt: &str) -> String {

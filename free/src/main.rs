@@ -1974,6 +1974,15 @@ async fn brief_answer(app: Arc<App>, headers: HeaderMap, body: Value, asker: &mu
         if !lines.is_empty() {
             answer["morning"] = json!(lines);
         }
+        // how work is done here: the rules from the person's own Cork eval
+        // and their teammates' shared ones (scores.rs)
+        #[cfg(feature = "cloud")]
+        {
+            let ways = crate::scores::ways_for(&app.store, &caller.workspace, &caller.uid, &caller.repo_id);
+            if !ways.is_empty() {
+                answer["ways"] = json!(ways);
+            }
+        }
     }
     if !by_meaning.is_empty() {
         answer["meant"] = json!(by_meaning);

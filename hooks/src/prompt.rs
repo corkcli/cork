@@ -905,7 +905,7 @@ only fills what Cork cannot see, and say so.",
             )
         };
         let line = format!(
-            "Cork: when the user means their own work with AI agents (not Cork's code), run `{}` with a 5-minute timeout: their own agent reads their eval numbers and their sessions on this machine and writes one page (how they work, what works, where sessions slip, three things to try), which the command prints. Show it to them as it is. {keep} For the numbers alone, `{}`.",
+            "Cork: when the user means their own work with AI agents (not Cork's code), run `{}` with a 10-minute timeout: their own agent reads their eval numbers and their sessions on this machine and writes one page (how they work, what works, where sessions slip, three things to try), which the command prints. Show it to them as it is. {keep} For the numbers alone, `{}`.",
             cork("eval --write"), cork("eval")
         );
         said = if said.is_empty() { line } else { format!("{said}\n{line}") };

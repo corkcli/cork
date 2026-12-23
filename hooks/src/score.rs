@@ -65,7 +65,7 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 }
 
 /// A command that runs a test suite.
-fn is_test_command(command: &str) -> bool {
+pub(crate) fn is_test_command(command: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
     re(&R, r"(?i)\b(cargo (test|nextest)|(npm|pnpm|yarn|bun)( run)? test|pytest|python3? -m (pytest|unittest)|go test|jest|vitest|mix test|rspec|phpunit|dotnet test|gradle\w* test|mvn test|make test|deno test|swift test|node --test|tox)\b")
         .is_match(command)
@@ -91,37 +91,56 @@ fn is_thanks(prompt: &str) -> bool {
 
 
 #[derive(Default, Clone, Debug)]
-struct Prompt {
-    ts: f64,
-    words: usize,
-    redirect: bool,
-    thanks: bool,
+pub(crate) struct Prompt {
+    pub(crate) ts: f64,
+    pub(crate) words: usize,
+    pub(crate) redirect: bool,
+    pub(crate) thanks: bool,
     /// its first words, for the sheet's writer (never sent to Cork)
-    text: String,
+    pub(crate) text: String,
+}
+
+/// The person turning the agent around or stopping it, and what the agent
+/// had just done: what they want done differently (ways.rs).
+#[derive(Default, Clone, Debug, PartialEq)]
+pub(crate) struct Correction {
+    pub(crate) ts: f64,
+    /// "ran `git push`", "Edit /repo/billing.py", "replied"
+    pub(crate) after: String,
+    /// the file the agent's last action touched, when it touched one
+    pub(crate) path: String,
+    /// what they said ("" for a bare interruption)
+    pub(crate) said: String,
+    pub(crate) interrupt: bool,
 }
 
 /// One agent session, as its transcript tells it.
 #[derive(Default, Clone, Debug)]
-struct Session {
-    harness: &'static str,
-    cwd: String,
-    sub: bool,
-    start: f64,
-    end: f64,
-    active: f64,
-    models: BTreeMap<String, u64>,
-    prompts: Vec<Prompt>,
-    interrupts: u64,
-    plan: bool,
-    todos: bool,
-    tool_calls: u64,
-    tool_errors: u64,
-    edits: u64,
-    edited: BTreeSet<String>,
-    last_edit: f64,
+pub(crate) struct Session {
+    pub(crate) harness: &'static str,
+    pub(crate) cwd: String,
+    pub(crate) sub: bool,
+    pub(crate) start: f64,
+    pub(crate) end: f64,
+    pub(crate) active: f64,
+    pub(crate) models: BTreeMap<String, u64>,
+    pub(crate) prompts: Vec<Prompt>,
+    pub(crate) interrupts: u64,
+    pub(crate) plan: bool,
+    pub(crate) todos: bool,
+    pub(crate) tool_calls: u64,
+    pub(crate) tool_errors: u64,
+    pub(crate) edits: u64,
+    pub(crate) edited: BTreeSet<String>,
+    pub(crate) last_edit: f64,
     /// (when, passed)
-    tests: Vec<(f64, bool)>,
-    prs: BTreeSet<String>,
+    pub(crate) tests: Vec<(f64, bool)>,
+    pub(crate) prs: BTreeSet<String>,
+    pub(crate) corrections: Vec<Correction>,
+    /// tool calls the person refused at the permission prompt: (action, path)
+    pub(crate) refused: Vec<(String, String)>,
+    /// the shell commands the agent ran, in order: (when, command)
+    pub(crate) commands: Vec<(f64, String)>,
 }
 
 impl Session {
@@ -146,6 +165,61 @@ impl Session {
 /// How much of a prompt the sheet's writer sees.
 const PROMPT_CHARS: usize = 400;
 
+/// The part of a shell command that says what it runs: before a heredoc's
+/// body, without quoted text (a commit message that says "cargo test" runs
+/// no tests).
+pub(crate) fn command_head(command: &str) -> String {
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    let head = command.split("<<").next().unwrap_or(command);
+    re(&QUOTED, r#""[^"]*"|'[^']*'"#).replace_all(head, "\"\"").to_string()
+}
+
+/// A shell command in a few words, as a habit reads: `cd hooks && cargo
+/// test --release 2>&1 | tail` is "cargo test --release (in hooks)".
+/// Assignments (`TOKEN=…`), quoted text and what a pipe does with the
+/// output are left out, so a command's secrets and data never come along.
+pub(crate) fn command_shape(command: &str) -> String {
+    let first = command.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let mut place = String::new();
+    let mut rest = first;
+    // `cd X && …`: where it ran
+    if let Some(after_cd) = rest.strip_prefix("cd ") {
+        if let Some((dir, tail)) = after_cd.split_once("&&") {
+            let dir = dir.trim().trim_matches(['"', '\'']).trim_end_matches('/');
+            place = dir.rsplit('/').next().unwrap_or("").to_string();
+            rest = tail.trim();
+        }
+    }
+    let rest = rest.split(['|', ';']).next().unwrap_or("").split("&&").next().unwrap_or("").trim();
+    let mut words: Vec<String> = Vec::new();
+    for (i, w) in rest.split_whitespace().skip_while(|w| w.contains('=') && !w.starts_with('-')).enumerate() {
+        // the program: its name, quoted or by path (`"$HOME/.cork/bin/cork"` is cork)
+        let w = if i == 0 { w.trim_matches(['"', '\'']).rsplit('/').next().unwrap_or(w).to_string() } else { w.to_string() };
+        if i > 0 && (w.starts_with(['"', '\'', '>', '<', '$', '`']) || w.starts_with("2>")) || words.len() == 6 {
+            break;
+        }
+        if w.contains('=') && !w.starts_with('-') {
+            continue;
+        }
+        words.push(if w.chars().count() > 40 { "…".to_string() } else { w });
+    }
+    let mut shape: String = words.join(" ");
+    if !place.is_empty() && place != "." && !place.is_empty() {
+        shape = format!("{shape} (in {place})");
+    }
+    shape
+}
+
+/// What a tool call did, in a few words, and the file it touched.
+fn action_of(name: &str, input: &Value) -> (String, String) {
+    let path = ["file_path", "notebook_path", "path"].iter().map(|k| text(input, k)).find(|p| !p.is_empty()).unwrap_or_default();
+    match name {
+        "Bash" => (format!("ran `{}`", command_shape(&text(input, "command"))), String::new()),
+        _ if !path.is_empty() => (format!("{name} {path}"), path),
+        _ => (name.to_string(), String::new()),
+    }
+}
+
 fn prompt_of(text: &str, ts: f64, first: bool) -> Prompt {
     Prompt {
         ts,
@@ -163,6 +237,10 @@ fn read_claude(path: &Path) -> Option<Session> {
     let mut s = Session { harness: "Claude Code", sub: path.components().any(|c| c.as_os_str() == "subagents"), ..Default::default() };
     let mut last_beat: Option<(f64, Beat)> = None;
     let mut test_ids: HashMap<String, f64> = HashMap::new();
+    // what the agent did last, and each tool call by id: what a correction
+    // or a refusal was about
+    let mut last_action: (String, String) = (String::new(), String::new());
+    let mut actions: HashMap<String, (String, String)> = HashMap::new();
     for line in body.lines() {
         if let Some(beat) = beat_of(line) {
             if let Some(prev) = last_beat {
@@ -170,8 +248,20 @@ fn read_claude(path: &Path) -> Option<Session> {
             }
             last_beat = Some(beat);
         }
-        // a tool's result can be megabytes: parse it only when it is a test run's
+        // a tool's result can be megabytes: parse it only when it is a test
+        // run's, or the person refused the call
         let tool_result = line.contains("\"tool_result\"");
+        let refused = tool_result && line.contains("doesn't want to proceed with this tool use");
+        if refused {
+            if let Some(id) = serde_json::from_str::<Value>(line).ok().and_then(|e| {
+                e.pointer("/message/content").and_then(Value::as_array).and_then(|b| b.iter().find_map(|b| b.get("tool_use_id").and_then(Value::as_str).map(str::to_string)))
+            }) {
+                if let Some(action) = actions.get(&id) {
+                    s.refused.push(action.clone());
+                }
+            }
+            continue;
+        }
         if tool_result && !test_ids.keys().any(|id| line.contains(id.as_str())) {
             if line.contains("\"is_error\":true") {
                 s.tool_errors += 1;
@@ -201,13 +291,22 @@ fn read_claude(path: &Path) -> Option<Session> {
                 if !model.is_empty() && !model.starts_with('<') {
                     *s.models.entry(model).or_default() += 1;
                 }
-                for block in message.get("content").and_then(Value::as_array).into_iter().flatten() {
+                let blocks: Vec<Value> = message.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+                if blocks.iter().any(|b| text(b, "type") == "text") && !blocks.iter().any(|b| text(b, "type") == "tool_use") {
+                    last_action = ("replied".to_string(), String::new());
+                }
+                for block in &blocks {
                     if text(block, "type") != "tool_use" {
                         continue;
                     }
                     s.tool_calls += 1;
                     let name = text(block, "name");
                     let input = block.get("input").cloned().unwrap_or(Value::Null);
+                    last_action = action_of(&name, &input);
+                    actions.insert(text(block, "id"), last_action.clone());
+                    if name == "Bash" {
+                        s.commands.push((ts, text(&input, "command")));
+                    }
                     match name.as_str() {
                         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
                             s.edits += 1;
@@ -219,7 +318,7 @@ fn read_claude(path: &Path) -> Option<Session> {
                         }
                         "TodoWrite" | "TaskCreate" | "TaskUpdate" => s.todos = true,
                         "ExitPlanMode" => s.plan = true,
-                        "Bash" if is_test_command(&text(&input, "command")) => {
+                        "Bash" if is_test_command(&command_head(&text(&input, "command"))) => {
                             test_ids.insert(text(block, "id"), ts);
                         }
                         _ => {}
@@ -262,9 +361,20 @@ fn read_claude(path: &Path) -> Option<Session> {
                 }
                 if said.trim_start().starts_with("[Request interrupted") {
                     s.interrupts += 1;
+                    s.corrections.push(Correction { ts, after: last_action.0.clone(), path: last_action.1.clone(), said: String::new(), interrupt: true });
                 } else if !not_typed(&said) {
                     let first = s.prompts.is_empty();
-                    s.prompts.push(prompt_of(&said, ts, first));
+                    let prompt = prompt_of(&said, ts, first);
+                    // a turnaround, or what they said right after stopping it
+                    let stopped = s.corrections.last().is_some_and(|c| c.interrupt && c.said.is_empty() && c.ts >= ts - 600.0);
+                    if prompt.redirect || stopped {
+                        let said: String = prompt.text.chars().take(300).collect();
+                        match s.corrections.last_mut().filter(|_| stopped) {
+                            Some(c) => c.said = said,
+                            None => s.corrections.push(Correction { ts, after: last_action.0.clone(), path: last_action.1.clone(), said, interrupt: false }),
+                        }
+                    }
+                    s.prompts.push(prompt);
                 }
             }
             _ => {}
@@ -280,6 +390,7 @@ fn read_codex(path: &Path) -> Option<Session> {
     let mut last_beat: Option<(f64, Beat)> = None;
     let mut model = String::new();
     let mut test_calls: HashMap<String, f64> = HashMap::new();
+    let mut last_action: (String, String) = (String::new(), String::new());
     for line in body.lines() {
         if let Some(beat) = beat_of(line) {
             if let Some(prev) = last_beat {
@@ -308,11 +419,23 @@ fn read_codex(path: &Path) -> Option<Session> {
                             .map(|b| text(b, "text")).collect::<Vec<_>>().join(" ");
                         if !not_typed(&said) {
                             let first = s.prompts.is_empty();
-                            s.prompts.push(prompt_of(&said, ts, first));
+                            let prompt = prompt_of(&said, ts, first);
+                            let stopped = s.corrections.last().is_some_and(|c| c.interrupt && c.said.is_empty() && c.ts >= ts - 600.0);
+                            if prompt.redirect || stopped {
+                                let said: String = prompt.text.chars().take(300).collect();
+                                match s.corrections.last_mut().filter(|_| stopped) {
+                                    Some(c) => c.said = said,
+                                    None => s.corrections.push(Correction { ts, after: last_action.0.clone(), path: last_action.1.clone(), said, interrupt: false }),
+                                }
+                            }
+                            s.prompts.push(prompt);
                         }
                     }
-                    "message" if text(&payload, "role") == "assistant" && !model.is_empty() => {
-                        *s.models.entry(model.clone()).or_default() += 1;
+                    "message" if text(&payload, "role") == "assistant" => {
+                        if !model.is_empty() {
+                            *s.models.entry(model.clone()).or_default() += 1;
+                        }
+                        last_action = ("replied".to_string(), String::new());
                     }
                     "function_call" | "custom_tool_call" => {
                         s.tool_calls += 1;
@@ -321,13 +444,30 @@ fn read_codex(path: &Path) -> Option<Session> {
                         if name == "apply_patch" || args.contains("*** Begin Patch") {
                             s.edits += 1;
                             s.last_edit = s.last_edit.max(ts);
-                            for file in args.lines().filter_map(|l| l.strip_prefix("*** Update File: ").or_else(|| l.strip_prefix("*** Add File: "))) {
-                                s.edited.insert(file.trim().to_string());
-                            }
+                            let files: Vec<String> = args.lines()
+                                .filter_map(|l| l.strip_prefix("*** Update File: ").or_else(|| l.strip_prefix("*** Add File: ")))
+                                .map(|f| f.trim().to_string()).collect();
+                            last_action = (format!("Edit {}", files.first().cloned().unwrap_or_default()), files.first().cloned().unwrap_or_default());
+                            s.edited.extend(files);
                         } else if name == "update_plan" {
                             s.todos = true;
-                        } else if is_test_command(&args) {
-                            test_calls.insert(text(&payload, "call_id"), ts);
+                        } else {
+                            // a shell call: `{"command": ["bash", "-lc", "…"]}` or `{"cmd": "…"}`
+                            let parsed: Value = serde_json::from_str(&text(&payload, "arguments")).unwrap_or(Value::Null);
+                            let command = match parsed.get("command").or_else(|| parsed.get("cmd")) {
+                                Some(Value::Array(parts)) => parts.last().and_then(Value::as_str).unwrap_or("").to_string(),
+                                Some(Value::String(c)) => c.clone(),
+                                _ => String::new(),
+                            };
+                            if !command.is_empty() {
+                                last_action = (format!("ran `{}`", command_shape(&command)), String::new());
+                                s.commands.push((ts, command.clone()));
+                            } else {
+                                last_action = (name.clone(), String::new());
+                            }
+                            if is_test_command(&command_head(if command.is_empty() { &args } else { &command })) {
+                                test_calls.insert(text(&payload, "call_id"), ts);
+                            }
                         }
                     }
                     "function_call_output" | "custom_tool_call_output" => {
@@ -347,6 +487,7 @@ fn read_codex(path: &Path) -> Option<Session> {
                 s.touch(ts);
                 if text(&payload, "type") == "turn_aborted" {
                     s.interrupts += 1;
+                    s.corrections.push(Correction { ts, after: last_action.0.clone(), path: last_action.1.clone(), said: String::new(), interrupt: true });
                 }
             }
             _ => {}
@@ -389,17 +530,76 @@ fn sessions(env: &Env, since: f64) -> Vec<Session> {
 // ------------------------------------------------------------------ git
 
 #[derive(Default, Debug)]
-struct Shipping {
+pub(crate) struct Shipping {
     repos: usize,
-    commits: u64,
+    pub(crate) commits: u64,
     added: u64,
     removed: u64,
     merges: u64,
-    prs_merged: u64,
+    pub(crate) prs_merged: u64,
     conflict_fixes: u64,
     reverts: u64,
     hours: [u64; 24],
     weekdays: [u64; 7],
+    /// each commit's files and lines (lockfiles and generated files left
+    /// out), and its subject's words
+    pub(crate) commit_files: Vec<u64>,
+    pub(crate) commit_lines: Vec<u64>,
+    pub(crate) subject_words: Vec<u64>,
+    /// commits that changed a test file
+    pub(crate) with_tests: u64,
+    /// lines changed per language
+    pub(crate) languages: BTreeMap<String, u64>,
+    /// commits made straight on the default branch, not through a branch
+    pub(crate) on_main: u64,
+}
+
+/// A file that is not anyone's code: a lockfile, a build's output.
+fn generated(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".lock") || name.ends_with("-lock.json") || name.ends_with(".min.js") || name.ends_with(".map")
+        || ["dist/", "build/", "node_modules/", "vendor/", "target/", ".next/"].iter().any(|d| path.contains(d))
+}
+
+/// The language a file is written in, by its extension.
+pub(crate) fn language(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next().filter(|e| e.len() < path.len())?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "rs" => "Rust",
+        "ts" | "tsx" | "mts" | "cts" => "TypeScript",
+        "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
+        "py" => "Python",
+        "go" => "Go",
+        "rb" => "Ruby",
+        "java" => "Java",
+        "kt" | "kts" => "Kotlin",
+        "swift" => "Swift",
+        "c" | "h" => "C",
+        "cc" | "cpp" | "cxx" | "hpp" => "C++",
+        "cs" => "C#",
+        "php" => "PHP",
+        "sql" => "SQL",
+        "sh" | "bash" | "zsh" => "Shell",
+        "css" | "scss" => "CSS",
+        "html" => "HTML",
+        "md" | "mdx" => "Markdown",
+        "dart" => "Dart",
+        "ex" | "exs" => "Elixir",
+        "vue" => "Vue",
+        "svelte" => "Svelte",
+        _ => return None,
+    })
+}
+
+fn is_test_path(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.contains("/tests/") || p.starts_with("tests/") || p.contains("/test/") || p.contains("__tests__") || p.contains(".test.") || p.contains(".spec.")
+        || p.contains("_test.") || p.rsplit('/').next().is_some_and(|n| n.starts_with("test_"))
+}
+
+/// A repo's `origin`, as git has it.
+pub(crate) fn git_remote(root: &Path) -> String {
+    git_out(root, &["remote", "get-url", "origin"]).trim().to_string()
 }
 
 fn git_out(root: &Path, args: &[&str]) -> String {
@@ -442,8 +642,18 @@ fn shipping(roots: &BTreeSet<PathBuf>, since: f64, until: Option<f64>, emails: &
         }
         out.repos += 1;
         let mut counting = false;
+        // the commit being read: its files, lines and whether it changed a test
+        let mut current: Option<(u64, u64, bool)> = None;
+        let close = |out: &mut Shipping, current: &mut Option<(u64, u64, bool)>| {
+            if let Some((files, lines, tests)) = current.take() {
+                out.commit_files.push(files);
+                out.commit_lines.push(lines);
+                out.with_tests += u64::from(tests);
+            }
+        };
         for line in log.lines() {
             if let Some(rest) = line.strip_prefix('@') {
+                close(&mut out, &mut current);
                 let (hash, rest) = rest.split_once(' ').unwrap_or((rest, ""));
                 let (at, subject) = rest.split_once(' ').unwrap_or((rest, ""));
                 counting = seen.insert(hash.to_string());
@@ -451,6 +661,8 @@ fn shipping(roots: &BTreeSet<PathBuf>, since: f64, until: Option<f64>, emails: &
                     continue;
                 }
                 out.commits += 1;
+                current = Some((0, 0, false));
+                out.subject_words.push(subject.split_whitespace().count() as u64);
                 let lower = subject.to_lowercase();
                 if lower.contains("conflict") {
                     out.conflict_fixes += 1;
@@ -468,11 +680,32 @@ fn shipping(roots: &BTreeSet<PathBuf>, since: f64, until: Option<f64>, emails: &
                 }
             } else if counting {
                 let mut cols = line.split('\t');
-                if let (Some(a), Some(d)) = (cols.next(), cols.next()) {
-                    out.added += a.parse::<u64>().unwrap_or(0);
-                    out.removed += d.parse::<u64>().unwrap_or(0);
+                if let (Some(a), Some(d), Some(path)) = (cols.next(), cols.next(), cols.next()) {
+                    let (a, d) = (a.parse::<u64>().unwrap_or(0), d.parse::<u64>().unwrap_or(0));
+                    out.added += a;
+                    out.removed += d;
+                    if let Some(c) = current.as_mut().filter(|_| !generated(path)) {
+                        c.0 += 1;
+                        c.1 += a + d;
+                        c.2 |= is_test_path(path);
+                        if let Some(lang) = language(path) {
+                            *out.languages.entry(lang.to_string()).or_default() += a + d;
+                        }
+                    }
                 }
             }
+        }
+        close(&mut out, &mut current);
+        // straight on the default branch: its first-parent line, merges left out
+        let default = ["origin/main", "origin/master", "main", "master"].into_iter()
+            .find(|b| !git_out(root, &["rev-parse", "--verify", "-q", b]).trim().is_empty());
+        if let Some(branch) = default {
+            let mut args: Vec<&str> = vec!["log", since_arg.as_str(), "--first-parent", "--no-merges", "--format=%H", branch];
+            if until.is_some() {
+                args.push(until_arg.as_str());
+            }
+            args.extend(authors.iter().map(String::as_str));
+            out.on_main += git_out(root, &args).lines().filter(|l| !l.trim().is_empty()).count() as u64;
         }
         let mut args: Vec<&str> = vec!["log", since_arg.as_str(), "--branches", "--remotes", "--merges", "--format=%H %s"];
         if until.is_some() {
@@ -1013,8 +1246,8 @@ pub fn session_note(env: &Env) -> Option<String> {
             return Some(format!(
                 "Cork eval: Cork can have the user's own agent write them one page on how they work with AI agents: what works, \
 where sessions slip, and three things to try, from their eval numbers and their sessions on this machine. When it fits, offer it \
-once, in one line; it takes about a minute and runs on their own {name} plan, and later they can just say \"evaluate me\". If \
-they say yes, run `{}` with a 5-minute timeout and show them the sheet it prints.",
+once, in one line; it takes a few minutes and runs on their own {name} plan, and later they can just say \"evaluate me\". If \
+they say yes, run `{}` with a 10-minute timeout and show them the sheet it prints.",
                 machine::cork_command(env, "eval --write")
             ));
         }
@@ -1025,18 +1258,23 @@ they say yes, run `{}` with a 5-minute timeout and show them the sheet it prints
 // ----------------------------------------------------------------- sheet
 
 /// How long the person's agent has to write it.
-const SHEET_BUDGET: Duration = Duration::from_secs(300);
+const SHEET_BUDGET: Duration = Duration::from_secs(540);
 /// The first prompts and turnarounds the writer is shown, at most.
 const SHEET_FIRST_PROMPTS: usize = 40;
 const SHEET_TURNAROUNDS: usize = 20;
 
-const SHEET_BRIEF: &str = "Write a one-page sheet for a developer on how they work with AI coding agents, from the data \
-you are given: their Cork eval for a recent window (a score on five axes, each with the counts it came from, plus their sessions, \
-models, prompts and shipping) and a sample of what they typed: the first prompt of recent sessions, and prompts that turned \
-an agent around mid-task. Write to them, in the second person, in plain Markdown, at most 350 words, in exactly this shape:\n\
+const SHEET_BRIEF: &str = "You are given what Cork read on a developer's machine about how they work with AI coding agents: \
+their Cork eval for a recent window (a score on five axes, each with the counts it came from, plus their sessions, models, \
+prompts and shipping), a sample of what they typed (the first prompt of recent sessions, and prompts that turned an agent \
+around mid-task), and `ways`: the rules they wrote for their agents (CLAUDE.md, AGENTS.md, memory notes), each time they \
+corrected or stopped an agent with what it had just done, the tool calls they refused, the checks their sessions run before a \
+push, how their commits look, the phrases they say most, where they asked for care, the areas where corrections and undone \
+changes pile up, and their pull request review comments. Write two parts, in plain Markdown.\n\
+\n\
+Part one, to them, in the second person, at most 350 words, in exactly this shape:\n\
 \n\
 # How you work with agents\n\
-Two or three sentences on how they work, from the numbers and the prompts.\n\
+Two or three sentences on how they work, from the numbers, the prompts and the corrections.\n\
 ## What works\n\
 Three bullets, each pointing at a number or a habit you saw.\n\
 ## Where sessions slip\n\
@@ -1044,11 +1282,46 @@ Two or three bullets.\n\
 ## Try next\n\
 Three numbered, specific changes, each tied to one of the five axes, saying how they would see it move in cork eval.\n\
 \n\
-Rules: never quote a prompt word for word; no code, file paths, repository, company, product or people's names, URLs or \
-secrets; describe patterns, never a single session. Reply with the sheet only.";
+In part one never quote a prompt word for word (the phrases they say most you may quote), and name no files, repositories, \
+companies or people.\n\
+\n\
+Then a line with only --- on it, and part two: the context anyone working in these repositories needs to work the way this \
+developer does, person or agent, written as rules for them, never about the developer:\n\
+\n\
+# Working in these repos\n\
+Short sections, only the ones with something to say, in this order: ## Before you call it done, ## Never, ## How the code \
+and commits look, ## How to work with the person, ## Go carefully in. Under each, numbered rules, one line each, in the \
+imperative (\"Run `cargo test --release --no-fail-fast` in hooks/ before calling a change done.\"), each ending with its \
+evidence in square brackets: [written in CLAUDE.md], [corrected 6 times], [before 9 of 11 pushes], [refused 3 times], \
+[2 of 9 changes undone]. A rule that holds in one repository starts with its name and a colon (\"cork-cloud: Never write to the \
+production database.\"). Take rules from the written rules first, then from what the corrections, refusals, checks, commits and \
+review comments show. Never make up a rule the data does not support; merge rules that say the same; at most 30. In part two \
+you may name repositories, folders, files, commands and tools, but never people, customers or other companies, email \
+addresses, URLs or secrets, and no rule about Cork's own protocol.\n\
+\n\
+Reply with the two parts only.";
 
 fn sheet_md_path(env: &Env) -> PathBuf {
     machine::local_dir(env).join("eval-sheet.md")
+}
+
+/// Part two of what the writer wrote: the rules anyone working in these
+/// repos can follow.
+fn ways_md_path(env: &Env) -> PathBuf {
+    machine::local_dir(env).join("eval-ways.md")
+}
+
+/// The writer's answer as (the sheet, the rules for anyone): split at
+/// part two's heading, the `---` before it dropped.
+fn split_parts(answer: &str) -> (String, String) {
+    match answer.find("# Working in these repos") {
+        Some(at) => {
+            let sheet = answer[..at].trim_end();
+            let sheet = sheet.strip_suffix("---").unwrap_or(sheet).trim_end();
+            (sheet.to_string(), answer[at..].trim().to_string())
+        }
+        None => (answer.trim().to_string(), String::new()),
+    }
 }
 
 fn sheet_meta_path(env: &Env) -> PathBuf {
@@ -1057,10 +1330,10 @@ fn sheet_meta_path(env: &Env) -> PathBuf {
 
 /// What the writer is handed: the report's numbers (never teammates' names
 /// or paths) and a sample of the person's own prompts, newest first.
-fn sheet_input(report: &Value, main: &[&Session]) -> String {
+fn sheet_input(report: &Value, main: &[&Session], ways: &Value) -> String {
     let mut numbers = report.clone();
     if let Some(map) = numbers.as_object_mut() {
-        for private in ["missed", "now", "record", "weeks", "sheet"] {
+        for private in ["missed", "now", "record", "weeks", "sheet", "ways"] {
             map.remove(private);
         }
     }
@@ -1070,7 +1343,7 @@ fn sheet_input(report: &Value, main: &[&Session]) -> String {
         .filter(|t| !t.is_empty()).take(SHEET_FIRST_PROMPTS).collect();
     let turnarounds: Vec<String> = recent.iter().flat_map(|s| s.prompts.iter().filter(|p| p.redirect))
         .map(|p| p.text.chars().take(200).collect()).take(SHEET_TURNAROUNDS).collect();
-    serde_json::to_string_pretty(&json!({"score": numbers, "first_prompts": first, "turnarounds": turnarounds})).unwrap_or_default()
+    serde_json::to_string_pretty(&json!({"score": numbers, "first_prompts": first, "turnarounds": turnarounds, "ways": ways})).unwrap_or_default()
 }
 
 /// `cork eval --write`: the person's own agent (the one they used most
@@ -1078,7 +1351,7 @@ fn sheet_input(report: &Value, main: &[&Session]) -> String {
 /// tools, no MCP servers and no hooks, in a folder of Cork's. It is kept
 /// on this machine; putting it on the dashboard is their call: `keep` when
 /// they already made it (`--write --save`, `--write --share`), else asked.
-fn write_sheet(report: &Value, main: &[&Session], keep: Option<Option<bool>>, env: &Env) -> i32 {
+fn write_sheet(report: &Value, main: &[&Session], ways: &crate::ways::Ways, roots: &[(PathBuf, f64)], keep: Option<Option<bool>>, env: &Env) -> i32 {
     let paint = machine::Paint::new(env);
     if main.len() < MIN_SESSIONS as usize {
         println!("Cork: {} session(s) in this window, and a sheet needs at least {MIN_SESSIONS}. Try {}.", main.len(), paint.command(&machine::cork_command(env, "eval --write --since 90d")));
@@ -1095,7 +1368,7 @@ fn write_sheet(report: &Value, main: &[&Session], keep: Option<Option<bool>>, en
     let _ = std::fs::create_dir_all(&dir);
     let last_message = dir.join("last-message.md");
     let _ = std::fs::remove_file(&last_message);
-    println!("Cork: {name} is writing your sheet from {} sessions, on your own {name} plan. About a minute.", main.len());
+    println!("Cork: {name} is writing your sheet from {} sessions, on your own {name} plan. A few minutes.", main.len());
     let mut command = Command::new(&program);
     if kind == "codex" {
         command.args(["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-o"]).arg(&last_message).arg(SHEET_BRIEF);
@@ -1114,7 +1387,9 @@ fn write_sheet(report: &Value, main: &[&Session], keep: Option<Option<bool>>, en
             return 1;
         }
     };
-    let input = sheet_input(report, main);
+    // the review comments they left on pull requests, read with their own gh
+    let reviews = crate::ways::review_comments(roots, env);
+    let input = sheet_input(report, main, &ways.writer_json(&reviews));
     if let Some(mut stdin) = child.stdin.take() {
         std::thread::spawn(move || {
             use std::io::Write;
@@ -1128,21 +1403,32 @@ fn write_sheet(report: &Value, main: &[&Session], keep: Option<Option<bool>>, en
         let parsed: Value = serde_json::from_str(answer.trim()).unwrap_or(Value::Null);
         if parsed.get("is_error").and_then(Value::as_bool) == Some(true) { String::new() } else { text(&parsed, "result") }
     };
-    let sheet = sheet.trim().to_string();
+    let (sheet, rules) = split_parts(&sheet);
     if code != 0 || sheet.is_empty() {
         let tail: String = answer.trim().chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
         println!("Cork: {name} did not write it ({}). {tail}", if code == -2 { "it ran out of time".to_string() } else { format!("exit {code}") });
         return 1;
     }
     let _ = std::fs::write(sheet_md_path(env), format!("{sheet}\n"));
+    let _ = if rules.is_empty() { std::fs::remove_file(ways_md_path(env)) } else { std::fs::write(ways_md_path(env), format!("{rules}\n")) };
     crate::report::save_json(&sheet_meta_path(env), &json!({
         "at": now(), "agent": name, "score": report.get("score").cloned().unwrap_or(Value::Null), "sessions": main.len(),
         "days": report.get("days").cloned().unwrap_or(Value::Null),
     }));
     println!();
     println!("{sheet}");
+    if !rules.is_empty() {
+        println!();
+        println!("---");
+        println!();
+        println!("{rules}");
+    }
     println!();
     println!("Kept on this machine: {}", sheet_md_path(env).display());
+    if !rules.is_empty() {
+        println!("The rules for anyone working in these repos: {}", ways_md_path(env).display());
+        println!("Saved, they go with your sheet; shared, Cork gives them to the agents working in these repos, yours and your team's.");
+    }
     if let Some(shared) = keep {
         return sheet_to_cork(env, shared);
     }
@@ -1185,7 +1471,8 @@ fn sheet_to_cork(env: &Env, shared: Option<bool>) -> i32 {
             return 1;
         }
         let meta = config::load_json(&sheet_meta_path(env));
-        body = json!({"markdown": markdown, "agent": text(&meta, "agent"), "score": meta.get("score"), "sessions": meta.get("sessions")});
+        let rules = std::fs::read_to_string(ways_md_path(env)).unwrap_or_default();
+        body = json!({"markdown": markdown, "context": rules.trim(), "agent": text(&meta, "agent"), "score": meta.get("score"), "sessions": meta.get("sessions")});
     }
     if let Some(shared) = shared {
         body["shared"] = json!(shared);
@@ -1419,6 +1706,7 @@ pub fn run(args: &[String], env: &Env) -> i32 {
         .collect::<BTreeMap<_, _>>().into_iter().collect();
     let sheet_meta = config::load_json(&sheet_meta_path(env));
     let has_sheet = sheet_md_path(env).is_file();
+    let ways = crate::ways::gather(&main, &roots, &git, &cork.record, env);
 
     let report = json!({
         "since": since, "days": days, "score": total.map(f64::round),
@@ -1439,11 +1727,12 @@ pub fn run(args: &[String], env: &Env) -> i32 {
         "record": cork.record,
         "weeks": weeks.iter().map(|(k, w)| { let mut w = w.clone(); w["week"] = json!(k); w }).collect::<Vec<_>>(),
         "sheet": if has_sheet { sheet_meta.clone() } else { Value::Null },
+        "ways": ways.json(),
         "missed": cork.missed, "now": cork.now,
     });
 
     if flag("--write") {
-        return write_sheet(&report, &main, keep, env);
+        return write_sheet(&report, &main, &ways, &roots, keep, env);
     }
     crate::report::save_json(&stamp_path, &json!({"last": started}));
     if flag("--json") {
@@ -1524,6 +1813,19 @@ pub fn run(args: &[String], env: &Env) -> i32 {
                 page.row("Last week", &moved.join(", "), 15);
             }
         }
+    }
+
+    let rows = ways.rows();
+    if !rows.is_empty() {
+        page.heading("How you work", "what another agent needs to work the way you do");
+        for (label, value) in &rows {
+            page.row(label, value, 19);
+        }
+        page.dim_text(
+            "cork eval --write: your own agent turns this into rules anyone working in these repos can follow, beside your sheet. \
+Saved, they go with it; shared, Cork gives them to the agents working there.",
+            2,
+        );
     }
 
     page.heading("Right now", "");
@@ -1669,7 +1971,7 @@ pub fn run(args: &[String], env: &Env) -> i32 {
             page.row("Again", &format!("{} (or ask your agent to \"evaluate me\")", cmd("eval --write")), 15);
         }
         None => {
-            page.text("none yet: ask your agent to \"evaluate me\", or run this (about a minute, on your plan):", 2);
+            page.text("none yet: ask your agent to \"evaluate me\", or run this (a few minutes, on your plan):", 2);
             println!("  {}", cmd("eval --write"));
         }
     }
@@ -1798,7 +2100,7 @@ mod tests {
         assert!(week["axes"]["Execution"].is_number());
         assert!(!week.to_string().contains("refund"), "{week}");
         let report = json!({"score": 70, "missed": [{"user": "ann@x"}], "now": [{"user": "bob@x"}], "record": [{"repo": "github.com/acme/api"}]});
-        let input = sheet_input(&report, &[&s]);
+        let input = sheet_input(&report, &[&s], &json!({"corrections": [{"person_said": "no, use the existing id"}]}));
         assert!(input.contains("refund"), "the writer reads the person's own prompts");
         assert!(!input.contains("ann@x") && !input.contains("bob@x") && !input.contains("acme"), "{input}");
     }

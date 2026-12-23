@@ -12,7 +12,7 @@ how they work, what works, where sessions slip, and three things to try.
 
 ## Write the sheet
 
-Run this in a shell, with a 5-minute timeout (it takes about a minute):
+Run this in a shell, with a 10-minute timeout (it takes a few minutes):
 
 ```sh
 cork eval --write
