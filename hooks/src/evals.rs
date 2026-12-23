@@ -1,12 +1,12 @@
-//! `cork score team`: each person's agents' record in this repo, read off
+//! `cork eval team`: each person's agents' record in this repo, read off
 //! Cork's ledger (the engine's evals.rs), and the bar the repo sets before
-//! an agent may change an area. Part of `cork score` (score.rs), which
+//! an agent may change an area. Part of `cork eval` (score.rs), which
 //! shows your own record; `cork evals` still runs it.
 //!
-//!   cork score team [--json]                    the record, and the bar
-//!   cork score require AREA [--changes N] [--undone-at-most P%]
-//!   cork score drop AREA
-//!   cork score watch | enforce                  record what the bar would
+//!   cork eval team [--json]                    the record, and the bar
+//!   cork eval require AREA [--changes N] [--undone-at-most P%]
+//!   cork eval drop AREA
+//!   cork eval watch | enforce                  record what the bar would
 //!                                               hold, or hold it
 
 use std::time::Duration;
@@ -44,7 +44,7 @@ fn breakdown(map: Option<&Value>) -> String {
         .unwrap_or_default()
 }
 
-/// Everything `cork score team` says, from the server's answer.
+/// Everything `cork eval team` says, from the server's answer.
 pub fn render(answer: &Value, repo: &str) -> Vec<String> {
     let mut out = vec![format!(
         "Everyone's record in {repo}, the last {:.0} days (a change is undone when someone put it back within {:.0} days):",
@@ -70,7 +70,7 @@ pub fn render(answer: &Value, repo: &str) -> Vec<String> {
     let areas = policy.get("areas").and_then(Value::as_object).cloned().unwrap_or_default();
     let enforce = text(&policy, "mode") == "enforce";
     if areas.is_empty() {
-        out.push("No bar set: any agent may change any area. Set one: cork score require AREA --changes 20 --undone-at-most 10%".to_string());
+        out.push("No bar set: any agent may change any area. Set one: cork eval require AREA --changes 20 --undone-at-most 10%".to_string());
     } else {
         let rules: Vec<String> = areas
             .iter()
@@ -91,7 +91,7 @@ pub fn render(answer: &Value, repo: &str) -> Vec<String> {
             num(&watch, "held_undone"), num(&watch, "held_changes"), share("held_undone_share"), share("other_undone_share")
         ));
         if !enforce {
-            out.push("When the held changes are undone far more often than the rest, the bar predicts trouble: enforce it with cork score enforce.".to_string());
+            out.push("When the held changes are undone far more often than the rest, the bar predicts trouble: enforce it with cork eval enforce.".to_string());
         }
     }
     out
@@ -133,7 +133,7 @@ pub fn run(args: &[String], env: &Env) -> i32 {
         }),
         Some("require") => {
             let Some(area) = args.get(1).filter(|a| !a.starts_with("--")) else {
-                println!("cork score require AREA [--changes N] [--undone-at-most P%]");
+                println!("cork eval require AREA [--changes N] [--undone-at-most P%]");
                 return 1;
             };
             // as the server names it: a folder ends in `/`
@@ -141,14 +141,14 @@ pub fn run(args: &[String], env: &Env) -> i32 {
             let changes = flag("--changes").and_then(|n| n.parse::<u64>().ok()).unwrap_or(10);
             let undone = flag("--undone-at-most").and_then(|p| p.trim_end_matches('%').parse::<f64>().ok()).unwrap_or(10.0) / 100.0;
             ask(env, "/evals/policy", json!({"area": area, "min_changes": changes, "max_undone": undone})).map(|(policy, _)| {
-                let mode = if text(&policy, "mode") == "enforce" { "enforced" } else { "watch mode: recorded, nothing held (cork score enforce holds it)" };
+                let mode = if text(&policy, "mode") == "enforce" { "enforced" } else { "watch mode: recorded, nothing held (cork eval enforce holds it)" };
                 println!("{area}: an agent needs {changes} change(s) there with at most {:.0}% undone; {mode}.", undone * 100.0);
             })
         }
         Some("drop") => match args.get(1) {
             Some(area) => ask(env, "/evals/policy", json!({"area": area, "remove": true})).map(|_| println!("{area}: no bar.")),
             None => {
-                println!("cork score drop AREA");
+                println!("cork eval drop AREA");
                 return 1;
             }
         },
@@ -160,14 +160,14 @@ pub fn run(args: &[String], env: &Env) -> i32 {
             }
         }),
         Some(_) => {
-            println!("cork score team [--json] | require AREA [--changes N] [--undone-at-most P%] | drop AREA | watch | enforce");
+            println!("cork eval team [--json] | require AREA [--changes N] [--undone-at-most P%] | drop AREA | watch | enforce");
             return 1;
         }
     };
     match result {
         Ok(()) => 0,
         Err(why) => {
-            println!("Cork score: {why}");
+            println!("Cork eval: {why}");
             1
         }
     }

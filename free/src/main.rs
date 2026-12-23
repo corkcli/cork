@@ -225,7 +225,7 @@ mod waste;
 // coordination types, streaks, badges, Wrapped: the dashboard's alone
 #[cfg(feature = "cloud")]
 mod habits;
-// the Cork score's weeks and the sheet a person's agent wrote: beside habits
+// the Cork eval's weeks and the sheet a person's agent wrote: beside habits
 #[cfg(feature = "cloud")]
 mod scores;
 mod outcomes;
@@ -3263,13 +3263,13 @@ async fn local_room_endpoint(
     })
 }
 
-/// `cork score`'s record: each person's agents' record in this repo (evals.rs).
+/// `cork eval`'s record: each person's agents' record in this repo (evals.rs).
 async fn evals_endpoint(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
     let caller = match authorize_full(&app, &headers, &body, json!({"error": "this credential does not reach this repo's workspace"})) {
         Ok(caller) => caller,
         Err(refused) => return refused,
     };
-    // a window (`cork score`'s weekly numbers), else the last 90 days
+    // a window (`cork eval`'s weekly numbers), else the last 90 days
     let window = (body.get("since").and_then(Value::as_f64), body.get("until").and_then(Value::as_f64));
     match window {
         (Some(since), Some(until)) if since < until => Json(crate::evals::scorecards_between(&app.store, &caller.scope, since, until)),
@@ -3277,7 +3277,7 @@ async fn evals_endpoint(State(app): State<Arc<App>>, headers: HeaderMap, Json(bo
     }
 }
 
-/// `cork score require|drop|watch|enforce`: the repo's bar, which only the
+/// `cork eval require|drop|watch|enforce`: the repo's bar, which only the
 /// workspace's owner or an admin sets.
 async fn evals_policy_endpoint(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
     let caller = match authorize_full(&app, &headers, &body, json!({"error": "this credential does not reach this repo's workspace"})) {

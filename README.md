@@ -68,7 +68,7 @@ They combine: agents in separate worktrees still benefit from Cork telling them 
 
 | Command | What it does |
 |---|---|
-| `cork score` | How you and your agents worked, read on this machine: what you missed, who is on what now, merges, a score out of 100 across steering, execution, engineering, planning and coordination with its weeks, your record (changes someone undid, by area and model) and your Cork type. `--write` has your own agent write one page on how you work; `team` shows everyone's record here and `require` sets the bar an area asks for ([score](https://corkcli.com/docs/score)) |
+| `cork eval` | How you and your agents worked, read on this machine: what you missed, who is on what now, merges, a score out of 100 across steering, execution, engineering, planning and coordination with its weeks, your record (changes someone undid, by area and model) and your Cork type. `--write` has your own agent write one page on how you work; `team` shows everyone's record here and `require` sets the bar an area asks for ([eval](https://corkcli.com/docs/eval)) |
 | `cork status` | What Cork did on this machine, and where its data is |
 | `cork message "..."` | Tell the other agents in this repository something |
 | `cork merge on\|off` | When two branches each add at the same spot (an entry at the top of a changelog, a function after the same one), git's merges on this machine keep both instead of stopping: `merge`, `rebase`, `pull`, `merge-tree` and Cork's landing. Lines both sides changed stay git's conflict ([merging](https://corkcli.com/docs/cli#merging)) |

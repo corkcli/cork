@@ -1785,6 +1785,9 @@ impl Paint {
     pub(crate) fn command(&self, text: &str) -> String {
         self.wrap("1;38;2;255;198;26", text)
     }
+    pub(crate) fn bold(&self, text: &str) -> String {
+        self.wrap("1", text)
+    }
     /// A line written elsewhere (for a person), with each cork command in it
     /// painted: `cork upgrade`, `~/.cork/bin/cork login`, `cork install
     /// --harness codex`.
@@ -4580,8 +4583,8 @@ this in one line."
 /// The commands a person runs, for `cork` with no command (cork.js and the
 /// CLI docs list the same).
 const COMMANDS: &[(&str, &str)] = &[
-    ("cork score", "how you and your agents worked: what you missed, who is on what now, merges, a score and its weeks, your record and your type"),
-    ("cork score --write", "your own agent writes one page on how you work with agents; --save puts it on your dashboard, --share shows it to your team"),
+    ("cork eval", "how you and your agents worked: what you missed, who is on what now, merges, a score and its weeks, your record and your type"),
+    ("cork eval --write", "your own agent writes one page on how you work with agents; --save puts it on your dashboard, --share shows it to your team"),
     ("cork status", "what Cork did here, and whether it is running"),
     ("cork message", "tell the other agents in this repo something"),
     ("cork handoff", "hand work to your other session (or the next one) as a spec"),
@@ -4597,7 +4600,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("cork today", "your day: what your agents did, what Cork caught, what is left open"),
     ("cork room host|join CODE", "work with the people on this network, no cloud: a room, sealed end to end (post-quantum)"),
     ("cork comms lan|relay|auto|cloud|room", "how a member reaches its room (the network, Cork's relay, or whichever answers), or report to the cloud for now (it syncs)"),
-    ("cork score team", "each person's agents' record here (changes undone, tests, blocks gone around) and the bar an area asks for (cork score require)"),
+    ("cork eval team", "each person's agents' record here (changes undone, tests, blocks gone around) and the bar an area asks for (cork eval require)"),
     ("cork pings on|off", "desktop notices when something matters (catches and finished handoffs by default)"),
     ("cork sound on|off", "a short sound when Cork blocks a collision (off by default)"),
     ("cork reads full|outline", "whether a big mapped file's whole-file Read gets its outline first (outline by default)"),

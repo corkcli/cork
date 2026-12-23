@@ -1,7 +1,7 @@
-//! A person's Cork score over time, and the sheet their own agent wrote
+//! A person's Cork eval over time, and the sheet their own agent wrote
 //! about how they work. The dashboard's alone, beside habits.rs.
 //!
-//! `cork score` reads a machine's Claude Code and Codex transcripts and
+//! `cork eval` reads a machine's Claude Code and Codex transcripts and
 //! scores each finished ISO week on five axes (hooks' score.rs `AXES`). A
 //! machine sends each week's numbers once it is over (`POST
 //! /api/me/score/week`): the axes, the session count and the counts each
@@ -9,7 +9,7 @@
 //! machines gets one line per week, each axis averaged over the machines by
 //! their sessions.
 //!
-//! The sheet is what `cork score --write` had the person's own agent write
+//! The sheet is what `cork eval --write` had the person's own agent write
 //! from their score and transcripts, on their machine. It reaches Cork only
 //! when they put it there (`PUT /api/me/score/sheet`), and only they see it
 //! until they share it; a shared sheet is read by the people in their
@@ -34,7 +34,7 @@ use crate::App;
 
 /// uid -> `{machines: {id: {name, at, weeks: {monday: week}}}, sheet}`.
 pub const BUCKET: &str = "score";
-/// The axes, in the order `cork score` shows them.
+/// The axes, in the order `cork eval` shows them.
 pub const AXES: [&str; 5] = ["Steering", "Execution", "Engineering", "Planning", "Coordination"];
 /// Points an axis moves, week to week, to count as a move.
 pub const MOVE: f64 = 10.0;
@@ -235,7 +235,7 @@ pub fn digest_line(store: &Store, uid: &str, at: f64) -> Option<String> {
     };
     let moved: Vec<String> = v["moves"].as_array().into_iter().flatten().take(3).map(|m| text(m, "line").to_string()).collect();
     let moved = if moved.is_empty() { String::new() } else { format!(": {}", moved.join(", ")) };
-    Some(format!("Your Cork score: {score}{change}{moved}."))
+    Some(format!("Your Cork eval: {score}{change}{moved}."))
 }
 
 /// Put the sheet on Cork, replace it, or share it or not: `{markdown?,
@@ -255,7 +255,7 @@ pub fn save_sheet(store: &Store, uid: &str, body: &Value, now: f64) -> Result<Va
             "shared": shared,
         });
     } else if sheet_json(&rec).is_null() {
-        return Err("no sheet yet: cork score --write writes one".into());
+        return Err("no sheet yet: cork eval --write writes one".into());
     }
     if let Some(shared) = body.get("shared").and_then(Value::as_bool) {
         rec["sheet"]["shared"] = json!(shared);
@@ -350,7 +350,7 @@ pub async fn api_shared_sheets(
 }
 
 /// GET /api/workspaces/{id}/evals?repo=…: every person's record in the
-/// repo, the bar and what watch mode would have held (`cork score team`).
+/// repo, the bar and what watch mode would have held (`cork eval team`).
 pub async fn api_evals(
     State(app): State<Arc<App>>, Path(workspace_id): Path<String>, headers: HeaderMap, Query(query): Query<Value>,
 ) -> (StatusCode, Json<Value>) {
@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(moved.len(), 1);
         assert_eq!(moved[0]["line"], json!("Steering up 10"));
         let line = digest_line(&store, "u1", now).unwrap();
-        assert!(line.starts_with("Your Cork score: ") && line.contains("Steering up 10"), "{line}");
+        assert!(line.starts_with("Your Cork eval: ") && line.contains("Steering up 10"), "{line}");
         assert!(save_weeks(&store, "u1", &json!({"weeks": {}}), now).is_err(), "a machine says which it is");
     }
 

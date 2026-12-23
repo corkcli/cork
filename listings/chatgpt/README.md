@@ -13,6 +13,8 @@ and hands each agent what the others already learned.
   when another agent changes code it depends on, and holds a clashing write.
 - **cork** teaches your agent to read what Cork tells it.
 - **login** and **status** sign the machine in and say what Cork is doing.
+- **eval** evaluates how you work with agents when you ask ("evaluate me"):
+  your own agent writes one page, kept in Cork when you say so.
 - The **MCP server** looks up any symbol, its blast radius and the team's
   notes; it asks you to sign in the first time an agent uses it.
 

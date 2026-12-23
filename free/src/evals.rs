@@ -1,6 +1,6 @@
 //! Evals: what each person's agents' changes came to, area by area, and the
 //! bar a repo sets before an agent may change an area. People read it in
-//! `cork score` (their record) and `cork score team` (everyone's), and on
+//! `cork eval` (their record) and `cork eval team` (everyone's), and on
 //! the dashboard's You page.
 //!
 //! A CTO lets a junior touch production once their record says so. Cork
@@ -202,7 +202,7 @@ pub fn scorecards(store: &Store, scope: &str) -> Value {
 }
 
 /// The record of the changes made from `since` until `until` (a week, for
-/// `cork score`'s weekly numbers). A change still counts as undone when
+/// `cork eval`'s weekly numbers). A change still counts as undone when
 /// the write that put it back came after `until`.
 pub fn scorecards_between(store: &Store, scope: &str, since: f64, until: f64) -> Value {
     let policy = policy(store, scope);
@@ -331,7 +331,7 @@ pub fn gate_check(store: &Store, scope: &str, user: &str, session: &str, path: &
     );
     if text(&policy, "mode") == "enforce" {
         return Some(format!(
-            "Cork score: {why} Leave {path} as it is and tell the person: they can make this change themselves, or the repo's owner can lower the bar (cork score require)."
+            "Cork eval: {why} Leave {path} as it is and tell the person: they can make this change themselves, or the repo's owner can lower the bar (cork eval require)."
         ));
     }
     let once = format!("evalhold:{scope}:{session}:{area}");
@@ -413,7 +413,7 @@ mod tests {
         assert_eq!(gate_check(&store, "w:r", "joe@x", "s1", "web/app.ts"), None, "an area with no bar");
         let _ = set_policy(&store, "w:r", &json!({"mode": "enforce"}));
         let reason = gate_check(&store, "w:r", "joe@x", "s1", "db/migrations/002.sql").unwrap();
-        assert!(reason.starts_with("Cork score:") && reason.contains("at least 5"), "{reason}");
+        assert!(reason.starts_with("Cork eval:") && reason.contains("at least 5"), "{reason}");
         assert!(set_policy(&store, "w:r", &json!({"mode": "yolo"})).is_err());
     }
 }

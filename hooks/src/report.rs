@@ -1846,7 +1846,7 @@ fn run_session_start(hook_input: &Value, env: &Env) -> i32 {
     // the user Cork's AGENTS.md section (it never writes it unasked)
     // (only to a session with a person at it: a headless agent cannot ask)
     let fresh = !RESUME_SOURCES.contains(&text(hook_input, "source").as_str());
-    // or, when that has nothing to ask, what `cork score` has for them: the
+    // or, when that has nothing to ask, what `cork eval` has for them: the
     // axes that moved last week, or the offer of a sheet (score.rs)
     if fresh && crate::machine::installed(env) && !crate::harness::headless(hook_input, env) {
         if let Some(ask) = crate::machine::agents_md_ask(&root, env) {

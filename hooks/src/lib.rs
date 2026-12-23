@@ -247,8 +247,9 @@ pub fn run(args: Vec<String>) -> ! {
         "room" => room::run(&args[1..], &env),
         "comms" => room::comms(&args[1..], &env),
         "evals" => evals::run(&args[1..], &env),
-        "score" => score::run(&args[1..], &env),
-        "score-weeks" => score::weeks_command(&env),
+        // the report was `cork score` (and its record `cork evals`) until it became `cork eval`
+        "eval" | "score" => score::run(&args[1..], &env),
+        "eval-weeks" => score::weeks_command(&env),
         "merge-file" => mergefile::driver(&args[1..], &env),
         "merge" => mergefile::command(&args[1..], &env),
         "prs" => branchwatch::command(&args[1..], &env),
