@@ -11,13 +11,30 @@
 //! - **shipping**: your commits, lines, pull requests merged, merge commits
 //!   and conflict fixes (git), and what Cork caught and saved;
 //! - **a score** out of 100 across five axes, each shown with the counts it
-//!   comes from (`AXES` says how), your Cork type, and a growth edge.
+//!   comes from (`AXES` says how), your Cork type, and a growth edge;
+//! - **your record** (Cork's evals, the engine's evals.rs): your agents'
+//!   changes in each repo, how many someone undid, by area and by model,
+//!   and the bar a repo sets;
+//! - **your weeks**: each finished week's score, and the axes that moved;
+//! - **your sheet**: a page your own agent writes about how you work.
 //!
 //!   cork score [--since 30d] [--json]
+//!   cork score --write           your agent writes your sheet
+//!   cork score --save | --share | --unshare
+//!                                 put it on your dashboard; teammates read it once shared
+//!   cork score team [--json]     everyone's record in this repo, and the bar
+//!   cork score require AREA [--changes N] [--undone-at-most P%] | drop AREA | watch | enforce
+//!   cork score upload on|off     each finished week's numbers to your dashboard (on)
 //!
 //! Every source is optional: no account, no git, no Codex, and the report
-//! says what it has. Nothing here is sent anywhere; the Cork calls are the
-//! same reads the dashboard makes.
+//! says what it has. The report itself is read on this machine. What
+//! leaves it: each finished week's numbers (`score-weeks`, run detached at
+//! session start: the axes, the session count and the counts behind them,
+//! never a prompt, a path or code) go to the person's own dashboard when
+//! they have an account and `upload` is on; the sheet goes only when they
+//! put it there. Writing the sheet runs their own `claude` or `codex` on
+//! their plan, with no tools and no hooks, and hands it their score and a
+//! sample of their prompts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -87,6 +104,8 @@ struct Prompt {
     words: usize,
     redirect: bool,
     thanks: bool,
+    /// its first words, for the sheet's writer (never sent to Cork)
+    text: String,
 }
 
 /// One agent session, as its transcript tells it.
@@ -132,8 +151,17 @@ impl Session {
     }
 }
 
+/// How much of a prompt the sheet's writer sees.
+const PROMPT_CHARS: usize = 400;
+
 fn prompt_of(text: &str, ts: f64, first: bool) -> Prompt {
-    Prompt { ts, words: text.split_whitespace().count(), redirect: !first && is_redirect(text), thanks: is_thanks(text) }
+    Prompt {
+        ts,
+        words: text.split_whitespace().count(),
+        redirect: !first && is_redirect(text),
+        thanks: is_thanks(text),
+        text: text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(PROMPT_CHARS).collect(),
+    }
 }
 
 /// A Claude Code transcript (`~/.claude/projects/<folder>/<session>.jsonl`,
@@ -387,11 +415,12 @@ fn git_out(root: &Path, args: &[&str]) -> String {
         .ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
 }
 
-/// Your commits since `since` in each repo your agents worked in, by every
-/// email you commit as there.
-fn shipping(roots: &BTreeSet<PathBuf>, since: f64, emails: &BTreeSet<String>) -> Shipping {
+/// Your commits from `since` (until `until`, when given) in each repo your
+/// agents worked in, by every email you commit as there.
+fn shipping(roots: &BTreeSet<PathBuf>, since: f64, until: Option<f64>, emails: &BTreeSet<String>) -> Shipping {
     let mut out = Shipping::default();
     let since_arg = format!("--since=@{}", since as i64);
+    let until_arg = format!("--until=@{}", until.unwrap_or(0.0) as i64);
     // a repository opened through several worktrees or folders is read once
     let mut repos: BTreeSet<String> = BTreeSet::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -411,6 +440,9 @@ fn shipping(roots: &BTreeSet<PathBuf>, since: f64, emails: &BTreeSet<String>) ->
         // every branch and what the remotes have: work merged on GitHub is
         // there before this checkout pulls it
         let mut args: Vec<&str> = vec!["log", since_arg.as_str(), "--branches", "--remotes", "--no-merges", "--format=@%H %at %s", "--numstat"];
+        if until.is_some() {
+            args.push(until_arg.as_str());
+        }
         args.extend(authors.iter().map(String::as_str));
         let log = git_out(root, &args);
         if log.is_empty() {
@@ -451,6 +483,9 @@ fn shipping(roots: &BTreeSet<PathBuf>, since: f64, emails: &BTreeSet<String>) ->
             }
         }
         let mut args: Vec<&str> = vec!["log", since_arg.as_str(), "--branches", "--remotes", "--merges", "--format=%H %s"];
+        if until.is_some() {
+            args.push(until_arg.as_str());
+        }
         args.extend(authors.iter().map(String::as_str));
         for line in git_out(root, &args).lines() {
             let (hash, subject) = line.split_once(' ').unwrap_or((line, ""));
@@ -478,6 +513,8 @@ struct CorkView {
     /// every time Cork stopped one of your agents (evals' `blocks`, absent
     /// from a server older than it)
     blocks: Option<u64>,
+    /// your record in each repo: `{repo, card, policy}`
+    record: Vec<Value>,
 }
 
 /// The email this machine's account signs in as (`account.user` in
@@ -493,8 +530,9 @@ fn encode(repo: &str) -> String {
 
 /// What Cork's server says, for the repos your agents worked in most:
 /// teammates' changes since `missed_since`, who is at work now, your
-/// people's evals, and your Cork type.
-fn cork_view(env: &Env, roots: &[(PathBuf, f64)], my_paths: &BTreeSet<String>, missed_since: f64) -> CorkView {
+/// people's evals, and your Cork type. With a `window`, only your record
+/// in it (a week's numbers).
+fn cork_view(env: &Env, roots: &[(PathBuf, f64)], my_paths: &BTreeSet<String>, missed_since: f64, window: Option<(f64, f64)>) -> CorkView {
     let mut view = CorkView::default();
     let machine_settings = machine::settings(env);
     let account = machine_settings.get("account").cloned().unwrap_or(Value::Null);
@@ -510,6 +548,18 @@ fn cork_view(env: &Env, roots: &[(PathBuf, f64)], my_paths: &BTreeSet<String>, m
             continue;
         }
         let ws = if cfg.machine_local || workspace.is_empty() { String::new() } else { format!("?workspace={workspace}") };
+        let mut ask = json!({"repo_id": cfg.repo_id});
+        if let Some((since, until)) = window {
+            ask["since"] = json!(since);
+            ask["until"] = json!(until);
+            let evals = crate::http::post(&cfg.server, "/evals", &cfg.token, &ua, &ask, Duration::from_secs(5)).unwrap_or(Value::Null);
+            // a server older than the window answers for 90 days: not this week's
+            let days = evals.get("lookback_days").and_then(Value::as_f64).unwrap_or(f64::MAX);
+            if days <= ((until - since) / 86_400.0).ceil() {
+                add_my_cards(&mut view, &mut undone, &evals, &me_email, &cfg.repo_id);
+            }
+            continue;
+        }
         if !asked_habits && !cfg.machine_local {
             asked_habits = true;
             view.habits = crate::http::get(&cfg.server, "/api/me/habits", &cfg.token, &ua, Duration::from_secs(4)).unwrap_or(Value::Null);
@@ -539,25 +589,30 @@ fn cork_view(env: &Env, roots: &[(PathBuf, f64)], my_paths: &BTreeSet<String>, m
                 }));
             }
         }
-        let evals = crate::http::post(&cfg.server, "/evals", &cfg.token, &ua, &json!({"repo_id": cfg.repo_id}), Duration::from_secs(5))
-            .unwrap_or(Value::Null);
-        for card in evals.get("people").and_then(Value::as_array).into_iter().flatten() {
-            let who = text(card, "person");
-            if who == me_email || who == "this machine" {
-                undone.0 += card.get("changes").and_then(Value::as_u64).unwrap_or(0);
-                undone.1 += card.get("undone").and_then(Value::as_u64).unwrap_or(0);
-                view.overrode += card.get("overrode").and_then(Value::as_u64).unwrap_or(0);
-                if let Some(blocks) = card.get("blocks").and_then(Value::as_u64) {
-                    view.blocks = Some(view.blocks.unwrap_or(0) + blocks);
-                }
-            }
-        }
+        let evals = crate::http::post(&cfg.server, "/evals", &cfg.token, &ua, &ask, Duration::from_secs(5)).unwrap_or(Value::Null);
+        add_my_cards(&mut view, &mut undone, &evals, &me_email, &cfg.repo_id);
     }
     if undone.0 > 0 {
         view.undone = Some(undone);
     }
     view.missed.sort_by(|a, b| b["ts"].as_f64().partial_cmp(&a["ts"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
     view
+}
+
+/// Your card in one repo's evals answer, added to the view.
+fn add_my_cards(view: &mut CorkView, undone: &mut (u64, u64), evals: &Value, me_email: &str, repo: &str) {
+    for card in evals.get("people").and_then(Value::as_array).into_iter().flatten() {
+        let who = text(card, "person");
+        if who == me_email || who == "this machine" {
+            undone.0 += card.get("changes").and_then(Value::as_u64).unwrap_or(0);
+            undone.1 += card.get("undone").and_then(Value::as_u64).unwrap_or(0);
+            view.overrode += card.get("overrode").and_then(Value::as_u64).unwrap_or(0);
+            if let Some(blocks) = card.get("blocks").and_then(Value::as_u64) {
+                view.blocks = Some(view.blocks.unwrap_or(0) + blocks);
+            }
+            view.record.push(json!({"repo": repo, "card": card, "policy": evals.get("policy").cloned().unwrap_or(Value::Null)}));
+        }
+    }
 }
 
 // ----------------------------------------------------------------- score
@@ -640,7 +695,7 @@ fn axes(main: &[&Session], git: &Shipping, cork: &CorkView) -> Vec<(String, Opti
             "tests run after the last change in {} of {edited} sessions that changed code; {}",
             tested.len(),
             match cork.undone {
-                Some((n, u)) => format!("{u} of {n} changes undone (Cork evals)"),
+                Some((n, u)) => format!("{u} of {n} changes undone"),
                 None => format!("{} revert commit(s) in {}", git.reverts, git.commits),
             })),
         ("Planning".into(), planning, format!(
@@ -648,7 +703,7 @@ fn axes(main: &[&Session], git: &Shipping, cork: &CorkView) -> Vec<(String, Opti
             main.len(), long.len())),
         ("Coordination".into(), coordination, match cork.blocks {
             Some(_) => format!(
-                "{} of {blocks} Cork block(s) gone around (Cork evals, 90 days); {} merge(s), {} conflict fix(es)",
+                "{} of {blocks} Cork block(s) gone around; {} merge(s), {} conflict fix(es)",
                 cork.overrode.min(blocks), git.merges, git.conflict_fixes),
             None => format!("{} merge(s), {} conflict fix(es)", git.merges, git.conflict_fixes),
         }),
@@ -660,9 +715,9 @@ fn tip(axis: &str) -> &'static str {
     match axis {
         "Steering" => "Put what done looks like in the first prompt (the files, the behaviour, how to check it): fewer turnarounds later.",
         "Execution" => "End each task with the tests green: ask the agent to run them after its last change, or set the repo's check (verify) so Cork runs it after every write.",
-        "Engineering" => "Have the agent run the tests before it calls a change done, and look at what got undone in cork evals.",
+        "Engineering" => "Have the agent run the tests before it calls a change done, and look at what got undone under Your record.",
         "Planning" => "Start the bigger tasks in plan mode (shift+tab in Claude Code) and let the agent keep a to-do list.",
-        _ => "When Cork holds a write, let the agent adapt to the teammate's change instead of writing around it; cork evals shows who went around.",
+        _ => "When Cork holds a write, let the agent adapt to the teammate's change instead of writing around it; cork score team shows who went around.",
     }
 }
 
@@ -706,7 +761,503 @@ fn since_arg(args: &[String]) -> f64 {
     now() - s
 }
 
+/// The emails you commit as: the account's, and git's global one.
+fn my_emails(env: &Env) -> BTreeSet<String> {
+    let mut emails: BTreeSet<String> = BTreeSet::new();
+    let signed_in_as = account_email(&machine::settings(env));
+    if !signed_in_as.is_empty() {
+        emails.insert(signed_in_as);
+    }
+    let global = Command::new("git").args(["config", "--global", "user.email"]).output().ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if !global.is_empty() {
+        emails.insert(global);
+    }
+    emails
+}
+
+/// The repos the sessions worked in, busiest first.
+fn roots_of(main: &[&Session]) -> Vec<(PathBuf, f64)> {
+    let mut by_root: BTreeMap<PathBuf, f64> = BTreeMap::new();
+    for s in main {
+        if s.cwd.is_empty() {
+            continue;
+        }
+        if let Some(root) = config::find_repo_root(&[Some(PathBuf::from(&s.cwd))]) {
+            *by_root.entry(root).or_default() += s.active;
+        }
+    }
+    let mut roots: Vec<(PathBuf, f64)> = by_root.into_iter().collect();
+    roots.sort_by(|a, b| b.1.total_cmp(&a.1));
+    roots
+}
+
+/// The total (the scored axes' mean), and the growth edge: the lowest
+/// axes under 80, each with its tip.
+fn total_and_edge(axes: &[(String, Option<f64>, String)]) -> (Option<f64>, Vec<(String, &'static str)>) {
+    let scored: Vec<f64> = axes.iter().filter_map(|(_, s, _)| *s).collect();
+    let total = (!scored.is_empty()).then(|| scored.iter().sum::<f64>() / scored.len() as f64);
+    let mut low: Vec<&(String, Option<f64>, String)> = axes.iter().filter(|(_, s, _)| s.is_some()).collect();
+    low.sort_by(|a, b| a.1.unwrap_or(0.0).total_cmp(&b.1.unwrap_or(0.0)));
+    let edge = low.iter().take(3).filter(|(_, s, _)| s.unwrap_or(100.0) < 80.0).map(|(a, _, _)| (a.clone(), tip(a))).collect();
+    (total, edge)
+}
+
+// ----------------------------------------------------------------- weeks
+
+const DAY_S: f64 = 86_400.0;
+const WEEK_S: f64 = 7.0 * DAY_S;
+/// Finished weeks worked out the first time, from the transcripts left.
+const BACKFILL_WEEKS: i64 = 8;
+/// A week due (or not yet sent) is tried again after this long.
+const WEEKS_RETRY_S: f64 = 6.0 * 3600.0;
+/// A move, as the dashboard counts one (the engine's scores.rs): this many
+/// points, between two weeks of at least `MIN_SESSIONS` sessions.
+const MOVE: f64 = 10.0;
+const MIN_SESSIONS: u64 = 3;
+
+fn weeks_path(env: &Env) -> PathBuf {
+    machine::local_dir(env).join("score-weeks.json")
+}
+
+fn told_path(env: &Env) -> PathBuf {
+    machine::local_dir(env).join("score-told.json")
+}
+
+/// Monday 00:00 UTC of the week `ts` is in (1970-01-01 was a Thursday).
+fn monday_of(ts: f64) -> f64 {
+    let day = (ts / DAY_S).floor();
+    (day - (day + 3.0).rem_euclid(7.0)) * DAY_S
+}
+
+/// `2026-12-14`: how a week is keyed, here and on the dashboard.
+fn day_key(ts: f64) -> String {
+    chrono::DateTime::from_timestamp(ts as i64, 0).map(|t| t.format("%Y-%m-%d").to_string()).unwrap_or_default()
+}
+
+/// `W51` for the week keyed `2026-12-14`.
+fn week_label(key: &str) -> String {
+    use chrono::Datelike;
+    chrono::NaiveDate::parse_from_str(key, "%Y-%m-%d").map(|d| format!("W{:02}", d.iso_week().week())).unwrap_or_else(|_| key.to_string())
+}
+
+/// Whether each finished week's numbers go to the person's dashboard: on
+/// unless `cork score upload off`.
+fn upload_on(env: &Env) -> bool {
+    machine::settings(env).pointer("/score/upload").and_then(Value::as_bool) != Some(false)
+}
+
+/// This machine's account, its server and credential; None in the free
+/// version.
+fn account(env: &Env) -> Option<(String, String)> {
+    let settings = machine::settings(env);
+    if text(&settings, "mode") != "cloud" {
+        return None;
+    }
+    let server = config::canonical_server(&text(&settings, "server_url"));
+    let creds = config::load_json(&config::credentials_path(env));
+    let token = config::resolve_token(&creds, &server, &text(&settings, "workspace"));
+    (!server.is_empty() && !token.is_empty()).then_some((server, token))
+}
+
+/// One week's numbers, as kept here and sent: the score, the sessions,
+/// each axis and the counts behind it, and the growth edge. Never a
+/// prompt, a path or code.
+fn week_numbers(main: &[&Session], git: &Shipping, cork: &CorkView) -> Value {
+    let axes = axes(main, git, cork);
+    let (total, edge) = total_and_edge(&axes);
+    json!({
+        "score": total.map(f64::round),
+        "sessions": main.len(),
+        "axes": axes.iter().map(|(a, s, _)| (a.clone(), json!(s.map(f64::round)))).collect::<serde_json::Map<_, _>>(),
+        "from": axes.iter().map(|(a, _, why)| (a.clone(), json!(why))).collect::<serde_json::Map<_, _>>(),
+        "edge": edge.iter().map(|(a, t)| json!({"axis": a, "tip": t})).collect::<Vec<_>>(),
+    })
+}
+
+/// The axes that moved by `MOVE` or more from `prev` to `last`, biggest
+/// first: "Steering up 12". None unless both weeks had `MIN_SESSIONS`.
+fn moves(last: &Value, prev: &Value) -> Vec<String> {
+    let enough = |w: &Value| w.get("sessions").and_then(Value::as_u64).unwrap_or(0) >= MIN_SESSIONS;
+    if !enough(last) || !enough(prev) {
+        return Vec::new();
+    }
+    let mut moved: Vec<(&str, f64)> = AXES
+        .iter()
+        .filter_map(|(axis, _)| {
+            let to = last.pointer(&format!("/axes/{axis}"))?.as_f64()?;
+            let from = prev.pointer(&format!("/axes/{axis}"))?.as_f64()?;
+            Some((*axis, (to - from).round())).filter(|(_, change)| change.abs() >= MOVE)
+        })
+        .collect();
+    moved.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+    moved.iter().map(|(axis, change)| format!("{axis} {} {}", if *change > 0.0 { "up" } else { "down" }, change.abs())).collect()
+}
+
+fn kept_weeks(env: &Env) -> Value {
+    let kept = config::load_json(&weeks_path(env));
+    if kept.is_object() { kept } else { json!({}) }
+}
+
+/// Weeks kept with sessions in them, not yet on the dashboard.
+fn unsent(kept: &Value) -> serde_json::Map<String, Value> {
+    kept.get("weeks").and_then(Value::as_object).into_iter().flatten()
+        .filter(|(k, w)| w.get("sessions").and_then(Value::as_u64).unwrap_or(0) > 0 && kept.pointer(&format!("/sent/{k}")).is_none())
+        .map(|(k, w)| (k.clone(), w.clone()))
+        .collect()
+}
+
+/// At session start: once last week is over, work out its numbers,
+/// detached (and send any not sent), at most every `WEEKS_RETRY_S`.
+pub fn spawn_weeks_if_due(env: &Env) {
+    if config::get(env, "CORK_SCORE_WEEKS").trim() == "0" {
+        return;
+    }
+    let path = weeks_path(env);
+    let mut kept = kept_weeks(env);
+    let at = now();
+    let last = day_key(monday_of(at) - WEEK_S);
+    let to_send = upload_on(env) && account(env).is_some() && !unsent(&kept).is_empty();
+    if kept.pointer(&format!("/weeks/{last}")).is_some() && !to_send {
+        return;
+    }
+    if at - kept.get("tried").and_then(Value::as_f64).unwrap_or(0.0) < WEEKS_RETRY_S {
+        return;
+    }
+    kept["tried"] = json!(at);
+    crate::report::save_json(&path, &kept);
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut command = Command::new(exe);
+    command.arg("score-weeks").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let _ = command.spawn();
+}
+
+/// `cork score-weeks`: each finished week not yet kept (the last
+/// `BACKFILL_WEEKS` the first time, from the transcripts still here),
+/// worked out and kept on this machine; then the ones with sessions go to
+/// the person's dashboard.
+pub fn weeks_command(env: &Env) -> i32 {
+    let started = now();
+    let path = weeks_path(env);
+    let mut kept = kept_weeks(env);
+    let this_monday = monday_of(started);
+    let due: Vec<f64> = (1..=BACKFILL_WEEKS)
+        .map(|k| this_monday - k as f64 * WEEK_S)
+        .filter(|m| kept.pointer(&format!("/weeks/{}", day_key(*m))).is_none())
+        .collect();
+    if let Some(oldest) = due.iter().copied().reduce(f64::min) {
+        let all = sessions(env, oldest);
+        let emails = my_emails(env);
+        for monday in &due {
+            let end = monday + WEEK_S;
+            let main: Vec<&Session> = all.iter().filter(|s| !s.sub && s.start >= *monday && s.start < end).collect();
+            let week = if main.is_empty() {
+                json!({"sessions": 0})
+            } else {
+                let roots = roots_of(&main);
+                let set: BTreeSet<PathBuf> = roots.iter().map(|(r, _)| r.clone()).collect();
+                let git = shipping(&set, *monday, Some(end), &emails);
+                let cork = cork_view(env, &roots, &BTreeSet::new(), 0.0, Some((*monday, end)));
+                week_numbers(&main, &git, &cork)
+            };
+            kept["weeks"][day_key(*monday)] = week;
+        }
+        crate::report::save_json(&path, &kept);
+    }
+    let weeks = unsent(&kept);
+    if weeks.is_empty() || !upload_on(env) {
+        return 0;
+    }
+    let Some((server, token)) = account(env) else { return 0 };
+    let body = json!({"machine": machine::machine_id(env), "name": machine::machine_name(env), "weeks": weeks});
+    let answer = crate::http::post(&server, "/api/me/score/week", &token, &crate::report::user_agent(), &body, Duration::from_secs(15));
+    if answer.ok().and_then(|a| a.get("ok").and_then(Value::as_bool)) == Some(true) {
+        for key in weeks.keys() {
+            kept["sent"][key] = json!(started);
+        }
+        crate::report::save_json(&path, &kept);
+    }
+    0
+}
+
+/// What a session with a person at it hears from `cork score`, at most
+/// once: the axes that moved last week (once per week), else, once per
+/// machine, the offer of a sheet. None most of the time.
+pub fn session_note(env: &Env) -> Option<String> {
+    let kept = kept_weeks(env);
+    let path = told_path(env);
+    let mut told = config::load_json(&path);
+    if !told.is_object() {
+        told = json!({});
+    }
+    let this_monday = monday_of(now());
+    let (last, prev) = (day_key(this_monday - WEEK_S), day_key(this_monday - 2.0 * WEEK_S));
+    if text(&told, "moves") != last {
+        if let (Some(l), Some(p)) = (kept.pointer(&format!("/weeks/{last}")), kept.pointer(&format!("/weeks/{prev}"))) {
+            let moved = moves(l, p);
+            if !moved.is_empty() {
+                told["moves"] = json!(last);
+                crate::report::save_json(&path, &told);
+                return Some(format!(
+                    "Cork score: last week, {} against the week before. When it fits, tell the user in one line, and that `{}` shows why.",
+                    moved.join(", "),
+                    machine::cork_command(env, "score")
+                ));
+            }
+        }
+    }
+    if told.get("sheet_offered").is_none() && !sheet_md_path(env).is_file() {
+        let sessions: u64 = kept.get("weeks").and_then(Value::as_object).into_iter().flatten()
+            .map(|(_, w)| w.get("sessions").and_then(Value::as_u64).unwrap_or(0)).sum();
+        let (kind, name) = if crate::harness::current() == "codex" { ("codex", "Codex") } else { ("claude", "Claude Code") };
+        if sessions >= 5 && crate::wake::find_program(kind, env).is_some() {
+            told["sheet_offered"] = json!(now());
+            crate::report::save_json(&path, &told);
+            return Some(format!(
+                "Cork score: Cork can have the user's own agent write them one page on how they work with AI agents: what works, \
+where sessions slip, and three things to try, from their Cork score and their sessions on this machine. When it fits, offer it \
+once, in one line; it takes about a minute and runs on their own {name} plan. If they say yes, run `{}` with a 5-minute timeout \
+and show them the sheet it prints.",
+                machine::cork_command(env, "score --write")
+            ));
+        }
+    }
+    None
+}
+
+// ----------------------------------------------------------------- sheet
+
+/// How long the person's agent has to write it.
+const SHEET_BUDGET: Duration = Duration::from_secs(300);
+/// The first prompts and turnarounds the writer is shown, at most.
+const SHEET_FIRST_PROMPTS: usize = 40;
+const SHEET_TURNAROUNDS: usize = 20;
+
+const SHEET_BRIEF: &str = "Write a one-page sheet for a developer on how they work with AI coding agents, from the data \
+you are given: their Cork score for a recent window (five axes, each with the counts it came from, plus their sessions, \
+models, prompts and shipping) and a sample of what they typed: the first prompt of recent sessions, and prompts that turned \
+an agent around mid-task. Write to them, in the second person, in plain Markdown, at most 350 words, in exactly this shape:\n\
+\n\
+# How you work with agents\n\
+Two or three sentences on how they work, from the numbers and the prompts.\n\
+## What works\n\
+Three bullets, each pointing at a number or a habit you saw.\n\
+## Where sessions slip\n\
+Two or three bullets.\n\
+## Try next\n\
+Three numbered, specific changes, each tied to one of the five axes, saying how they would see it move in cork score.\n\
+\n\
+Rules: never quote a prompt word for word; no code, file paths, repository, company, product or people's names, URLs or \
+secrets; describe patterns, never a single session. Reply with the sheet only.";
+
+fn sheet_md_path(env: &Env) -> PathBuf {
+    machine::local_dir(env).join("score-sheet.md")
+}
+
+fn sheet_meta_path(env: &Env) -> PathBuf {
+    machine::local_dir(env).join("score-sheet.json")
+}
+
+/// What the writer is handed: the report's numbers (never teammates' names
+/// or paths) and a sample of the person's own prompts, newest first.
+fn sheet_input(report: &Value, main: &[&Session]) -> String {
+    let mut numbers = report.clone();
+    if let Some(map) = numbers.as_object_mut() {
+        for private in ["missed", "now", "record", "weeks", "sheet"] {
+            map.remove(private);
+        }
+    }
+    let mut recent: Vec<&&Session> = main.iter().collect();
+    recent.sort_by(|a, b| b.start.total_cmp(&a.start));
+    let first: Vec<&str> = recent.iter().filter_map(|s| s.prompts.first()).map(|p| p.text.as_str())
+        .filter(|t| !t.is_empty()).take(SHEET_FIRST_PROMPTS).collect();
+    let turnarounds: Vec<String> = recent.iter().flat_map(|s| s.prompts.iter().filter(|p| p.redirect))
+        .map(|p| p.text.chars().take(200).collect()).take(SHEET_TURNAROUNDS).collect();
+    serde_json::to_string_pretty(&json!({"score": numbers, "first_prompts": first, "turnarounds": turnarounds})).unwrap_or_default()
+}
+
+/// `cork score --write`: the person's own agent (the one they used most
+/// in the window, else the other) writes their sheet, headless, with no
+/// tools, no MCP servers and no hooks, in a folder of Cork's. It is kept
+/// on this machine; putting it on the dashboard is their call.
+fn write_sheet(report: &Value, main: &[&Session], env: &Env) -> i32 {
+    let paint = machine::Paint::new(env);
+    if main.len() < MIN_SESSIONS as usize {
+        println!("Cork: {} session(s) in this window, and a sheet needs at least {MIN_SESSIONS}. Try {}.", main.len(), paint.command(&machine::cork_command(env, "score --write --since 90d")));
+        return 1;
+    }
+    let claude = main.iter().filter(|s| s.harness == "Claude Code").count();
+    let order = if claude * 2 >= main.len() { ["claude", "codex"] } else { ["codex", "claude"] };
+    let Some((kind, program)) = order.iter().find_map(|k| crate::wake::find_program(k, env).map(|p| (*k, p))) else {
+        println!("Cork: no `claude` or `codex` on this PATH to write it.");
+        return 1;
+    };
+    let name = if kind == "codex" { "Codex" } else { "Claude Code" };
+    let dir = machine::local_dir(env).join("score-sheet");
+    let _ = std::fs::create_dir_all(&dir);
+    let last_message = dir.join("last-message.md");
+    let _ = std::fs::remove_file(&last_message);
+    println!("Cork: {name} is writing your sheet from {} sessions, on your own {name} plan. About a minute.", main.len());
+    let mut command = Command::new(&program);
+    if kind == "codex" {
+        command.args(["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-o"]).arg(&last_message).arg(SHEET_BRIEF);
+    } else {
+        command
+            .arg("-p").arg(SHEET_BRIEF)
+            .args(["--output-format", "json", "--tools", "", "--strict-mcp-config", "--no-session-persistence"])
+            .args(["--settings", r#"{"disableAllHooks": true}"#]);
+    }
+    command.current_dir(&dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped()).env("CORK_HEADLESS", "1");
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            println!("Cork: could not start {program}: {e}");
+            return 1;
+        }
+    };
+    let input = sheet_input(report, main);
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
+    let (code, answer) = crate::wake::wait_with_budget(child, SHEET_BUDGET);
+    let sheet = if kind == "codex" {
+        std::fs::read_to_string(&last_message).unwrap_or_default()
+    } else {
+        let parsed: Value = serde_json::from_str(answer.trim()).unwrap_or(Value::Null);
+        if parsed.get("is_error").and_then(Value::as_bool) == Some(true) { String::new() } else { text(&parsed, "result") }
+    };
+    let sheet = sheet.trim().to_string();
+    if code != 0 || sheet.is_empty() {
+        let tail: String = answer.trim().chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+        println!("Cork: {name} did not write it ({}). {tail}", if code == -2 { "it ran out of time".to_string() } else { format!("exit {code}") });
+        return 1;
+    }
+    let _ = std::fs::write(sheet_md_path(env), format!("{sheet}\n"));
+    crate::report::save_json(&sheet_meta_path(env), &json!({
+        "at": now(), "agent": name, "score": report.get("score").cloned().unwrap_or(Value::Null), "sessions": main.len(),
+        "days": report.get("days").cloned().unwrap_or(Value::Null),
+    }));
+    println!();
+    println!("{sheet}");
+    println!();
+    println!("Kept on this machine: {}", sheet_md_path(env).display());
+    use std::io::IsTerminal;
+    match account(env) {
+        None => println!("With an account ({}), it can go on your dashboard.", paint.command(&machine::cork_command(env, "login"))),
+        Some(_) if std::io::stdin().is_terminal() => {
+            use std::io::Write;
+            print!("Put it on your Cork dashboard? Only you see it there until you share it. [y/N] ");
+            let _ = std::io::stdout().flush();
+            let mut said = String::new();
+            let _ = std::io::stdin().read_line(&mut said);
+            if said.trim().eq_ignore_ascii_case("y") || said.trim().eq_ignore_ascii_case("yes") {
+                return sheet_to_cork(env, None);
+            }
+            println!("Kept here only. {} puts it on your dashboard.", paint.command(&machine::cork_command(env, "score --save")));
+        }
+        Some(_) => println!(
+            "To put it on your Cork dashboard (only you see it there until you share it): {}",
+            paint.command(&machine::cork_command(env, "score --save"))
+        ),
+    }
+    0
+}
+
+/// `--save`, `--share`, `--unshare`: the sheet on the person's dashboard,
+/// private until shared; shared, the people in their workspaces read it.
+fn sheet_to_cork(env: &Env, shared: Option<bool>) -> i32 {
+    let paint = machine::Paint::new(env);
+    let Some((server, token)) = account(env) else {
+        println!("Cork: a sheet goes on a dashboard with an account: {}.", paint.command(&machine::cork_command(env, "login")));
+        return 1;
+    };
+    let mut body = json!({});
+    // saving or sharing sends this machine's sheet; unsharing needs none
+    if shared != Some(false) {
+        let markdown = std::fs::read_to_string(sheet_md_path(env)).unwrap_or_default();
+        if markdown.trim().is_empty() {
+            println!("Cork: no sheet on this machine yet: {} writes one.", paint.command(&machine::cork_command(env, "score --write")));
+            return 1;
+        }
+        let meta = config::load_json(&sheet_meta_path(env));
+        body = json!({"markdown": markdown, "agent": text(&meta, "agent"), "score": meta.get("score"), "sessions": meta.get("sessions")});
+    }
+    if let Some(shared) = shared {
+        body["shared"] = json!(shared);
+    }
+    let answer = crate::http::post(&server, "/api/me/score/sheet", &token, &crate::report::user_agent(), &body, Duration::from_secs(15));
+    match answer.ok().filter(|a| a.get("ok").and_then(Value::as_bool) == Some(true)) {
+        Some(answer) if answer.pointer("/sheet/shared").and_then(Value::as_bool) == Some(true) => {
+            println!(
+                "Cork: your sheet is on your dashboard, shared: the people in your workspaces read it on their You page. {} takes that back.",
+                paint.command(&machine::cork_command(env, "score --unshare"))
+            );
+            0
+        }
+        Some(_) => {
+            println!(
+                "Cork: your sheet is on your dashboard's You page, and only you see it. {} shares it with your workspace.",
+                paint.command(&machine::cork_command(env, "score --share"))
+            );
+            0
+        }
+        None => {
+            println!("Cork: the sheet did not reach Cork's server; nothing changed. Try again in a minute.");
+            1
+        }
+    }
+}
+
+/// `cork score upload on|off`.
+fn upload(arg: Option<&str>, env: &Env) -> i32 {
+    let on = match arg {
+        Some("on") => true,
+        Some("off") => false,
+        _ => {
+            println!("Each finished week's numbers go to your dashboard: {}. cork score upload on|off", if upload_on(env) { "on" } else { "off" });
+            return 0;
+        }
+    };
+    let mut settings = machine::settings(env);
+    settings["score"]["upload"] = json!(on);
+    machine::save_settings(env, &settings);
+    if on {
+        println!("Cork: each finished week's numbers (the axes and the counts behind them, never prompts or code) go to your dashboard's You page.");
+    } else {
+        println!("Cork: your weeks stay on this machine; cork score still shows them.");
+    }
+    0
+}
+
+// --------------------------------------------------------------- command
+
 pub fn run(args: &[String], env: &Env) -> i32 {
+    // the record and the bar, which were cork evals
+    match args.first().map(String::as_str) {
+        Some("team") => return crate::evals::run(&args[1..], env),
+        Some("require" | "drop" | "watch" | "enforce") => return crate::evals::run(args, env),
+        Some("upload") => return upload(args.get(1).map(String::as_str), env),
+        _ => {}
+    }
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    if flag("--save") {
+        return sheet_to_cork(env, None);
+    }
+    if flag("--share") {
+        return sheet_to_cork(env, Some(true));
+    }
+    if flag("--unshare") {
+        return sheet_to_cork(env, Some(false));
+    }
     let started = now();
     let since = since_arg(args);
     let days = ((started - since) / 86_400.0).round();
@@ -718,35 +1269,12 @@ pub fn run(args: &[String], env: &Env) -> i32 {
     let main: Vec<&Session> = all.iter().filter(|s| !s.sub).collect();
     let subagents = all.len() - main.len();
 
-    // the repos the agents worked in, busiest first
-    let mut by_root: BTreeMap<PathBuf, f64> = BTreeMap::new();
-    for s in &main {
-        if s.cwd.is_empty() {
-            continue;
-        }
-        if let Some(root) = config::find_repo_root(&[Some(PathBuf::from(&s.cwd))]) {
-            *by_root.entry(root).or_default() += s.active;
-        }
-    }
-    let mut roots: Vec<(PathBuf, f64)> = by_root.into_iter().collect();
-    roots.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let roots = roots_of(&main);
     let root_set: BTreeSet<PathBuf> = roots.iter().map(|(r, _)| r.clone()).collect();
-
-    let settings = machine::settings(env);
-    let mut emails: BTreeSet<String> = BTreeSet::new();
-    let signed_in_as = account_email(&settings);
-    if !signed_in_as.is_empty() {
-        emails.insert(signed_in_as);
-    }
-    let global = Command::new("git").args(["config", "--global", "user.email"]).output().ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    if !global.is_empty() {
-        emails.insert(global);
-    }
-    let git = shipping(&root_set, since, &emails);
+    let git = shipping(&root_set, since, None, &my_emails(env));
 
     let my_paths: BTreeSet<String> = main.iter().flat_map(|s| s.edited.iter().cloned()).collect();
-    let cork = cork_view(env, &roots, &my_paths, missed_since);
+    let cork = cork_view(env, &roots, &my_paths, missed_since, None);
 
     // the numbers
     let active: f64 = all.iter().map(|s| s.active).sum();
@@ -784,34 +1312,43 @@ pub fn run(args: &[String], env: &Env) -> i32 {
     let best_hour = hours.iter().enumerate().max_by_key(|(_, n)| **n).filter(|(_, n)| **n > 0).map(|(h, _)| h);
 
     let axes = axes(&main, &git, &cork);
-    let scored: Vec<f64> = axes.iter().filter_map(|(_, s, _)| *s).collect();
-    let total = (!scored.is_empty()).then(|| scored.iter().sum::<f64>() / scored.len() as f64);
-    let mut low: Vec<&(String, Option<f64>, String)> = axes.iter().filter(|(_, s, _)| s.is_some()).collect();
-    low.sort_by(|a, b| a.1.unwrap_or(0.0).total_cmp(&b.1.unwrap_or(0.0)));
-    let edges: Vec<(String, &'static str)> = low.iter().take(3).filter(|(_, s, _)| s.unwrap_or(100.0) < 80.0).map(|(a, _, _)| (a.clone(), tip(a))).collect();
+    let (total, edges) = total_and_edge(&axes);
     let cork_type = cork.habits.get("type").cloned().unwrap_or(Value::Null);
+    let kept = kept_weeks(env);
+    let weeks: Vec<(String, Value)> = kept.get("weeks").and_then(Value::as_object).into_iter().flatten()
+        .filter(|(_, w)| w.get("sessions").and_then(Value::as_u64).unwrap_or(0) > 0)
+        .map(|(k, w)| (k.clone(), w.clone()))
+        .collect::<BTreeMap<_, _>>().into_iter().collect();
+    let sheet_meta = config::load_json(&sheet_meta_path(env));
+    let has_sheet = sheet_md_path(env).is_file();
 
-    let _ = crate::report::save_json(&stamp_path, &json!({"last": started}));
+    let report = json!({
+        "since": since, "days": days, "score": total.map(f64::round),
+        "type": cork_type,
+        "axes": axes.iter().map(|(a, s, why)| json!({"axis": a, "score": s.map(f64::round), "from": why})).collect::<Vec<_>>(),
+        "growth_edge": edges.iter().map(|(a, t)| json!({"axis": a, "tip": t})).collect::<Vec<_>>(),
+        "agents": {
+            "sessions": main.len(), "subagents": subagents, "tools": tools, "agent_hours": active / 3600.0, "longest_s": longest,
+            "most_at_once": at_once, "models": models, "prompts": prompts.len(), "short_prompts": short,
+            "thanks": thanks, "plan_mode_sessions": plan, "pull_requests_in_sessions": prs.len(),
+            "busiest_day": best_day, "busiest_hour": best_hour, "night_prompts": night,
+        },
+        "shipping": {
+            "repos": git.repos, "commits": git.commits, "lines_added": git.added, "lines_removed": git.removed,
+            "merges": git.merges, "pull_requests_merged": git.prs_merged, "conflict_fixes": git.conflict_fixes, "reverts": git.reverts,
+        },
+        "cork": {"card": cork.habits.get("card"), "week": cork.habits.get("week"), "streak": cork.habits.get("streak")},
+        "record": cork.record,
+        "weeks": weeks.iter().map(|(k, w)| { let mut w = w.clone(); w["week"] = json!(k); w }).collect::<Vec<_>>(),
+        "sheet": if has_sheet { sheet_meta.clone() } else { Value::Null },
+        "missed": cork.missed, "now": cork.now,
+    });
 
-    if args.iter().any(|a| a == "--json") {
-        let report = json!({
-            "since": since, "days": days, "score": total.map(f64::round),
-            "type": cork_type,
-            "axes": axes.iter().map(|(a, s, why)| json!({"axis": a, "score": s.map(f64::round), "from": why})).collect::<Vec<_>>(),
-            "growth_edge": edges.iter().map(|(a, t)| json!({"axis": a, "tip": t})).collect::<Vec<_>>(),
-            "agents": {
-                "sessions": main.len(), "subagents": subagents, "tools": tools, "agent_hours": active / 3600.0, "longest_s": longest,
-                "most_at_once": at_once, "models": models, "prompts": prompts.len(), "short_prompts": short,
-                "thanks": thanks, "plan_mode_sessions": plan, "pull_requests_in_sessions": prs.len(),
-                "busiest_day": best_day, "busiest_hour": best_hour, "night_prompts": night,
-            },
-            "shipping": {
-                "repos": git.repos, "commits": git.commits, "lines_added": git.added, "lines_removed": git.removed,
-                "merges": git.merges, "pull_requests_merged": git.prs_merged, "conflict_fixes": git.conflict_fixes, "reverts": git.reverts,
-            },
-            "cork": {"card": cork.habits.get("card"), "week": cork.habits.get("week"), "streak": cork.habits.get("streak")},
-            "missed": cork.missed, "now": cork.now,
-        });
+    if flag("--write") {
+        return write_sheet(&report, &main, env);
+    }
+    crate::report::save_json(&stamp_path, &json!({"last": started}));
+    if flag("--json") {
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
         return 0;
     }
@@ -824,6 +1361,14 @@ pub fn run(args: &[String], env: &Env) -> i32 {
     println!("{header} · the last {days:.0} days on this machine");
     if let Some(name) = cork_type.get("name").and_then(Value::as_str) {
         println!("You're {} (your Cork type): {}", name, text(&cork_type, "line"));
+    }
+    if let Some(streak) = cork.habits.get("streak").filter(|s| s.is_object()) {
+        let badges = cork.habits.get("badges").and_then(Value::as_array).cloned().unwrap_or_default();
+        let earned = badges.iter().filter(|b| b.get("earned").and_then(Value::as_bool) == Some(true)).count();
+        println!(
+            "{}-day streak (best {}) · {earned} of {} badges",
+            streak.get("current").and_then(Value::as_u64).unwrap_or(0), streak.get("best").and_then(Value::as_u64).unwrap_or(0), badges.len()
+        );
     }
 
     println!();
@@ -913,8 +1458,86 @@ pub fn run(args: &[String], env: &Env) -> i32 {
             println!("  {}. {axis}: {tip}", i + 1);
         }
     }
+
+    if !weeks.is_empty() {
+        println!();
+        println!("Your weeks");
+        let shown: Vec<String> = weeks.iter().rev().take(8).rev()
+            .map(|(k, w)| format!("{} {}", week_label(k), w.get("score").and_then(Value::as_f64).map(|s| format!("{s:.0}")).unwrap_or_else(|| "–".into())))
+            .collect();
+        println!("  {}", shown.join(" · "));
+        let this_monday = monday_of(started);
+        let (last, prev) = (day_key(this_monday - WEEK_S), day_key(this_monday - 2.0 * WEEK_S));
+        if let (Some(l), Some(p)) = (kept.pointer(&format!("/weeks/{last}")), kept.pointer(&format!("/weeks/{prev}"))) {
+            let moved = moves(l, p);
+            if !moved.is_empty() {
+                println!("  last week: {}", moved.join(", "));
+            }
+        }
+    }
+
+    if !cork.record.is_empty() {
+        println!();
+        println!("Your record (the last 90 days; a change is undone when someone put it back within 7 days)");
+        for r in cork.record.iter().take(4) {
+            let card = &r["card"];
+            let n = |k: &str| card.get(k).and_then(Value::as_u64).unwrap_or(0);
+            println!(
+                "  {}: {} · tests {} passed, {} failed · went around {} of {} block(s)",
+                text(r, "repo"), crate::evals::changes_line(card), n("tests_passed"), n("tests_failed"), n("overrode"), n("blocks")
+            );
+            let top = |key: &str| -> String {
+                let mut rows: Vec<(String, Value)> = card.get(key).and_then(Value::as_object).into_iter().flatten()
+                    .filter(|(k, _)| !k.starts_with('<'))
+                    .map(|(k, t)| (k.clone(), t.clone())).collect();
+                rows.sort_by(|a, b| b.1.get("changes").and_then(Value::as_u64).cmp(&a.1.get("changes").and_then(Value::as_u64)));
+                rows.iter().take(4).map(|(k, t)| format!("{k} {}", crate::evals::changes_line(t))).collect::<Vec<_>>().join(" · ")
+            };
+            for (key, label) in [("areas", "areas"), ("models", "models")] {
+                let line = top(key);
+                if !line.is_empty() {
+                    println!("    {label}: {line}");
+                }
+            }
+            for (area, rule) in r.pointer("/policy/areas").and_then(Value::as_object).into_iter().flatten() {
+                let mine = card.pointer(&format!("/areas/{}", area.replace('~', "~0").replace('/', "~1"))).cloned().unwrap_or(json!({}));
+                let need = rule.get("min_changes").and_then(Value::as_u64).unwrap_or(0);
+                let most = rule.get("max_undone").and_then(Value::as_f64).unwrap_or(1.0);
+                let have = mine.get("changes").and_then(Value::as_u64).unwrap_or(0);
+                let share = mine.get("undone_share").and_then(Value::as_f64).unwrap_or(0.0);
+                if have < need || share > most {
+                    println!("    the bar: {area} asks for {need} change(s) there with at most {:.0}% undone; you have {have}", most * 100.0);
+                }
+            }
+        }
+        println!(
+            "  {} shows everyone's record in a repo; {} sets the bar an area asks for.",
+            paint.command(&machine::cork_command(env, "score team")),
+            paint.command(&machine::cork_command(env, "score require AREA"))
+        );
+    }
+
     println!();
-    println!("Read on this machine; nothing was sent. {} has the numbers.", paint.command(&machine::cork_command(env, "score --json")));
+    println!("Your sheet");
+    match sheet_meta.get("at").and_then(Value::as_f64).filter(|_| has_sheet) {
+        Some(at) => println!(
+            "  written {} by {} · {} · {} writes it again",
+            ago(started - at), text(&sheet_meta, "agent"), sheet_md_path(env).display(), paint.command(&machine::cork_command(env, "score --write"))
+        ),
+        None => println!(
+            "  none yet: {} has your own agent write one page on how you work with agents (about a minute, on your plan)",
+            paint.command(&machine::cork_command(env, "score --write"))
+        ),
+    }
+    println!();
+    if account(env).is_some() && upload_on(env) {
+        println!(
+            "Read on this machine. Each finished week's numbers (never prompts or code) go to your dashboard's You page; {} stops that. {} has the numbers.",
+            paint.command(&machine::cork_command(env, "score upload off")), paint.command(&machine::cork_command(env, "score --json"))
+        );
+    } else {
+        println!("Read on this machine; nothing was sent. {} has the numbers.", paint.command(&machine::cork_command(env, "score --json")));
+    }
     0
 }
 
@@ -991,6 +1614,91 @@ mod tests {
         // 9 of 10 blocks adapted to; 3 of 4 merges without a conflict fix
         assert!((by("Coordination") - 100.0 * (0.6 * 0.9 + 0.4 * 0.75)).abs() < 0.01);
         assert!(scored.iter().all(|(_, _, why)| !why.is_empty()), "every axis says what it came from");
+    }
+
+    fn home(name: &str) -> (PathBuf, Env) {
+        let home = std::env::temp_dir().join(format!("cork-score-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let env: Env = [("HOME".to_string(), home.to_string_lossy().to_string()), ("PATH".to_string(), String::new())].into_iter().collect();
+        (home, env)
+    }
+
+    #[test]
+    fn a_week_starts_on_monday_at_midnight_utc() {
+        let wednesday = epoch_of("2026-12-23T15:30:00.000Z").unwrap();
+        assert_eq!(day_key(monday_of(wednesday)), "2026-12-21");
+        let monday = epoch_of("2026-12-21T00:00:00.000Z").unwrap();
+        assert_eq!(monday_of(monday), monday);
+        assert_eq!(day_key(monday_of(monday - 1.0)), "2026-12-14", "a second earlier is the week before");
+        assert_eq!(week_label("2026-12-21"), "W52");
+    }
+
+    #[test]
+    fn a_move_is_ten_points_between_two_weeks_with_enough_sessions() {
+        let week = |sessions: u64, steering: f64, planning: f64| json!({"sessions": sessions, "axes": {"Steering": steering, "Planning": planning, "Execution": null}});
+        assert_eq!(moves(&week(5, 70.0, 40.0), &week(4, 58.0, 55.0)), vec!["Planning down 15", "Steering up 12"]);
+        assert!(moves(&week(5, 70.0, 40.0), &week(2, 20.0, 90.0)).is_empty(), "a thin week is never compared");
+        assert!(moves(&week(5, 70.0, 40.0), &week(5, 65.0, 45.0)).is_empty());
+    }
+
+    #[test]
+    fn a_weeks_numbers_carry_no_prompt_and_the_writer_never_sees_teammates() {
+        let typed = "Add a refund endpoint to billing.py that reverses a charge and records why, with a test";
+        let s = Session { prompts: vec![prompt_of(typed, 1.0, true)], tool_calls: 4, edits: 1, last_edit: 2.0, tests: vec![(3.0, true)], start: 1.0, end: 9.0, ..Default::default() };
+        let week = week_numbers(&[&s], &Shipping::default(), &CorkView::default());
+        assert_eq!(week["sessions"], json!(1));
+        assert!(week["axes"]["Execution"].is_number());
+        assert!(!week.to_string().contains("refund"), "{week}");
+        let report = json!({"score": 70, "missed": [{"user": "ann@x"}], "now": [{"user": "bob@x"}], "record": [{"repo": "github.com/acme/api"}]});
+        let input = sheet_input(&report, &[&s]);
+        assert!(input.contains("refund"), "the writer reads the person's own prompts");
+        assert!(!input.contains("ann@x") && !input.contains("bob@x") && !input.contains("acme"), "{input}");
+    }
+
+    #[test]
+    fn a_session_hears_a_move_once_a_week_and_the_sheet_offer_once() {
+        let (home, mut env) = home("note");
+        let this = monday_of(now());
+        let week = |steering: f64| json!({"sessions": 6, "score": 60, "axes": {"Steering": steering}});
+        let kept = json!({"weeks": {day_key(this - WEEK_S): week(75.0), day_key(this - 2.0 * WEEK_S): week(60.0)}});
+        crate::report::save_json(&weeks_path(&env), &kept);
+        let note = session_note(&env).unwrap();
+        assert!(note.contains("Steering up 15") && note.contains("score"), "{note}");
+        // no claude on this PATH: no offer of a sheet it could not write
+        assert_eq!(session_note(&env), None, "said once for the week");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for program in ["claude", "codex"] {
+            std::fs::write(bin.join(program), "").unwrap();
+        }
+        env.insert("PATH".into(), bin.to_string_lossy().to_string());
+        let offer = session_note(&env).unwrap();
+        assert!(offer.contains("score --write") && offer.contains("once"), "{offer}");
+        assert_eq!(session_note(&env), None, "offered once per machine");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_weeks_are_worked_out_from_the_transcripts_and_kept_without_an_account() {
+        let (home, env) = home("weeks");
+        let folder = home.join(".claude").join("projects").join("-repo");
+        std::fs::create_dir_all(&folder).unwrap();
+        // a session in the middle of last week
+        let at = monday_of(now()) - WEEK_S + 2.0 * DAY_S;
+        let iso = |t: f64| chrono::DateTime::from_timestamp(t as i64, 0).unwrap().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        write(&folder, "s1.jsonl", &[
+            json!({"type": "user", "timestamp": iso(at), "cwd": "/nowhere", "message": {"role": "user", "content": "Add a refund endpoint that reverses a charge and records the reason why"}}),
+            json!({"type": "assistant", "timestamp": iso(at + 30.0), "message": {"model": "claude-opus-5-5", "content": [{"type": "tool_use", "id": "t1", "name": "Edit", "input": {"file_path": "/nowhere/a.py"}}]}}),
+        ]);
+        assert_eq!(weeks_command(&env), 0);
+        let kept = kept_weeks(&env);
+        let last = kept.pointer(&format!("/weeks/{}", day_key(monday_of(now()) - WEEK_S))).cloned().unwrap();
+        assert_eq!(last["sessions"], json!(1), "{kept}");
+        assert_eq!(kept.pointer(&format!("/weeks/{}", day_key(monday_of(now()) - 2.0 * WEEK_S))).unwrap()["sessions"], json!(0));
+        assert!(kept.get("sent").is_none(), "no account: nothing sent");
+        assert!(!kept.to_string().contains("refund"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -248,6 +248,7 @@ pub fn run(args: Vec<String>) -> ! {
         "comms" => room::comms(&args[1..], &env),
         "evals" => evals::run(&args[1..], &env),
         "score" => score::run(&args[1..], &env),
+        "score-weeks" => score::weeks_command(&env),
         "merge-file" => mergefile::driver(&args[1..], &env),
         "merge" => mergefile::command(&args[1..], &env),
         "prs" => branchwatch::command(&args[1..], &env),

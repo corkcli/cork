@@ -1846,10 +1846,16 @@ fn run_session_start(hook_input: &Value, env: &Env) -> i32 {
     // the user Cork's AGENTS.md section (it never writes it unasked)
     // (only to a session with a person at it: a headless agent cannot ask)
     let fresh = !RESUME_SOURCES.contains(&text(hook_input, "source").as_str());
+    // or, when that has nothing to ask, what `cork score` has for them: the
+    // axes that moved last week, or the offer of a sheet (score.rs)
     if fresh && crate::machine::installed(env) && !crate::harness::headless(hook_input, env) {
         if let Some(ask) = crate::machine::agents_md_ask(&root, env) {
             said.push(ask);
+        } else if let Some(note) = crate::score::session_note(env) {
+            said.push(note);
         }
+        // each finished week's score, worked out detached once it is over
+        crate::score::spawn_weeks_if_due(env);
     }
     // no tip on how to message the others here: said at session start, it
     // made every agent announce its plan to every other (Study 8, second
