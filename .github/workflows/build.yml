@@ -97,12 +97,12 @@ jobs:
         run: |
           exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
           python scripts/free_smoke.py "free/target/release/cork$exe"
-      - name: The hooks against a recorded server (tests/)
+      - name: The hooks against a recorded server (hooks/tests/python/)
         env:
           CORK_NATIVE_INSTALL: "0"
         run: |
           pip install "pytest>=8"
-          python -m pytest tests -q -rf
+          python -m pytest hooks/tests/python -q -rf
 
   packages:
     name: npm, Python, VS Code, app

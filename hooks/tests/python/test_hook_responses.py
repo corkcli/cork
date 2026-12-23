@@ -29,7 +29,7 @@ def _context(result) -> str:
 
 # what the server expects, from the server's own source (envelope.rs)
 BLOCK_VERSION = int(re.search(r"pub const BLOCK_VERSION: i64 = (\d+);",
-                              (Path(__file__).resolve().parents[1] / "free" / "src" / "envelope.rs").read_text()).group(1))
+                              (Path(__file__).resolve().parents[3] / "free" / "src" / "envelope.rs").read_text()).group(1))
 
 # a hook command of the retired per-repo setup, as its settings carried it
 REPO_HOOK = ('b="${CLAUDE_PROJECT_DIR:-.}/.collide/bin/collide-hook"; [ -x "$b" ] || b="$(command -v collide-hook 2>/dev/null)"; '

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[3]
 # the version the server expects, from the server's own source (envelope.rs)
 HOOK_ARTIFACT_VERSION = int(re.search(r"pub const HOOK_ARTIFACT_VERSION: i64 = (\d+);",
                                       (REPO / "free" / "src" / "envelope.rs").read_text()).group(1))
