@@ -15,12 +15,13 @@
 //! until they share it; a shared sheet is read by the people in their
 //! workspaces (`GET /api/workspaces/{id}/score-sheets`).
 //!
-//! With the sheet comes the context anyone working in the person's repos
-//! needs to work the way they do: rules in the imperative, each with its
-//! evidence ("Run the full suite before calling a change done [before 9 of
-//! 11 pushes]"), a rule for one repo starting with its name. Cork hands it
-//! to the person's own sessions, and to their teammates' once shared, at
-//! session start in the repos it covers ([`ways_for`]).
+//! With the sheet comes how to work the way the person does: general rules
+//! anyone can follow in any codebase, in the imperative, each with its
+//! evidence ("Say what done looks like and how to check it before any work
+//! starts [corrected 6 times]"). Cork hands them to the person's own
+//! sessions, and to their teammates' once shared, at every session start,
+//! with what to do with them: work by them, and coach the person to ask the
+//! way they say ([`ways_for`]).
 //!
 //! A move is an axis that went up or down by [`MOVE`] points from one week
 //! to the next, both weeks with at least [`MIN_SESSIONS`] sessions: the
@@ -192,22 +193,9 @@ pub fn moves(last: &Value, prev: &Value) -> Vec<Value> {
     out
 }
 
-/// The sheet as the dashboard shows it.
-fn sheet_json(rec: &Value) -> Value {
-    match rec.get("sheet").filter(|s| !text(s, "markdown").is_empty()) {
-        Some(sheet) => json!({
-            "markdown": text(sheet, "markdown"), "at": sheet.get("at").cloned().unwrap_or(Value::Null),
-            "agent": text(sheet, "agent"), "score": sheet.get("score").cloned().unwrap_or(Value::Null),
-            "sessions": sheet.get("sessions").cloned().unwrap_or(Value::Null),
-            "shared": sheet.get("shared").and_then(Value::as_bool).unwrap_or(false),
-            "context": text(sheet, "context"),
-        }),
-        None => Value::Null,
-    }
-}
-
 /// A person's score for the You page: the last weeks, oldest first; the
-/// last finished week with its moves against the week before; their sheet.
+/// last finished week with its moves against the week before; their saved
+/// evals, newest first (`sheet`: the newest).
 pub fn view(store: &Store, uid: &str, now: f64) -> Value {
     let rec = record(store, uid);
     let weeks = combined(&rec);
@@ -226,7 +214,8 @@ pub fn view(store: &Store, uid: &str, now: f64) -> Value {
         "moves": moved,
         "latest": weeks.values().next_back().cloned(),
         "machines": rec.get("machines").and_then(Value::as_object).map(|m| m.len()).unwrap_or(0),
-        "sheet": sheet_json(&rec),
+        "evals": evals_of(&rec).iter().map(|(key, e)| eval_json(store, key, e)).collect::<Vec<_>>(),
+        "sheet": evals_of(&rec).first().map(|(key, e)| eval_json(store, key, e)).unwrap_or(Value::Null),
         "min_sessions": MIN_SESSIONS,
         "move": MOVE,
     })
@@ -248,87 +237,190 @@ pub fn digest_line(store: &Store, uid: &str, at: f64) -> Option<String> {
     Some(format!("Your Cork eval: {score}{change}{moved}."))
 }
 
-/// Put the sheet on Cork, replace it, or share it or not: `{markdown?,
-/// agent?, score?, sessions?, shared?}`. A new sheet keeps whether the
-/// last one was shared.
-pub fn save_sheet(store: &Store, uid: &str, body: &Value, now: f64) -> Result<Value, String> {
+/// Where a saved eval holds: one `server`, or one `repo` in a server. One
+/// eval per place: saving there again replaces it (and keeps whether it was
+/// shared and what it is for).
+fn scope_key(kind: &str, workspace: &str, repo: &str) -> String {
+    match kind {
+        "repo" => format!("repo:{workspace}:{}", repo_key(repo)),
+        _ => format!("server:{workspace}"),
+    }
+}
+
+/// A repo as evals compare it: `github.com/acme/api`, whatever its spelling.
+fn repo_key(repo: &str) -> String {
+    let r = repo.trim().to_ascii_lowercase();
+    let r = r.split('#').next().unwrap_or(&r).trim_end_matches('/').trim_end_matches(".git");
+    r.strip_prefix("https://").or_else(|| r.strip_prefix("http://")).unwrap_or(r).to_string()
+}
+
+/// A person's saved evals, by place, newest first.
+fn evals_of(rec: &Value) -> Vec<(String, Value)> {
+    let mut out: Vec<(String, Value)> = rec.get("evals").and_then(Value::as_object).into_iter().flatten()
+        .filter(|(_, e)| !text(e, "markdown").is_empty())
+        .map(|(k, e)| (k.clone(), e.clone()))
+        .collect();
+    out.sort_by(|a, b| b.1.get("at").and_then(Value::as_f64).unwrap_or(0.0).total_cmp(&a.1.get("at").and_then(Value::as_f64).unwrap_or(0.0)));
+    out
+}
+
+/// A saved eval as the dashboard shows it, with where it holds.
+fn eval_json(store: &Store, key: &str, e: &Value) -> Value {
+    let kind = if text(e, "kind") == "repo" { "repo" } else { "server" };
+    let workspace = text(e, "workspace");
+    let workspace_name = crate::workspaces::get(store, workspace).map(|w| crate::text(&w, "name")).unwrap_or_default();
+    json!({
+        "key": key,
+        "markdown": text(e, "markdown"), "context": text(e, "context"), "description": text(e, "description"),
+        "at": e.get("at").cloned().unwrap_or(Value::Null), "agent": text(e, "agent"),
+        "score": e.get("score").cloned().unwrap_or(Value::Null), "sessions": e.get("sessions").cloned().unwrap_or(Value::Null),
+        "shared": e.get("shared").and_then(Value::as_bool).unwrap_or(false),
+        "scope": {"kind": kind, "workspace": workspace, "workspace_name": workspace_name, "repo": text(e, "repo")},
+    })
+}
+
+/// Where a save goes, from `{server?, repo?}`: a server by its id or its
+/// name among the person's, else the one their credential is for (else
+/// their only one); with a repo, that repo in the server named, else in
+/// theirs that has it (the credential's own first).
+fn resolve_scope(store: &Store, uid: &str, bound: &str, body: &Value) -> Result<(String, String, String), String> {
+    let (server, repo) = (text(body, "server").trim(), text(body, "repo").trim());
+    let mine = crate::workspaces::list_for(store, uid);
+    let names = || mine.iter().map(|w| crate::text(w, "name")).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", ");
+    if server.is_empty() && repo.is_empty() {
+        let only = (mine.len() == 1).then(|| crate::text(&mine[0], "id"));
+        let workspace = Some(bound.to_string()).filter(|b| !b.is_empty()).or(only)
+            .ok_or_else(|| format!("say which server it is for with --server (yours: {})", names()))?;
+        return Ok(("server".into(), workspace, String::new()));
+    }
+    let named = |w: &Value| crate::text(w, "id") == server || crate::text(w, "name").eq_ignore_ascii_case(server);
+    let workspace = if server.is_empty() {
+        None
+    } else {
+        match mine.iter().find(|w| named(w)) {
+            Some(w) => Some(crate::text(w, "id")),
+            None => return Err(format!("no server of yours is called {server} (yours: {})", names())),
+        }
+    };
+    if repo.is_empty() {
+        return Ok(("server".into(), workspace.unwrap_or_default(), String::new()));
+    }
+    let has = |ws: &str| crate::workspaces::repos(store, ws, false).iter().any(|r| repo_key(r) == repo_key(repo));
+    let workspace = match workspace {
+        Some(ws) => ws,
+        None => {
+            let mut ids: Vec<String> = mine.iter().map(|w| crate::text(w, "id")).collect();
+            ids.sort_by_key(|id| id != bound);
+            ids.iter().find(|ws| has(ws)).cloned().or_else(|| Some(bound.to_string()).filter(|b| !b.is_empty()))
+                .ok_or_else(|| format!("{repo} is in none of your servers: name one with --server"))?
+        }
+    };
+    Ok(("repo".into(), workspace, repo_key(repo)))
+}
+
+/// Save an eval to Cork (`{markdown, context?, agent?, score?, sessions?,
+/// description?, server?, repo?}`), or change one's description or whether
+/// it is shared (`{shared?, description?, server?, repo?}` or `{key, …}`).
+/// Private until shared.
+pub fn save_sheet(store: &Store, uid: &str, bound: &str, body: &Value, now: f64) -> Result<Value, String> {
     let mut rec = record(store, uid);
+    let key = match text(body, "key") {
+        "" => {
+            let (kind, workspace, repo) = resolve_scope(store, uid, bound, body)?;
+            scope_key(&kind, &workspace, &repo)
+        }
+        key => key.to_string(),
+    };
+    let mut entry = evals_of(&rec).into_iter().find(|(k, _)| *k == key).map(|(_, e)| e);
     let markdown = text(body, "markdown").trim();
     if !markdown.is_empty() {
-        if markdown.len() > SHEET_MAX {
-            return Err(format!("a sheet is at most {SHEET_MAX} characters"));
-        }
         let context = text(body, "context").trim();
-        if context.len() > SHEET_MAX {
-            return Err(format!("its rules are at most {SHEET_MAX} characters"));
+        if markdown.len() > SHEET_MAX || context.len() > SHEET_MAX {
+            return Err(format!("a sheet and its rules are at most {SHEET_MAX} characters each"));
         }
-        let shared = rec.pointer("/sheet/shared").and_then(Value::as_bool).unwrap_or(false);
-        rec["sheet"] = json!({
+        let (kind, workspace, repo) = match key.split(':').collect::<Vec<_>>().as_slice() {
+            ["repo", ws, repo @ ..] => ("repo".to_string(), ws.to_string(), repo.join(":")),
+            [_, ws, ..] => ("server".to_string(), ws.to_string(), String::new()),
+            _ => return Err("an eval is saved to a server".into()),
+        };
+        let shared = entry.as_ref().and_then(|e| e.get("shared")).and_then(Value::as_bool).unwrap_or(false);
+        let description = entry.as_ref().map(|e| text(e, "description").to_string()).unwrap_or_default();
+        entry = Some(json!({
             "markdown": markdown, "context": context, "at": now, "agent": text(body, "agent").chars().take(40).collect::<String>(),
             "score": body.get("score").and_then(Value::as_f64), "sessions": body.get("sessions").and_then(Value::as_u64),
-            "shared": shared,
-        });
-    } else if sheet_json(&rec).is_null() {
-        return Err("no sheet yet: cork eval --write writes one".into());
+            "shared": shared, "description": description, "kind": kind, "workspace": workspace, "repo": repo,
+        }));
+    }
+    let Some(mut entry) = entry else {
+        return Err("no eval saved there yet: cork eval --write --save writes one and saves it".into());
+    };
+    if let Some(description) = body.get("description").and_then(Value::as_str) {
+        entry["description"] = json!(description.trim().chars().take(200).collect::<String>());
     }
     if let Some(shared) = body.get("shared").and_then(Value::as_bool) {
-        rec["sheet"]["shared"] = json!(shared);
+        entry["shared"] = json!(shared);
     }
+    if !rec.get("evals").is_some_and(Value::is_object) {
+        rec["evals"] = json!({});
+    }
+    rec["evals"][&key] = entry.clone();
     let _ = store.kv_put(BUCKET, uid, &rec, now);
-    Ok(sheet_json(&rec))
+    Ok(eval_json(store, &key, &entry))
 }
 
-pub fn delete_sheet(store: &Store, uid: &str, now: f64) {
+/// Take one saved eval off Cork (the copy on the machine stays).
+pub fn delete_sheet(store: &Store, uid: &str, key: &str, now: f64) {
     let mut rec = record(store, uid);
-    if let Some(map) = rec.as_object_mut() {
-        map.remove("sheet");
+    if let Some(map) = rec.get_mut("evals").and_then(Value::as_object_mut) {
+        map.remove(key);
     }
     let _ = store.kv_put(BUCKET, uid, &rec, now);
 }
 
-/// Whether a rule line holds in `repo`: one that starts with a repository's
-/// name (`cork-cloud: …`, `acme/api: …`) holds only there; any other, in
-/// every repo.
-fn holds_in(line: &str, repo: &str) -> bool {
-    static NAMED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let named = NAMED.get_or_init(|| {
-        regex::Regex::new(r"^\s*(?:\d+[.)]|[-*])\s+(?:\*\*|`)?([A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)?(?:,\s*[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)?)*)(?:\*\*|`)?:\s").expect("a rule's repo")
-    });
-    let Some(names) = named.captures(line).and_then(|c| c.get(1)).map(|m| m.as_str().to_ascii_lowercase()) else { return true };
-    let repo = repo.trim_end_matches(".git").to_ascii_lowercase();
-    let last = repo.rsplit('/').next().unwrap_or("");
-    let names: Vec<&str> = names.split(',').map(str::trim).collect();
-    // a word before a colon that names no repo ("Tests: …") is a general rule's
-    let looks_like_repo = names.len() > 1 || names.iter().any(|n| n.contains('/') || n.contains('-') || n.contains('.') || *n == last);
-    !looks_like_repo || names.iter().any(|n| repo.ends_with(&format!("/{n}")) || last == *n)
+/// Whether a saved eval holds for a session in `repo_id` of `workspace`.
+fn holds_for(e: &Value, workspace: &str, repo_id: &str) -> bool {
+    text(e, "workspace") == workspace && (text(e, "kind") != "repo" || repo_key(text(e, "repo")) == repo_key(repo_id))
 }
 
-/// The ways of working a session in `repo_id` follows, at its start: the
-/// rules from the person's own saved eval and from each teammate's shared
-/// one, those that hold in every repo or in this one, under their section
-/// headings, at most [`WAYS_LINES`] rules in all. "" when there are none.
+fn place_of(store: &Store, e: &Value) -> String {
+    let scope = eval_json(store, "", e)["scope"].clone();
+    let server = Some(text(&scope, "workspace_name")).filter(|n| !n.is_empty()).unwrap_or(text(&scope, "workspace")).to_string();
+    match text(e, "kind") {
+        "repo" => format!("for {} in {server}", text(e, "repo")),
+        _ => format!("for the server {server}"),
+    }
+}
+
+/// How to work, at a session start in `repo_id` of `workspace`: the rules
+/// from the person's own saved evals and from each teammate's shared ones,
+/// those that hold here (this server, this repo; the repo's first), under their section headings, at most
+/// [`WAYS_LINES`] in all, with what the agent does with them: work by them,
+/// and coach the person it works with to ask the way they say (a question
+/// for what a request leaves out, a sharper request offered, what a change
+/// would touch said before it). "" when none.
 pub fn ways_for(store: &Store, workspace: &str, uid: &str, repo_id: &str) -> String {
     let mut blocks: Vec<String> = Vec::new();
     let mut left = WAYS_LINES;
-    let mut people: Vec<(bool, String, Value)> = crate::workspaces::members(store, workspace)
-        .iter()
-        .filter_map(|m| {
-            let who = crate::text(m, "uid");
-            let sheet = record(store, &who).get("sheet").cloned()?;
-            let mine = who == uid;
-            let shared = sheet.get("shared").and_then(Value::as_bool) == Some(true);
-            (!text(&sheet, "context").is_empty() && (mine || shared)).then(|| {
-                let name = Some(crate::text(m, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| crate::text(m, "email"));
-                (mine, name, sheet)
-            })
-        })
-        .collect();
+    let mut found: Vec<(bool, u8, String, Value)> = Vec::new();
+    for m in crate::workspaces::members(store, workspace) {
+        let who = crate::text(&m, "uid");
+        let mine = who == uid;
+        let name = Some(crate::text(&m, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| crate::text(&m, "email"));
+        for (_, e) in evals_of(&record(store, &who)) {
+            let shared = e.get("shared").and_then(Value::as_bool) == Some(true);
+            if text(&e, "context").is_empty() || !(mine || shared) || !holds_for(&e, workspace, repo_id) {
+                continue;
+            }
+            let specific = u8::from(text(&e, "kind") != "repo");
+            found.push((mine, specific, name.clone(), e));
+        }
+    }
     // your own first: they are how you asked your agents to work
-    people.sort_by_key(|(mine, _, _)| !mine);
-    for (mine, name, sheet) in people {
+    found.sort_by_key(|(mine, specific, _, _)| (!mine, *specific));
+    for (mine, _, name, e) in found {
         let mut lines: Vec<String> = Vec::new();
         let mut heading: Option<String> = None;
-        for line in text(&sheet, "context").lines() {
+        for line in text(&e, "context").lines() {
             let t = line.trim();
             if t.starts_with("# ") || t.is_empty() {
                 continue;
@@ -337,8 +429,8 @@ pub fn ways_for(store: &Store, workspace: &str, uid: &str, repo_id: &str) -> Str
                 heading = Some(h.trim().to_string());
                 continue;
             }
-            if left == 0 || !holds_in(t, repo_id) {
-                continue;
+            if left == 0 {
+                break;
             }
             if let Some(h) = heading.take() {
                 lines.push(format!("{h}:"));
@@ -347,34 +439,42 @@ pub fn ways_for(store: &Store, workspace: &str, uid: &str, repo_id: &str) -> Str
             left -= 1;
         }
         if lines.iter().any(|l| l.starts_with("  ")) {
-            let whose = if mine { "your own Cork eval".to_string() } else { format!("{name}'s shared Cork eval") };
-            blocks.push(format!("From {whose}:\n{}", lines.join("\n")));
+            let whose = if mine { "your own Cork eval".to_string() } else { format!("{name}'s Cork eval") };
+            let about = match text(&e, "description") {
+                "" => String::new(),
+                d => format!(": {d}"),
+            };
+            blocks.push(format!("From {whose}, {}{about}:\n{}", place_of(store, &e), lines.join("\n")));
         }
     }
     if blocks.is_empty() {
         return String::new();
     }
     format!(
-        "Cork: how work is done in this repo, from the Cork evals here. Follow these rules unless the user says otherwise; the \
-evidence in brackets says where each one comes from.\n{}",
+        "Cork: how work is done here, from the Cork evals in this server. Work by these rules unless the user says otherwise, \
+and help the person you work with work this way too: when a request leaves out what the Prompting rules say a request has (the \
+outcome, the scope, what to leave alone, how to check it), ask for it in one short question each before you start, and offer a \
+sharper version of the request when it would help; when a change would reach further than they said (other files, callers, \
+data, a push), say what it would affect and let them confirm. The evidence in brackets says where each rule comes from.\n{}",
         blocks.join("\n")
     )
 }
 
-/// The sheets a workspace's members shared, newest first.
+/// The evals a server's members shared for it (the server, or a repo in
+/// it), newest first.
 pub fn shared_sheets(store: &Store, workspace: &str) -> Vec<Value> {
-    let mut out: Vec<Value> = crate::workspaces::members(store, workspace)
-        .iter()
-        .filter_map(|m| {
-            let uid = crate::text(m, "uid");
-            let sheet = sheet_json(&record(store, &uid));
-            (sheet.get("shared").and_then(Value::as_bool) == Some(true)).then(|| {
-                let email = crate::text(m, "email");
-                let label = if email.is_empty() { uid.clone() } else { email };
-                json!({"who": {"uid": uid, "label": label, "name": crate::text(m, "name")}, "sheet": sheet})
-            })
-        })
-        .collect();
+    let mut out: Vec<Value> = Vec::new();
+    for m in crate::workspaces::members(store, workspace) {
+        let uid = crate::text(&m, "uid");
+        let email = crate::text(&m, "email");
+        let label = if email.is_empty() { uid.clone() } else { email };
+        for (key, e) in evals_of(&record(store, &uid)) {
+            let shared = e.get("shared").and_then(Value::as_bool) == Some(true);
+            if shared && text(&e, "workspace") == workspace {
+                out.push(json!({"who": {"uid": uid, "label": label, "name": crate::text(&m, "name")}, "sheet": eval_json(store, &key, &e)}));
+            }
+        }
+    }
     out.sort_by(|a, b| b.pointer("/sheet/at").and_then(Value::as_f64).unwrap_or(0.0).total_cmp(&a.pointer("/sheet/at").and_then(Value::as_f64).unwrap_or(0.0)));
     out
 }
@@ -387,6 +487,11 @@ fn refuse(status: StatusCode, error: &str) -> (StatusCode, Json<Value>) {
 
 fn uid_of(app: &App, headers: &HeaderMap, now: f64) -> Option<String> {
     app.dashboard_auth.principal_of(&app.store, headers, "", now).map(|p| p.uid).filter(|u| !u.is_empty())
+}
+
+/// The caller and the server their credential is bound to ("" for none).
+fn caller_of(app: &App, headers: &HeaderMap, now: f64) -> Option<(String, String)> {
+    app.dashboard_auth.principal_of(&app.store, headers, "", now).filter(|p| !p.uid.is_empty()).map(|p| (p.uid, p.workspace))
 }
 
 /// GET /api/me/score: the caller's weeks, moves and sheet.
@@ -407,21 +512,26 @@ pub async fn api_save_weeks(State(app): State<Arc<App>>, headers: HeaderMap, Jso
     }
 }
 
-/// PUT /api/me/score/sheet {markdown?, agent?, score?, sessions?, shared?};
-/// DELETE takes it off Cork.
+/// POST|PUT /api/me/score/sheet {markdown?, context?, agent?, score?,
+/// sessions?, description?, shared?, server?, repo? | key?}: save an eval
+/// where it holds, or change one; DELETE ?key=… takes one off Cork.
 pub async fn api_save_sheet(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
     let now = crate::store::now();
-    let Some(uid) = uid_of(&app, &headers, now) else { return refuse(StatusCode::UNAUTHORIZED, "unauthorized") };
-    match save_sheet(&app.store, &uid, &body, now) {
+    let Some((uid, bound)) = caller_of(&app, &headers, now) else { return refuse(StatusCode::UNAUTHORIZED, "unauthorized") };
+    match save_sheet(&app.store, &uid, &bound, &body, now) {
         Ok(sheet) => (StatusCode::OK, Json(json!({"ok": true, "sheet": sheet}))),
         Err(why) => refuse(StatusCode::BAD_REQUEST, &why),
     }
 }
 
-pub async fn api_delete_sheet(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<Value>) {
+pub async fn api_delete_sheet(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Query<Value>) -> (StatusCode, Json<Value>) {
     let now = crate::store::now();
     let Some(uid) = uid_of(&app, &headers, now) else { return refuse(StatusCode::UNAUTHORIZED, "unauthorized") };
-    delete_sheet(&app.store, &uid, now);
+    let key = text(&query, "key").to_string();
+    if key.is_empty() {
+        return refuse(StatusCode::BAD_REQUEST, "pass ?key= (the eval's, from /api/me/score)");
+    }
+    delete_sheet(&app.store, &uid, &key, now);
     (StatusCode::OK, Json(json!({"ok": true})))
 }
 
@@ -508,47 +618,86 @@ mod tests {
         assert_eq!(moves(&full, &week(55.0, 5, 40.0)).len(), 1);
     }
 
-    #[test]
-    fn a_session_hears_its_own_rules_and_the_shared_ones_that_hold_in_its_repo() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let now = crate::store::now();
+    fn servers(store: &Store) {
+        store.kv_put("ws", "ws", &json!({"id": "ws", "name": "Acme", "owner": "u1", "created": 1.0}), 0.0).unwrap();
+        store.kv_put("ws", "ws2", &json!({"id": "ws2", "name": "Side", "owner": "u1", "created": 2.0}), 0.0).unwrap();
         for (uid, email) in [("u1", "kevin@x.dev"), ("u2", "ann@x.dev"), ("u3", "bob@x.dev")] {
             store.kv_put("member", &format!("ws/{uid}"), &json!({"uid": uid, "email": email, "role": "member", "repos": "*"}), 0.0).unwrap();
+            store.kv_put("uws", &format!("{uid}/ws"), &json!({"workspace": "ws"}), 0.0).unwrap();
         }
-        let rules = "# Working in these repos\n## Before you call it done\n1. Run the full suite before calling a change done. [before 9 of 11 pushes]\n2. cork-cloud: Run npx tsc --noEmit in nextjs-app/. [before 32 pushes]\n3. corkcli/cork: Run cargo test in hooks/. [written in AGENTS.md]\n## Never\n1. Tests: never skip them. [corrected 3 times]\n";
-        save_sheet(&store, "u1", &json!({"markdown": "# How you work", "context": rules}), now).unwrap();
-        save_sheet(&store, "u2", &json!({"markdown": "# How you work", "context": "## Never\n1. Never push to main. [refused 3 times]"}), now).unwrap();
-        save_sheet(&store, "u3", &json!({"markdown": "# How you work", "context": "## Never\n1. Never force-push. [refused 2 times]"}), now).unwrap();
-        save_sheet(&store, "u3", &json!({"shared": true}), now).unwrap();
-        let mine = ways_for(&store, "ws", "u1", "github.com/corkcli/cork-cloud");
-        assert!(mine.contains("From your own Cork eval") && mine.contains("Run the full suite") && mine.contains("npx tsc"), "{mine}");
-        assert!(!mine.contains("cargo test in hooks"), "another repo's rule stays there: {mine}");
-        assert!(mine.contains("Tests: never skip them"), "a word before a colon is no repo: {mine}");
-        assert!(mine.contains("Never force-push") && !mine.contains("push to main"), "only what teammates shared: {mine}");
-        assert!(mine.find("your own").unwrap() < mine.find("bob@x.dev's").unwrap(), "{mine}");
-        assert!(holds_in("18. cork-cloud, cocoa: Read the guide first. [written in AGENTS.md]", "github.com/cocoafolk/cocoa"));
-        assert!(!holds_in("18. cork-cloud, cocoa: Read the guide first. [written in AGENTS.md]", "github.com/corkcli/cork"));
-        let anns = ways_for(&store, "ws", "u2", "github.com/corkcli/cork");
-        assert!(anns.contains("Never push to main") && anns.contains("Never force-push") && !anns.contains("Run the full suite"), "kevin never shared his: {anns}");
-        assert_eq!(ways_for(&store, "other", "u1", "github.com/corkcli/cork-cloud"), "");
+        store.kv_put("uws", "u1/ws2", &json!({"workspace": "ws2"}), 0.0).unwrap();
+        store.kv_put("member", "ws2/u1", &json!({"uid": "u1", "email": "kevin@x.dev", "role": "owner", "repos": "*"}), 0.0).unwrap();
+        store.kv_put("ghrepo", "ws:github.com/acme/api", &json!({"repo_id": "github.com/acme/api"}), 0.0).unwrap();
     }
 
     #[test]
-    fn a_sheet_is_private_until_shared_and_a_new_one_keeps_the_choice() {
+    fn an_eval_is_saved_where_it_holds_with_what_it_is_for() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        servers(&store);
         let now = crate::store::now();
-        assert!(save_sheet(&store, "u1", &json!({"shared": true}), now).is_err(), "nothing to share yet");
-        let sheet = save_sheet(&store, "u1", &json!({"markdown": "# How Ann works", "agent": "Claude Code", "score": 71}), now).unwrap();
+        assert!(save_sheet(&store, "u1", "", &json!({"markdown": "# How you work"}), now).unwrap_err().contains("--server"), "two servers: say which");
+        let here = save_sheet(&store, "u1", "ws2", &json!({"markdown": "# How you work", "context": "## Never\n1. Never push to main."}), now).unwrap();
+        assert_eq!((here["key"].clone(), here["scope"]["kind"].clone(), here["scope"]["workspace_name"].clone()), (json!("server:ws2"), json!("server"), json!("Side")), "the credential's server");
+        let server = save_sheet(&store, "u1", "", &json!({"markdown": "# How you work at Acme", "server": "acme", "description": "for the API team"}), now + 1.0).unwrap();
+        assert_eq!((server["key"].clone(), server["scope"]["workspace_name"].clone(), server["description"].clone()), (json!("server:ws"), json!("Acme"), json!("for the API team")));
+        let repo = save_sheet(&store, "u1", "", &json!({"markdown": "# How you work on the API", "repo": "https://github.com/Acme/api.git"}), now + 2.0).unwrap();
+        assert_eq!(repo["key"], json!("repo:ws:github.com/acme/api"), "the server that has the repo");
+        assert!(save_sheet(&store, "u1", "", &json!({"markdown": "x", "server": "nope"}), now).unwrap_err().contains("Acme"), "says which servers there are");
+        assert!(save_sheet(&store, "u1", "", &json!({"markdown": "x", "repo": "github.com/acme/web"}), now).is_err(), "a repo no server has, with no server named");
+        let again = save_sheet(&store, "u1", "", &json!({"markdown": "# Again", "server": "ws"}), now + 3.0).unwrap();
+        assert_eq!(again["description"], json!("for the API team"), "saving to the same place replaces it and keeps its description");
+        let v = view(&store, "u1", now + 4.0);
+        assert_eq!(v["evals"].as_array().unwrap().len(), 3);
+        assert_eq!(v["sheet"]["markdown"], json!("# Again"), "the newest first");
+        delete_sheet(&store, "u1", "server:ws", now);
+        assert_eq!(view(&store, "u1", now)["evals"].as_array().unwrap().len(), 2);
+        assert!(view(&store, "u1", now)["evals"].as_array().unwrap().iter().any(|e| e["scope"]["kind"] == "repo"));
+    }
+
+    #[test]
+    fn a_session_hears_the_rules_that_hold_where_it_works_with_how_to_coach() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        servers(&store);
+        let now = crate::store::now();
+        let rules = "# How to work\n## Prompting\n1. Say what done looks like and how to check it before any work starts. [corrected 6 times]\n";
+        save_sheet(&store, "u1", "", &json!({"markdown": "# Me", "context": rules, "server": "Acme"}), now).unwrap();
+        save_sheet(&store, "u1", "", &json!({"markdown": "# Me on the API", "context": "## Before you call it done\n1. Run the contract tests. [written in AGENTS.md]", "repo": "github.com/acme/api", "description": "API work"}), now).unwrap();
+        save_sheet(&store, "u2", "ws", &json!({"markdown": "# Ann", "context": "## Never\n1. Never push to main. [refused 3 times]"}), now).unwrap();
+        save_sheet(&store, "u3", "", &json!({"markdown": "# Bob", "context": "## Never\n1. Never force-push. [refused 2 times]", "server": "ws", "shared": true}), now).unwrap();
+        save_sheet(&store, "u3", "", &json!({"server": "ws", "shared": true}), now).unwrap();
+        let api = ways_for(&store, "ws", "u1", "github.com/acme/api");
+        assert!(api.contains("Say what done looks like") && api.contains("Run the contract tests") && api.contains("API work"), "{api}");
+        assert!(api.find("contract tests").unwrap() < api.find("Say what done").unwrap(), "the repo's eval before the general one: {api}");
+        assert!(api.contains("ask for it in one short question") && api.contains("say what it would affect"), "how to coach: {api}");
+        assert!(api.contains("Never force-push") && !api.contains("push to main"), "only what teammates shared: {api}");
+        let web = ways_for(&store, "ws", "u1", "github.com/acme/web");
+        assert!(web.contains("Say what done looks like") && !web.contains("contract tests"), "a repo's eval stays in its repo: {web}");
+        save_sheet(&store, "u1", "", &json!({"markdown": "# Me on Side", "context": "## Never\n1. Never deploy on Fridays.", "server": "Side"}), now).unwrap();
+        let side = ways_for(&store, "ws2", "u1", "github.com/side/app");
+        assert!(side.contains("Never deploy on Fridays") && !side.contains("Say what done looks like") && !side.contains("force-push"), "each server has its own: {side}");
+        assert_eq!(ways_for(&store, "other", "u1", "github.com/acme/api"), "");
+        let team = shared_sheets(&store, "ws");
+        assert_eq!(team.len(), 1);
+        assert_eq!(team[0]["sheet"]["scope"]["kind"], json!("server"));
+    }
+
+    #[test]
+    fn an_eval_is_private_until_shared_and_saving_again_keeps_the_choice() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        servers(&store);
+        let now = crate::store::now();
+        assert!(save_sheet(&store, "u1", "ws", &json!({"shared": true}), now).is_err(), "nothing to share yet");
+        let sheet = save_sheet(&store, "u1", "ws", &json!({"markdown": "# How Kevin works", "agent": "Claude Code", "score": 71}), now).unwrap();
         assert_eq!(sheet["shared"], json!(false));
-        store.kv_put("member", "ws/u1", &json!({"uid": "u1", "email": "ann@x.dev", "role": "member", "repos": "*"}), 0.0).unwrap();
         assert!(shared_sheets(&store, "ws").is_empty(), "private until shared");
-        save_sheet(&store, "u1", &json!({"shared": true}), now).unwrap();
+        save_sheet(&store, "u1", "ws", &json!({"shared": true}), now).unwrap();
         let shared = shared_sheets(&store, "ws");
-        assert_eq!((shared.len(), shared[0]["who"]["label"].clone()), (1, json!("ann@x.dev")));
-        let again = save_sheet(&store, "u1", &json!({"markdown": "# How Ann works now"}), now + 1.0).unwrap();
+        assert_eq!((shared.len(), shared[0]["who"]["label"].clone()), (1, json!("kevin@x.dev")));
+        let again = save_sheet(&store, "u1", "ws", &json!({"markdown": "# How Kevin works now"}), now + 1.0).unwrap();
         assert_eq!(again["shared"], json!(true), "rewriting it keeps it shared");
-        assert!(save_sheet(&store, "u1", &json!({"markdown": "x".repeat(SHEET_MAX + 1)}), now).is_err());
-        delete_sheet(&store, "u1", now);
+        assert!(save_sheet(&store, "u1", "ws", &json!({"markdown": "x".repeat(SHEET_MAX + 1)}), now).is_err());
+        delete_sheet(&store, "u1", "server:ws", now);
         assert_eq!(view(&store, "u1", now)["sheet"], Value::Null);
     }
+
 }

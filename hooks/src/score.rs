@@ -21,8 +21,11 @@
 //!   cork eval [--since 30d] [--json]
 //!   cork eval --write [--save|--share]
 //!                                 your agent writes your sheet (and keeps it on Cork)
-//!   cork eval --save | --share | --unshare
-//!                                 put it on your dashboard; teammates read it once shared
+//!   cork eval --save | --share | --unshare [--server NAME] [--repo [REPO]] [--desc "…"]
+//!                                 keep it for a server (this machine's, or the one named) or
+//!                                 one repo in it; teammates there read it once shared
+//!   --repo [REPO], with no value the repo it runs in: the eval reads only the work in it and
+//!                                 is about what works best there; --desc says what it is for
 //!   cork eval team [--json]     everyone's record in this repo, and the bar
 //!   cork eval require AREA [--changes N] [--undone-at-most P%] | drop AREA | watch | enforce
 //!   cork eval upload on|off     each finished week's numbers to your dashboard (on)
@@ -35,7 +38,9 @@
 //! they have an account and `upload` is on; the sheet goes only when they
 //! put it there. Writing the sheet runs their own `claude` or `codex` on
 //! their plan, with no tools and no hooks, and hands it their score and a
-//! sample of their prompts.
+//! sample of their prompts, and what ways.rs read about how they work: it
+//! writes the page about them and, beside it, how to work the way they do
+//! as rules anyone can follow in any codebase.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -807,7 +812,8 @@ fn cork_view(env: &Env, roots: &[(PathBuf, f64)], my_paths: &BTreeSet<String>, m
             let fresh = row.get("last_activity_s").and_then(Value::as_f64).is_some_and(|s| s < 900.0);
             let key = format!("{}#{}#{}", text(row, "user"), text(row, "session"), text(row, "repo_id"));
             if (row.get("live").and_then(Value::as_bool) == Some(true) || fresh) && now_seen.insert(key) {
-                let repo = Some(text(row, "repo_id")).filter(|r| !r.is_empty()).unwrap_or_else(|| cfg.repo_id.clone());
+                // the name it has now: a renamed repo's history stays under its first one
+                let repo = [text(row, "repo_name"), text(row, "repo_id")].into_iter().find(|r| !r.is_empty()).unwrap_or_else(|| cfg.repo_id.clone());
                 view.now.push(json!({
                     "repo": repo, "user": text(row, "user"), "task": text(row, "task"),
                     "path": text(row, "current_path"), "mine": mine(&text(row, "user")),
@@ -957,9 +963,10 @@ pub(crate) fn ago(seconds: f64) -> String {
     if seconds < 3600.0 { format!("{}m ago", (seconds / 60.0).max(1.0) as i64) } else if seconds < 86_400.0 { format!("{}h ago", (seconds / 3600.0) as i64) } else { format!("{}d ago", (seconds / 86_400.0) as i64) }
 }
 
-fn bar(score: f64) -> String {
+/// A score's bar, in its band's colour, its empty part grey.
+fn paint_bar(paint: &machine::Paint, score: f64) -> String {
     let full = (score / 10.0).round().clamp(0.0, 10.0) as usize;
-    format!("{}{}", "█".repeat(full), "░".repeat(10 - full))
+    format!("{}{}", paint.band(score, &"█".repeat(full)), paint.dim(&"░".repeat(10 - full)))
 }
 
 /// The most agents at work at once: overlapping main sessions.
@@ -1285,19 +1292,29 @@ Three numbered, specific changes, each tied to one of the five axes, saying how 
 In part one never quote a prompt word for word (the phrases they say most you may quote), and name no files, repositories, \
 companies or people.\n\
 \n\
-Then a line with only --- on it, and part two: the context anyone working in these repositories needs to work the way this \
-developer does, person or agent, written as rules for them, never about the developer:\n\
+Then a line with only --- on it, and part two: how to work the way this developer does, for anyone, person or agent, in \
+any codebase. Write it as rules for them, never about the developer, and keep every rule general: it must hold in any \
+repository, so name no repositories, folders, files or products; a command may appear only as an example of a kind of check \
+(\"run the type checker and the test suite, e.g. `tsc`, `cargo test`, before calling a change done\"). Turn a rule written for \
+one repository into what it says about working in general, or leave it out.\n\
 \n\
-# Working in these repos\n\
-Short sections, only the ones with something to say, in this order: ## Before you call it done, ## Never, ## How the code \
-and commits look, ## How to work with the person, ## Go carefully in. Under each, numbered rules, one line each, in the \
-imperative (\"Run `cargo test --release --no-fail-fast` in hooks/ before calling a change done.\"), each ending with its \
-evidence in square brackets: [written in CLAUDE.md], [corrected 6 times], [before 9 of 11 pushes], [refused 3 times], \
-[2 of 9 changes undone]. A rule that holds in one repository starts with its name and a colon (\"cork-cloud: Never write to the \
-production database.\"). Take rules from the written rules first, then from what the corrections, refusals, checks, commits and \
-review comments show. Never make up a rule the data does not support; merge rules that say the same; at most 30. In part two \
-you may name repositories, folders, files, commands and tools, but never people, customers or other companies, email \
-addresses, URLs or secrets, and no rule about Cork's own protocol.\n\
+# How to work\n\
+Sections, only the ones with something to say, in this order:\n\
+## Prompting: what a request to an agent says before any work starts, from their strongest first prompts and from what their \
+corrections had to add afterwards (the outcome wanted, the scope, what to leave alone, how to check it).\n\
+## Ask before you start: the short questions to ask the person when a request leaves those out, from what their corrections \
+turned out to be about (the wrong place, a broader change than asked, a restyle no one wanted, pushing too early).\n\
+## Before you call it done\n\
+## Never\n\
+## How the code and commits look\n\
+## How to report back\n\
+## Go carefully with: the kinds of actions that need a yes first (production data, pushes, deletes, secrets, anything outside \
+the ask).\n\
+Under each, numbered rules, one line each, in the imperative, each ending with its evidence in square brackets: [written in \
+CLAUDE.md], [written in memory notes], [corrected 6 times], [before 32 of 178 pushes], [refused 3 times], [2 of 9 changes \
+undone]. Take rules from the written rules first, then from what the corrections, refusals, checks, commits and review \
+comments show. Never make up a rule the data does not support; merge rules that say the same; at most 30. In part two name no \
+people, customers, companies, repositories, email addresses, URLs or secrets, and no rule about Cork's own protocol.\n\
 \n\
 Reply with the two parts only.";
 
@@ -1305,8 +1322,8 @@ fn sheet_md_path(env: &Env) -> PathBuf {
     machine::local_dir(env).join("eval-sheet.md")
 }
 
-/// Part two of what the writer wrote: the rules anyone working in these
-/// repos can follow.
+/// Part two of what the writer wrote: how to work the way the person does,
+/// as rules anyone can follow in any codebase.
 fn ways_md_path(env: &Env) -> PathBuf {
     machine::local_dir(env).join("eval-ways.md")
 }
@@ -1314,7 +1331,7 @@ fn ways_md_path(env: &Env) -> PathBuf {
 /// The writer's answer as (the sheet, the rules for anyone): split at
 /// part two's heading, the `---` before it dropped.
 fn split_parts(answer: &str) -> (String, String) {
-    match answer.find("# Working in these repos") {
+    match answer.find("\n# How to work").map(|at| at + 1).or_else(|| answer.find("# Working in these repos")) {
         Some(at) => {
             let sheet = answer[..at].trim_end();
             let sheet = sheet.strip_suffix("---").unwrap_or(sheet).trim_end();
@@ -1351,7 +1368,7 @@ fn sheet_input(report: &Value, main: &[&Session], ways: &Value) -> String {
 /// tools, no MCP servers and no hooks, in a folder of Cork's. It is kept
 /// on this machine; putting it on the dashboard is their call: `keep` when
 /// they already made it (`--write --save`, `--write --share`), else asked.
-fn write_sheet(report: &Value, main: &[&Session], ways: &crate::ways::Ways, roots: &[(PathBuf, f64)], keep: Option<Option<bool>>, env: &Env) -> i32 {
+fn write_sheet(report: &Value, main: &[&Session], ways: &crate::ways::Ways, roots: &[(PathBuf, f64)], keep: Option<Option<bool>>, place: &Place, env: &Env) -> i32 {
     let paint = machine::Paint::new(env);
     if main.len() < MIN_SESSIONS as usize {
         println!("Cork: {} session(s) in this window, and a sheet needs at least {MIN_SESSIONS}. Try {}.", main.len(), paint.command(&machine::cork_command(env, "eval --write --since 90d")));
@@ -1368,13 +1385,15 @@ fn write_sheet(report: &Value, main: &[&Session], ways: &crate::ways::Ways, root
     let _ = std::fs::create_dir_all(&dir);
     let last_message = dir.join("last-message.md");
     let _ = std::fs::remove_file(&last_message);
-    println!("Cork: {name} is writing your sheet from {} sessions, on your own {name} plan. A few minutes.", main.len());
+    let about = if place.repo.is_empty() { String::new() } else { format!(" in {}", place.repo) };
+    println!("Cork: {name} is writing your eval from {} sessions{about}, on your own {name} plan. A few minutes.", main.len());
+    let brief = sheet_brief(place);
     let mut command = Command::new(&program);
     if kind == "codex" {
-        command.args(["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-o"]).arg(&last_message).arg(SHEET_BRIEF);
+        command.args(["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-o"]).arg(&last_message).arg(&brief);
     } else {
         command
-            .arg("-p").arg(SHEET_BRIEF)
+            .arg("-p").arg(&brief)
             .args(["--output-format", "json", "--tools", "", "--strict-mcp-config", "--no-session-persistence"])
             .args(["--settings", r#"{"disableAllHooks": true}"#]);
     }
@@ -1413,7 +1432,7 @@ fn write_sheet(report: &Value, main: &[&Session], ways: &crate::ways::Ways, root
     let _ = if rules.is_empty() { std::fs::remove_file(ways_md_path(env)) } else { std::fs::write(ways_md_path(env), format!("{rules}\n")) };
     crate::report::save_json(&sheet_meta_path(env), &json!({
         "at": now(), "agent": name, "score": report.get("score").cloned().unwrap_or(Value::Null), "sessions": main.len(),
-        "days": report.get("days").cloned().unwrap_or(Value::Null),
+        "days": report.get("days").cloned().unwrap_or(Value::Null), "repo": place.repo, "desc": place.desc,
     }));
     println!();
     println!("{sheet}");
@@ -1426,43 +1445,114 @@ fn write_sheet(report: &Value, main: &[&Session], ways: &crate::ways::Ways, root
     println!();
     println!("Kept on this machine: {}", sheet_md_path(env).display());
     if !rules.is_empty() {
-        println!("The rules for anyone working in these repos: {}", ways_md_path(env).display());
-        println!("Saved, they go with your sheet; shared, Cork gives them to the agents working in these repos, yours and your team's.");
+        println!("How to work the way you do, as rules anyone can follow: {}", ways_md_path(env).display());
+        println!("Kept on Cork for a server (or, with --repo, one repo), your agents work by them there; once you share it, so do your teammates', and they coach each person to ask the way you do.");
     }
     if let Some(shared) = keep {
-        return sheet_to_cork(env, shared);
+        return sheet_to_cork(env, shared, place);
     }
     use std::io::IsTerminal;
     match account(env) {
-        None => println!("With an account ({}), it can go on your dashboard.", paint.command(&machine::cork_command(env, "login"))),
+        None => println!("With an account ({}), it can be kept on a Cork server.", paint.command(&machine::cork_command(env, "login"))),
         Some(_) if std::io::stdin().is_terminal() => {
             use std::io::Write;
-            print!("Put it on your Cork dashboard? Only you see it there until you share it. [y/N] ");
+            print!("Keep it on Cork for your server? Only you see it until you share it. [y/N] ");
             let _ = std::io::stdout().flush();
             let mut said = String::new();
             let _ = std::io::stdin().read_line(&mut said);
             if said.trim().eq_ignore_ascii_case("y") || said.trim().eq_ignore_ascii_case("yes") {
-                return sheet_to_cork(env, None);
+                return sheet_to_cork(env, None, place);
             }
-            println!("Kept here only. {} puts it on your dashboard.", paint.command(&machine::cork_command(env, "eval --save")));
+            println!("Kept here only. {} keeps it on Cork for your server.", paint.command(&machine::cork_command(env, "eval --save")));
         }
         Some(_) => println!(
-            "To put it on your Cork dashboard (only you see it there until you share it): {}",
+            "To keep it on Cork for your server (only you see it until you share it; --server NAME for another): {}",
             paint.command(&machine::cork_command(env, "eval --save"))
         ),
     }
     0
 }
 
+/// What an eval is about and where it is kept on Cork: `--server NAME`
+/// (else the server this machine signs in to), `--repo [REPO]` (the repo
+/// this runs in, with no value: then the eval reads only the work in it and
+/// is about what works best there), `--desc "…"` (what it is for: the
+/// writer weighs the eval toward it, and the dashboard shows it).
+#[derive(Default, Clone, Debug, PartialEq)]
+pub(crate) struct Place {
+    pub(crate) server: String,
+    pub(crate) repo: String,
+    pub(crate) desc: String,
+}
+
+fn place_of(args: &[String], env: &Env) -> Result<Place, String> {
+    let at = |name: &str| args.iter().position(|a| a == name);
+    let value = |i: usize| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned();
+    let mut place = Place::default();
+    if let Some(i) = at("--server") {
+        place.server = value(i).ok_or("--server needs a server's name or id")?;
+    }
+    if let Some(i) = at("--desc") {
+        place.desc = value(i).ok_or("--desc needs what the eval is for, in quotes")?.chars().take(200).collect();
+    }
+    if let Some(i) = at("--repo") {
+        place.repo = match value(i).filter(|v| v != ".") {
+            Some(repo) => repo,
+            None => {
+                let cwd = std::env::current_dir().map_err(|_| "--repo needs a repo")?;
+                let root = config::find_repo_root(&[Some(cwd)]).ok_or("--repo with no repo named runs inside one")?;
+                Some(config::config(Some(&root), env).repo_id).filter(|r| !r.is_empty()).ok_or("this repo has no id Cork knows (no git remote?)")?
+            }
+        };
+    }
+    Ok(place)
+}
+
+/// A repo id as places compare it: `github.com/acme/api`, whatever its spelling.
+fn repo_key(repo: &str) -> String {
+    let r = repo.trim().to_ascii_lowercase();
+    let r = r.split('#').next().unwrap_or(&r).trim_end_matches('/').trim_end_matches(".git");
+    r.strip_prefix("https://").or_else(|| r.strip_prefix("http://")).unwrap_or(r).to_string()
+}
+
+/// The writer's instructions for an eval about `place`: general, or about
+/// one repo; weighed toward what it is for.
+fn sheet_brief(place: &Place) -> String {
+    let mut focus = String::new();
+    if !place.repo.is_empty() {
+        focus.push_str(&format!(
+            "This eval is about one repository, {repo}: the data covers only the work in it. Write part one about how they work \
+in it, and part two under the heading \"# How to work in {repo}\", about what works best there: in this eval a rule may name \
+the repository's folders, files and commands (\"Run `cargo test --release` in hooks/ before calling a change done\"), since it \
+is for anyone working in it, and part two need not stay general. Still name no people, customers, URLs or secrets.\n\n",
+            repo = place.repo
+        ));
+    }
+    if !place.desc.is_empty() {
+        focus.push_str(&format!(
+            "What they want this eval to be about: \"{}\". Weigh both parts toward it, and leave out what has nothing to do with it.\n\n",
+            place.desc
+        ));
+    }
+    SHEET_BRIEF.replace("Reply with the two parts only.", &format!("{focus}Reply with the two parts only."))
+}
+
 /// `--save`, `--share`, `--unshare`: the sheet on the person's dashboard,
 /// private until shared; shared, the people in their workspaces read it.
-fn sheet_to_cork(env: &Env, shared: Option<bool>) -> i32 {
+fn sheet_to_cork(env: &Env, shared: Option<bool>, place: &Place) -> i32 {
     let paint = machine::Paint::new(env);
     let Some((server, token)) = account(env) else {
         println!("Cork: a sheet goes on a dashboard with an account: {}.", paint.command(&machine::cork_command(env, "login")));
         return 1;
     };
-    let mut body = json!({});
+    // where: what the flags say, else what the sheet was written about
+    let meta = config::load_json(&sheet_meta_path(env));
+    let repo = if place.repo.is_empty() { text(&meta, "repo") } else { place.repo.clone() };
+    let desc = if place.desc.is_empty() { text(&meta, "desc") } else { place.desc.clone() };
+    let mut body = json!({"server": place.server, "repo": repo});
+    if !desc.is_empty() {
+        body["description"] = json!(desc);
+    }
     // saving or sharing sends this machine's sheet; unsharing needs none
     if shared != Some(false) {
         let markdown = std::fs::read_to_string(sheet_md_path(env)).unwrap_or_default();
@@ -1470,31 +1560,55 @@ fn sheet_to_cork(env: &Env, shared: Option<bool>) -> i32 {
             println!("Cork: no sheet on this machine yet: {} writes one.", paint.command(&machine::cork_command(env, "eval --write")));
             return 1;
         }
-        let meta = config::load_json(&sheet_meta_path(env));
         let rules = std::fs::read_to_string(ways_md_path(env)).unwrap_or_default();
-        body = json!({"markdown": markdown, "context": rules.trim(), "agent": text(&meta, "agent"), "score": meta.get("score"), "sessions": meta.get("sessions")});
+        for (k, v) in [("markdown", json!(markdown)), ("context", json!(rules.trim())), ("agent", json!(text(&meta, "agent"))),
+                       ("score", meta.get("score").cloned().unwrap_or(Value::Null)), ("sessions", meta.get("sessions").cloned().unwrap_or(Value::Null))] {
+            body[k] = v;
+        }
     }
     if let Some(shared) = shared {
         body["shared"] = json!(shared);
     }
-    let answer = crate::http::post(&server, "/api/me/score/sheet", &token, &crate::report::user_agent(), &body, Duration::from_secs(15));
-    match answer.ok().filter(|a| a.get("ok").and_then(Value::as_bool) == Some(true)) {
-        Some(answer) if answer.pointer("/sheet/shared").and_then(Value::as_bool) == Some(true) => {
-            println!(
-                "Cork: your sheet is on your dashboard, shared: the people in your workspaces read it on their You page. {} takes that back.",
-                paint.command(&machine::cork_command(env, "eval --unshare"))
-            );
+    // the same place again, for the next command
+    let again = |sub: &str| {
+        let mut cmd = format!("eval {sub}");
+        if !place.server.is_empty() {
+            cmd.push_str(&format!(" --server {}", place.server));
+        }
+        if !repo.is_empty() {
+            cmd.push_str(&format!(" --repo {repo}"));
+        }
+        paint.command(&machine::cork_command(env, &cmd))
+    };
+    let answer = crate::http::post_answer(&server, "/api/me/score/sheet", &token, &crate::report::user_agent(), &body, Duration::from_secs(15));
+    match answer {
+        Ok((200, answer)) => {
+            let scope = answer.pointer("/sheet/scope").cloned().unwrap_or(Value::Null);
+            let server_name = Some(text(&scope, "workspace_name")).filter(|n| !n.is_empty()).unwrap_or_else(|| text(&scope, "workspace"));
+            let place = if text(&scope, "kind") == "repo" { format!("{} in the server {server_name}", text(&scope, "repo")) } else { format!("the server {server_name}") };
+            let about = match answer.pointer("/sheet/description").and_then(Value::as_str).filter(|d| !d.is_empty()) {
+                Some(d) => format!(" (\"{d}\")"),
+                None => String::new(),
+            };
+            if answer.pointer("/sheet/shared").and_then(Value::as_bool) == Some(true) {
+                println!(
+                    "Cork: your eval is kept for {place}{about}, shared: everyone there reads it on the dashboard, and their agents work by its rules there. {} takes that back.",
+                    again("--unshare")
+                );
+            } else {
+                println!(
+                    "Cork: your eval is kept for {place}{about}. Only you see it on the dashboard, and your own agents work by its rules there. {} shares it with everyone in it.",
+                    again("--share")
+                );
+            }
             0
         }
-        Some(_) => {
-            println!(
-                "Cork: your sheet is on your dashboard's You page, and only you see it. {} shares it with your workspace.",
-                paint.command(&machine::cork_command(env, "eval --share"))
-            );
-            0
+        Ok((_, answer)) => {
+            println!("Cork: {}", Some(text(&answer, "error")).filter(|e| !e.is_empty()).unwrap_or_else(|| "Cork's server would not keep it.".into()));
+            1
         }
-        None => {
-            println!("Cork: the sheet did not reach Cork's server; nothing changed. Try again in a minute.");
+        Err(()) => {
+            println!("Cork: the eval did not reach Cork's server; nothing changed. Try again in a minute.");
             1
         }
     }
@@ -1538,9 +1652,9 @@ impl Page {
     fn heading(&self, title: &str, note: &str) {
         println!();
         if note.is_empty() {
-            println!("{}", self.paint.bold(&title.to_uppercase()));
+            println!("{}", self.paint.title(&title.to_uppercase()));
         } else {
-            println!("{}  {}", self.paint.bold(&title.to_uppercase()), self.paint.dim(note));
+            println!("{}  {}", self.paint.title(&title.to_uppercase()), self.paint.dim(note));
         }
     }
 
@@ -1558,12 +1672,14 @@ impl Page {
     }
 
     /// `  label   value`, the value starting at `column` (at least two
-    /// spaces after the label) and wrapped under itself.
+    /// spaces after the label) and wrapped under itself; a plain label in
+    /// grey, so the values stand out.
     fn row(&self, label: &str, value: &str, column: usize) {
         let shown = strip_ansi(label).chars().count();
         let pad = column.saturating_sub(2 + shown).max(2);
         let at = 2 + shown + pad;
         let mut lines = wrap(value, at, self.width).into_iter();
+        let label = if strip_ansi(label) == label { self.paint.dim(label) } else { label.to_string() };
         println!("  {label}{}{}", " ".repeat(pad), lines.next().unwrap_or_default());
         for line in lines {
             println!("{}{line}", " ".repeat(at));
@@ -1632,15 +1748,22 @@ pub fn run(args: &[String], env: &Env) -> i32 {
         _ => {}
     }
     let flag = |name: &str| args.iter().any(|a| a == name);
+    let place = match place_of(args, env) {
+        Ok(place) => place,
+        Err(why) => {
+            println!("Cork: {why}");
+            return 1;
+        }
+    };
     // with --write, --save and --share say where the new sheet goes
     // ("evaluate me and keep it in Cork" is one command)
     let keep = if flag("--share") { Some(Some(true)) } else if flag("--save") { Some(None) } else { None };
     if !flag("--write") {
         if flag("--unshare") {
-            return sheet_to_cork(env, Some(false));
+            return sheet_to_cork(env, Some(false), &place);
         }
         if let Some(shared) = keep {
-            return sheet_to_cork(env, shared);
+            return sheet_to_cork(env, shared, &place);
         }
     }
     let started = now();
@@ -1650,7 +1773,17 @@ pub fn run(args: &[String], env: &Env) -> i32 {
     let last_run = config::load_json(&stamp_path).get("last").and_then(Value::as_f64);
     let missed_since = last_run.unwrap_or(started - 86_400.0);
 
-    let all = sessions(env, since);
+    let mut all = sessions(env, since);
+    // an eval about one repo reads only the work in it
+    if !place.repo.is_empty() {
+        let want = repo_key(&place.repo);
+        let mut ids: HashMap<PathBuf, String> = HashMap::new();
+        all.retain(|s| {
+            let Some(root) = config::find_repo_root(&[Some(PathBuf::from(&s.cwd))]).filter(|_| !s.cwd.is_empty()) else { return false };
+            let id = ids.entry(root.clone()).or_insert_with(|| repo_key(&config::config(Some(&root), env).repo_id));
+            *id == want
+        });
+    }
     let main: Vec<&Session> = all.iter().filter(|s| !s.sub).collect();
     let subagents = all.len() - main.len();
 
@@ -1732,7 +1865,7 @@ pub fn run(args: &[String], env: &Env) -> i32 {
     });
 
     if flag("--write") {
-        return write_sheet(&report, &main, &ways, &roots, keep, env);
+        return write_sheet(&report, &main, &ways, &roots, keep, &place, env);
     }
     crate::report::save_json(&stamp_path, &json!({"last": started}));
     if flag("--json") {
@@ -1745,12 +1878,13 @@ pub fn run(args: &[String], env: &Env) -> i32 {
     let cmd = |sub: &str| paint.command(&machine::cork_command(env, sub));
 
     // the headline: the score, then who you are on Cork
+    let window = if place.repo.is_empty() { format!("· the last {days:.0} days on this machine") } else { format!("· {} · the last {days:.0} days on this machine", place.repo) };
     match total {
-        Some(t) => println!("{} {} {}", paint.bold("Cork eval"), paint.yellow(&format!("{t:.0}/100")), paint.dim(&format!("· the last {days:.0} days on this machine"))),
-        None => println!("{} {}", paint.bold("Cork eval"), paint.dim(&format!("· the last {days:.0} days on this machine"))),
+        Some(t) => println!("{} {} {}", paint.title("Cork eval"), paint.bold(&paint.band(t, &format!("{t:.0}/100"))), paint.dim(&window)),
+        None => println!("{} {}", paint.title("Cork eval"), paint.dim(&window)),
     }
     if let Some(name) = cork_type.get("name").and_then(Value::as_str) {
-        page.text(&format!("You're {} (your Cork type): {}", name, text(&cork_type, "line")), 0);
+        page.text(&format!("You're {} {}", paint.bold(name), paint.dim(&format!("(your Cork type): {}", text(&cork_type, "line")))), 0);
     }
     if let Some(streak) = cork.habits.get("streak").filter(|s| s.is_object()) {
         let badges = cork.habits.get("badges").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1764,8 +1898,8 @@ pub fn run(args: &[String], env: &Env) -> i32 {
     page.heading("Score", &total.map(|t| format!("{t:.0}/100")).unwrap_or_default());
     for (axis, score, why) in &axes {
         match score {
-            Some(s) => println!("  {axis:<13}{:>4}  {}", format!("{s:.0}"), bar(*s)),
-            None => println!("  {axis:<13} n/a  {}", "·".repeat(10)),
+            Some(s) => println!("  {axis:<13}{}  {}", paint.bold(&paint.band(*s, &format!("{:>4}", format!("{s:.0}")))), paint_bar(paint, *s)),
+            None => println!("  {axis:<13} {}  {}", paint.dim("n/a"), paint.dim(&"·".repeat(10))),
         }
         page.dim_text(why, 21);
     }
@@ -1773,7 +1907,7 @@ pub fn run(args: &[String], env: &Env) -> i32 {
     if !edges.is_empty() {
         page.heading("Growth edge", "what to try next");
         for (i, (axis, tip)) in edges.iter().enumerate() {
-            let label = format!("{}. {axis}", i + 1);
+            let label = paint.yellow(&format!("{}. {axis}", i + 1));
             page.row(&label, tip, 19);
         }
     }
@@ -1794,8 +1928,17 @@ pub fn run(args: &[String], env: &Env) -> i32 {
         let cell = |w: &Option<Value>| {
             w.as_ref().and_then(|w| w.get("score")).and_then(Value::as_f64).map(|s| format!("{s:.0}")).unwrap_or_else(|| "–".into())
         };
-        println!("  {}", shown.iter().map(|(k, _)| format!("{:>4}", week_label(k))).collect::<Vec<_>>().join("  "));
-        println!("  {}", shown.iter().map(|(_, w)| format!("{:>4}", cell(w))).collect::<Vec<_>>().join("  "));
+        println!("  {}", paint.dim(&shown.iter().map(|(k, _)| format!("{:>4}", week_label(k))).collect::<Vec<_>>().join("  ")));
+        println!(
+            "  {}",
+            shown.iter().map(|(_, w)| {
+                let shown = format!("{:>4}", cell(w));
+                match w.as_ref().and_then(|w| w.get("score")).and_then(Value::as_f64) {
+                    Some(s) => paint.bold(&paint.band(s, &shown)),
+                    None => paint.dim(&shown),
+                }
+            }).collect::<Vec<_>>().join("  ")
+        );
         println!(
             "  {}",
             paint.dim(&format!(
@@ -1810,6 +1953,7 @@ pub fn run(args: &[String], env: &Env) -> i32 {
         if let (Some(l), Some(p)) = (kept.pointer(&format!("/weeks/{last}")), kept.pointer(&format!("/weeks/{prev}"))) {
             let moved = moves(l, p);
             if !moved.is_empty() {
+                let moved: Vec<String> = moved.iter().map(|m| if m.contains(" up ") { paint.green(&format!("▲ {m}")) } else { paint.red(&format!("▼ {m}")) }).collect();
                 page.row("Last week", &moved.join(", "), 15);
             }
         }
@@ -1822,8 +1966,9 @@ pub fn run(args: &[String], env: &Env) -> i32 {
             page.row(label, value, 19);
         }
         page.dim_text(
-            "cork eval --write: your own agent turns this into rules anyone working in these repos can follow, beside your sheet. \
-Saved, they go with it; shared, Cork gives them to the agents working there.",
+            "cork eval --write: your own agent turns this into rules anyone can follow to work the way you do, beside your sheet. \
+Kept on Cork for a server or a repo, your agents work by them there; shared, your teammates' agents do too, and coach each \
+person to ask the way you do.",
             2,
         );
     }
@@ -1941,7 +2086,9 @@ Saved, they go with it; shared, Cork gives them to the agents working there.",
                 for (name, t) in rows {
                     let name: String = if name.chars().count() > wide { format!("{}…", name.chars().take(wide - 1).collect::<String>()) } else { name.clone() };
                     let (c, u) = (t.get("changes").and_then(Value::as_u64).unwrap_or(0), t.get("undone").and_then(Value::as_u64).unwrap_or(0));
-                    let undone = if u == 0 { String::new() } else { format!("{u} ({:.0}%)", 100.0 * t.get("undone_share").and_then(Value::as_f64).unwrap_or(0.0)) };
+                    let share = t.get("undone_share").and_then(Value::as_f64).unwrap_or(0.0);
+                    let undone = if u == 0 { String::new() } else { format!("{u} ({:.0}%)", 100.0 * share) };
+                    let undone = if share >= 0.03 { paint.red(&undone) } else { undone };
                     println!("    {name:<wide$}  {:>7}  {undone}", thousands(c));
                 }
             }
@@ -2148,6 +2295,23 @@ mod tests {
         assert!(kept.get("sent").is_none(), "no account: nothing sent");
         assert!(!kept.to_string().contains("refund"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_place_says_where_an_eval_goes_and_what_it_is_about() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let env = Env::new();
+        let place = place_of(&args(&["--write", "--server", "Acme", "--repo", "github.com/acme/api", "--desc", "how I do API work"]), &env).unwrap();
+        assert_eq!(place, Place { server: "Acme".into(), repo: "github.com/acme/api".into(), desc: "how I do API work".into() });
+        assert!(place_of(&args(&["--server"]), &env).is_err());
+        assert_eq!(place_of(&args(&["--save"]), &env).unwrap(), Place::default());
+        assert_eq!(repo_key("https://github.com/Acme/API.git#main"), "github.com/acme/api");
+        let general = sheet_brief(&Place::default());
+        assert!(general.contains("# How to work") && general.contains("keep every rule general"));
+        let repo = sheet_brief(&place);
+        assert!(repo.contains("# How to work in github.com/acme/api") && repo.contains("how I do API work") && repo.ends_with("Reply with the two parts only."), "{repo}");
+        let (sheet, rules) = split_parts("# How you work with agents\nSteady.\n\n---\n\n# How to work in github.com/acme/api\n## Never\n1. Never push to main.");
+        assert_eq!((sheet.as_str(), rules.starts_with("# How to work in")), ("# How you work with agents\nSteady.", true));
     }
 
     #[test]

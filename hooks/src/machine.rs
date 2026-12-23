@@ -1788,6 +1788,20 @@ impl Paint {
     pub(crate) fn bold(&self, text: &str) -> String {
         self.wrap("1", text)
     }
+    /// A title: bold, in Cork's yellow.
+    pub(crate) fn title(&self, text: &str) -> String {
+        self.wrap("1;38;2;255;198;26", text)
+    }
+    pub(crate) fn green(&self, text: &str) -> String {
+        self.wrap("38;2;74;222;128", text)
+    }
+    pub(crate) fn red(&self, text: &str) -> String {
+        self.wrap("38;2;248;113;113", text)
+    }
+    /// A score in its band's colour: green from 80, yellow from 60, red below.
+    pub(crate) fn band(&self, score: f64, text: &str) -> String {
+        if score >= 80.0 { self.green(text) } else if score >= 60.0 { self.yellow(text) } else { self.red(text) }
+    }
     /// A line written elsewhere (for a person), with each cork command in it
     /// painted: `cork upgrade`, `~/.cork/bin/cork login`, `cork install
     /// --harness codex`.

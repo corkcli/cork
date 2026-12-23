@@ -1966,6 +1966,8 @@ fn run_session_start(hook_input: &Value, env: &Env) -> i32 {
         // teammates saved (the engine's scores.rs `ways_for`)
         if let Some(ways) = brief.get("ways").and_then(Value::as_str).filter(|w| !w.trim().is_empty()) {
             said.push(ways.to_string());
+            // each prompt of this session is held to them (prompt.rs `asks_vaguely`)
+            crate::prompt::note_ways(&session, env);
         }
         // a repo no workspace has: the site asks where it goes
         if asks_where(&brief, cfg.machine_local, resume, crate::harness::headless(hook_input, env)) {

@@ -24,11 +24,19 @@ and prints the sheet. Show the sheet to the user as it is.
 ## Keep it in Cork
 
 - When the user asked to keep, store or save it in Cork, run
-  `cork eval --write --save` instead: it writes the sheet and puts it on
-  their Cork dashboard, where only they see it.
+  `cork eval --write --save` instead: it writes the eval and keeps it for
+  the Cork server this machine signs in to, where only they see it.
+- Where and what about: add `--server NAME` for another server;
+  `--repo .` (or `--repo REPO`) when they mean one repo, which makes it an
+  eval of what works best there; `--desc "…"` with what they want it to be
+  about, in their words ("how I do API work").
+- Saved, its rules go to their own agents' sessions in that server or repo;
+  shared, to everyone's there, and those agents coach each person to ask
+  the way the rules say.
 - After a plain `--write`, offer that once. On a yes, run `cork eval --save`
   to keep the sheet just written.
-- `cork eval --share` shows it to the people in their workspaces;
+- `cork eval --share` (with the same `--server` / `--repo`) shows it to
+  everyone in that server and has their agents work by it;
   `cork eval --unshare` takes that back. Share only when they ask.
 - Without a Cork account the sheet stays on the machine; `cork login` adds
   one.

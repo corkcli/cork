@@ -748,6 +748,39 @@ pub fn asks_about_activity(prompt: &str) -> bool {
     .is_match(prompt)
 }
 
+/// The sessions told at their start how work is done here (the rules from
+/// a Cork eval, report.rs): a marker per session.
+fn ways_marker(session: &str, env: &Env) -> PathBuf {
+    let safe: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(80).collect();
+    crate::machine::local_dir(env).join("ways").join(safe)
+}
+
+pub fn note_ways(session: &str, env: &Env) {
+    if session.is_empty() {
+        return;
+    }
+    let path = ways_marker(session, env);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, "");
+}
+
+/// Whether a prompt asks for a change in a few words, naming nothing it is
+/// about: "fix the login", "make it look better". A session working by
+/// someone's rules asks before it starts (`run_user_prompt`).
+pub fn asks_vaguely(prompt: &str) -> bool {
+    static CHANGE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static NAMED: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let change = CHANGE.get_or_init(|| {
+        Regex::new(r"(?i)\b(add|fix|change|make|build|update|remove|delete|refactor|implement|create|redesign|rewrite|move|rename|clean up|improve|ship|deploy|push|redo|rework)\b").expect("change pattern")
+    });
+    // a file, a path, a symbol or a quoted name: it says what it is about
+    let named = NAMED.get_or_init(|| Regex::new(r"[\w-]+\.[a-z]{1,5}\b|/|`|::|\b[a-z]+_[a-z_]+\b|\b[a-z]+[A-Z]\w*\b").expect("named pattern"));
+    let words = prompt.split_whitespace().count();
+    (2..12).contains(&words) && change.is_match(prompt) && !named.is_match(prompt) && !only_continues(prompt) && !crate::transcript::not_typed(prompt)
+}
+
 /// Whether the prompt asks how the person works with their agents: "evaluate
 /// me", "score me", "how am I doing with agents", "am I getting better at
 /// this", "write my eval sheet". `cork eval` answers it (score.rs), and
@@ -891,6 +924,16 @@ only fills what Cork cannot see, and say so.",
         );
         said = if said.is_empty() { line } else { format!("{said}\n{line}") };
     }
+    // a session working by someone's rules (a Cork eval's, told at its start)
+    // and a request that leaves out what those rules say a request has:
+    // ask before starting, the way the rules' owner would have been asked
+    if asks_vaguely(&prompt) && ways_marker(&session, env).is_file() {
+        let line = "Cork: this request is short next to how work is done here (the Prompting rules from this session's start). \
+Before you start, ask the user, in one short question each, for what it leaves out: the outcome they want, the scope (what to \
+leave alone), and how to check it; say what else the change would touch, and offer the sharper request back to them. Then go."
+            .to_string();
+        said = if said.is_empty() { line } else { format!("{said}\n{line}") };
+    }
     // the prompt asks how the person works with agents: their own agent
     // writes their sheet, kept on Cork when they say so ("evaluate me and
     // store it in cork" is this, not a note for later)
@@ -900,7 +943,11 @@ only fills what Cork cannot see, and say so.",
             format!("It stays on this machine: with an account (`{}`), `--save` keeps it on Cork.", cork("login"))
         } else {
             format!(
-                "If they asked to keep or store it in Cork, run `{}` instead: it writes the sheet and puts it on their dashboard, where only they see it. Otherwise offer that once it is shown (`{}` keeps the one just written), and `{}` when they want their team to see it.",
+                "If they asked to keep or store it in Cork, run `{}` instead: it writes the eval and keeps it for the server this \
+machine signs in to, where only they see it. Otherwise offer that once it is shown (`{}` keeps the one just written), and \
+`{}` when they want everyone there to see it and work by its rules. Add `--server NAME` for another server; `--repo .` (or \
+`--repo REPO`) when they mean one repo, which makes it an eval of what works best there; and `--desc \"…\"` with what they \
+want it to be about, in their words (\"how I do API work\"), which the eval is weighed toward.",
                 cork("eval --write --save"), cork("eval --save"), cork("eval --share")
             )
         };
@@ -1354,6 +1401,18 @@ callers: src/api.rs::create_issue · another `emit` in static/js/store.js"));
         }
         for more in ["continue the studio redesign", "ok continue, and make dark mode the default"] {
             assert!(asks_to_continue(more) && !only_continues(more), "{more}");
+        }
+    }
+
+    #[test]
+    fn a_short_change_that_names_nothing_is_asked_about_first() {
+        for vague in ["fix the login", "make it look better", "add dark mode", "clean up the dashboard", "redesign the hero"] {
+            assert!(asks_vaguely(vague), "{vague}");
+        }
+        for clear in ["fix the login in auth.ts so expired tokens redirect to /login", "add dark mode to `Settings`", "continue",
+                      "what does this do?", "fix parse_args", "rename fetchUser to loadUser", "ok keep going",
+                      "Add a refund endpoint to billing that reverses a charge and records why, with a test"] {
+            assert!(!asks_vaguely(clear), "{clear}");
         }
     }
 

@@ -17,11 +17,14 @@
 //!   where their agents' changes get undone (Cork's record).
 //!
 //! The report shows the counts. `cork eval --write` hands all of it to the
-//! person's own agent, which writes the rules anyone working in these repos
-//! can follow ("Run the full test suite before calling a change done"),
-//! each with its evidence. Saved, the rules go with the sheet; shared, Cork
-//! gives them to the agents working in the same repos (the engine's
-//! scores.rs `ways_for`).
+//! person's own agent, which writes how to work the way they do as general
+//! rules anyone can follow in any codebase ("Say what done looks like and
+//! how to check it before any work starts"; "Run the type checker and the
+//! tests before calling a change done"), each with its evidence. Saved,
+//! the rules go with the sheet. Their own agents work by them in every repo;
+//! shared, so do their teammates' agents, which also coach the teammate to
+//! ask the way the rules say (the engine's scores.rs `ways_for`, and the
+//! prompt hook's `asks_vaguely`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};

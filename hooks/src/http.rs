@@ -135,6 +135,13 @@ pub fn get_answer(server: &str, endpoint: &str, token: &str, user_agent: &str, r
 /// server's status and JSON answer come back whatever the status, so the
 /// caller can say why; `Err(())` is "could not talk to the server". The
 /// audit row names the request, never the bytes.
+/// A POST whose refusal says why: (status, body), the body of a 4xx
+/// answer included (`post` treats any status but 200 as no answer).
+pub fn post_answer(server: &str, endpoint: &str, token: &str, user_agent: &str, payload: &Value, remaining: Duration) -> Result<(u16, Value), ()> {
+    let sent = std::panic::catch_unwind(|| crate::privacy::outbound(server, endpoint, payload)).map_err(|_| ())?;
+    send(server, endpoint, token, user_agent, "application/json", sent.to_string().as_bytes(), remaining)
+}
+
 pub fn send(
     server: &str, endpoint: &str, token: &str, user_agent: &str, content_type: &str, body: &[u8], remaining: Duration,
 ) -> Result<(u16, Value), ()> {
