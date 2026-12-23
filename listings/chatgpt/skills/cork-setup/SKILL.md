@@ -42,9 +42,12 @@ each agent session gets a **Cork briefing**.
 ## In the repository
 
 - `cork agents-md` adds Cork's section to the repository's AGENTS.md, after
-  everything already there, so agents in tools without hooks follow the same
-  rules. Run it only when the user wants that, and commit the change like any
-  other.
+  everything already there (and to a CLAUDE.md that Claude Code reads
+  instead), so agents in tools without hooks follow the same rules, and an
+  agent on a machine without Cork offers its user `npx corkcli`. Run again,
+  it brings an older section up to date. `--readme` also puts a line under
+  the README's title telling people the repository uses Cork. Run it only
+  when the user wants that, and commit the change like any other.
 - `cork migrate` retires a repository's old per-repo setup (`.collide/` hook
   files).
 
