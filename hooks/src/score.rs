@@ -1341,6 +1341,56 @@ fn split_parts(answer: &str) -> (String, String) {
     }
 }
 
+/// What a writer with no tools is told before anything else. Claude Code
+/// still describes its memory and the project to it, and a writer that went
+/// looking for them answered with its tool calls written out as text and no
+/// sheet (December 23: 897 of 1,195 lines).
+const WRITER_RULES: &str = "This run has no tools: do not call any, and never write a tool call out as text. \
+Everything you need is in the message. Answer with the document only.";
+
+/// Whether a writer's answer is a sheet: it has a heading, and no tool call
+/// written out as text.
+fn is_sheet(answer: &str) -> bool {
+    let called = ["<invoke", "</invoke>", "<parameter name=", "<function_calls>"].iter().any(|t| answer.contains(t));
+    !called && answer.lines().any(|l| l.starts_with("# "))
+}
+
+/// One run of the writer: (exit code, its answer). `Err` when it would not
+/// start.
+fn run_writer(kind: &str, program: &str, brief: &str, input: &str, dir: &std::path::Path) -> Result<(i32, String), String> {
+    let last_message = dir.join("last-message.md");
+    let _ = std::fs::remove_file(&last_message);
+    let mut command = Command::new(program);
+    if kind == "codex" {
+        command.args(["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-o"]).arg(&last_message)
+            .arg(format!("{WRITER_RULES}\n\n{brief}"));
+    } else {
+        command
+            .arg("-p").arg(brief)
+            .args(["--append-system-prompt", WRITER_RULES])
+            .args(["--output-format", "json", "--tools", "", "--strict-mcp-config", "--no-session-persistence"])
+            .args(["--settings", r#"{"disableAllHooks": true}"#]);
+    }
+    command.current_dir(dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped()).env("CORK_HEADLESS", "1");
+    let mut child = command.spawn().map_err(|e| format!("could not start {program}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let input = input.to_string();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
+    let (code, answer) = crate::wake::wait_with_budget(child, SHEET_BUDGET);
+    let text_of = if kind == "codex" {
+        std::fs::read_to_string(&last_message).unwrap_or_default()
+    } else {
+        let parsed: Value = serde_json::from_str(answer.trim()).unwrap_or(Value::Null);
+        if parsed.get("is_error").and_then(Value::as_bool) == Some(true) { String::new() } else { text(&parsed, "result") }
+    };
+    Ok((code, text_of))
+}
+
 fn sheet_meta_path(env: &Env) -> PathBuf {
     machine::local_dir(env).join("eval-sheet.json")
 }
@@ -1376,58 +1426,54 @@ fn write_sheet(report: &Value, main: &[&Session], ways: &crate::ways::Ways, root
     }
     let claude = main.iter().filter(|s| s.harness == "Claude Code").count();
     let order = if claude * 2 >= main.len() { ["claude", "codex"] } else { ["codex", "claude"] };
-    let Some((kind, program)) = order.iter().find_map(|k| crate::wake::find_program(k, env).map(|p| (*k, p))) else {
+    let found: Vec<(&str, String)> = order.iter().filter_map(|k| crate::wake::find_program(k, env).map(|p| (*k, p))).collect();
+    let Some(first) = found.first().cloned() else {
         println!("Cork: no `claude` or `codex` on this PATH to write it.");
         return 1;
     };
-    let name = if kind == "codex" { "Codex" } else { "Claude Code" };
+    let named = |kind: &str| if kind == "codex" { "Codex" } else { "Claude Code" };
     let dir = machine::local_dir(env).join("eval-sheet");
     let _ = std::fs::create_dir_all(&dir);
-    let last_message = dir.join("last-message.md");
-    let _ = std::fs::remove_file(&last_message);
     let about = if place.repo.is_empty() { String::new() } else { format!(" in {}", place.repo) };
-    println!("Cork: {name} is writing your eval from {} sessions{about}, on your own {name} plan. A few minutes.", main.len());
+    println!("Cork: {} is writing your eval from {} sessions{about}, on your own {} plan. A few minutes.", named(first.0), main.len(), named(first.0));
     let brief = sheet_brief(place);
-    let mut command = Command::new(&program);
-    if kind == "codex" {
-        command.args(["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-o"]).arg(&last_message).arg(&brief);
-    } else {
-        command
-            .arg("-p").arg(&brief)
-            .args(["--output-format", "json", "--tools", "", "--strict-mcp-config", "--no-session-persistence"])
-            .args(["--settings", r#"{"disableAllHooks": true}"#]);
-    }
-    command.current_dir(&dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped()).env("CORK_HEADLESS", "1");
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            println!("Cork: could not start {program}: {e}");
-            return 1;
-        }
-    };
     // the review comments they left on pull requests, read with their own gh
     let reviews = crate::ways::review_comments(roots, env);
     let input = sheet_input(report, main, &ways.writer_json(&reviews));
-    if let Some(mut stdin) = child.stdin.take() {
-        std::thread::spawn(move || {
-            use std::io::Write;
-            let _ = stdin.write_all(input.as_bytes());
-        });
+    // a second try when an answer is not a sheet: the other agent, else the
+    // same one again
+    let tries: Vec<(&str, String)> = if found.len() > 1 { found.clone() } else { vec![first.clone(), first.clone()] };
+    let mut written: Option<(&str, String, String)> = None;
+    let mut failed = String::new();
+    for (i, (kind, program)) in tries.iter().enumerate() {
+        if i > 0 {
+            println!("Cork: {failed}; {} is trying again.", named(kind));
+        }
+        let (code, answer) = match run_writer(kind, program, &brief, &input, &dir) {
+            Ok(ran) => ran,
+            Err(why) => {
+                failed = why;
+                continue;
+            }
+        };
+        let (sheet, rules) = split_parts(&answer);
+        if code == 0 && is_sheet(&answer) && !sheet.is_empty() {
+            written = Some((kind, sheet, rules));
+            break;
+        }
+        failed = if code == -2 {
+            format!("{} ran out of time", named(kind))
+        } else if code != 0 || answer.trim().is_empty() {
+            format!("{} did not write it (exit {code})", named(kind))
+        } else {
+            format!("{} answered with something other than the sheet", named(kind))
+        };
     }
-    let (code, answer) = crate::wake::wait_with_budget(child, SHEET_BUDGET);
-    let sheet = if kind == "codex" {
-        std::fs::read_to_string(&last_message).unwrap_or_default()
-    } else {
-        let parsed: Value = serde_json::from_str(answer.trim()).unwrap_or(Value::Null);
-        if parsed.get("is_error").and_then(Value::as_bool) == Some(true) { String::new() } else { text(&parsed, "result") }
-    };
-    let (sheet, rules) = split_parts(&sheet);
-    if code != 0 || sheet.is_empty() {
-        let tail: String = answer.trim().chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
-        println!("Cork: {name} did not write it ({}). {tail}", if code == -2 { "it ran out of time".to_string() } else { format!("exit {code}") });
+    let Some((kind, sheet, rules)) = written else {
+        println!("Cork: {failed}. Your last sheet is unchanged.");
         return 1;
-    }
+    };
+    let name = named(kind);
     let _ = std::fs::write(sheet_md_path(env), format!("{sheet}\n"));
     let _ = if rules.is_empty() { std::fs::remove_file(ways_md_path(env)) } else { std::fs::write(ways_md_path(env), format!("{rules}\n")) };
     crate::report::save_json(&sheet_meta_path(env), &json!({
@@ -2296,6 +2342,16 @@ mod tests {
         assert!(kept.get("sent").is_none(), "no account: nothing sent");
         assert!(!kept.to_string().contains("refund"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A writer that tried to look around answers with its tool calls
+    /// written out as text, and no sheet: that answer is never kept.
+    #[test]
+    fn an_answer_that_is_tool_calls_is_not_a_sheet() {
+        assert!(is_sheet("# How you work with agents\nSteady.\n\n# How to work\n## Never\n1. Never push to main."));
+        assert!(!is_sheet("<invoke name=\"Bash\">\n<parameter name=\"command\">ls -la ~/.cork/local</parameter>\n</invoke>"));
+        assert!(!is_sheet("# How you work with agents\n<invoke name=\"Read\">\n</invoke>"), "a heading does not excuse tool calls");
+        assert!(!is_sheet("I could not find the data."), "no heading, no sheet");
     }
 
     #[test]
