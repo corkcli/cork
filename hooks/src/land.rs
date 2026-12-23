@@ -360,7 +360,9 @@ pub fn changed_symbols(root: &Path, upstream: &str) -> Vec<(String, String, Stri
                 "signature_change" => "signature",
                 "rename" => "renamed",
                 "insert" => "added",
-                // gone from HEAD: no line to name, and nothing of it to land
+                // gone from HEAD: no line to name, but its callers elsewhere
+                // still name it
+                "delete" if op.key != cork_protocol_code::file_key(&rel) => "removed",
                 _ => continue,
             };
             // a rename is keyed by the old name, which is what a teammate
@@ -371,6 +373,7 @@ pub fn changed_symbols(root: &Path, upstream: &str) -> Vec<(String, String, Stri
                     let new = op.public.get("new_name").and_then(Value::as_str).unwrap_or("");
                     (crate::proto::key_symbol(&op.key), spans.iter().find(|(n, _)| n == new).map(|(_, l)| *l).unwrap_or(0))
                 }
+                None if kind == "removed" => (crate::proto::key_symbol(&op.key), 0),
                 None => continue,
             };
             out.push((rel.clone(), symbol, kind.to_string(), line));
@@ -431,6 +434,20 @@ Landing anyway; align with them (`cork message`) if one of you should give way."
     let more = answer.get("more").and_then(Value::as_u64).unwrap_or(0) as usize + conflicts.len().saturating_sub(PREVIEW_LINES);
     if more > 0 && !out.is_empty() {
         out.push(format!("Cork merge preview: {more} more symbol(s) predicted to conflict."));
+    }
+    // this landing's interface changes that a live session's unpushed
+    // files call: git merges both cleanly, and the merged code breaks
+    for r in answer.get("reaches").and_then(Value::as_array).into_iter().flatten().take(PREVIEW_LINES) {
+        let (path, symbol) = (text(r, "path"), text(r, "symbol"));
+        let did = match text(r, "kind").as_str() {
+            "renamed" => "renames",
+            "removed" => "removes",
+            _ => "changes the signature of",
+        };
+        out.push(format!(
+            "Cork merge preview: this landing {did} `{symbol}` ({path}), and {}'s unpushed work calls it at {}. Git will merge both without a conflict and the result will not run: keep `{symbol}` working until they land, or tell them (`cork message`).",
+            text(r, "who"), text(r, "at")
+        ));
     }
     out
 }
@@ -1035,6 +1052,13 @@ will conflict with yours at lib.py line 1 when they land. Landing anyway; align 
                 .to_string(),
         ]);
         assert!(preview_lines(&json!({"conflicts": []}), &changed).is_empty());
+        // a rename a live session's unpushed file calls: merged cleanly, broken
+        let reaches = json!({"conflicts": [], "reaches": [{"path": "tax.py", "symbol": "compute_tax", "kind": "renamed",
+            "at": "billing.py:6 (`invoice_total`)", "who": "Ana (ana@x.com)"}]});
+        assert_eq!(preview_lines(&reaches, &changed), vec![
+            "Cork merge preview: this landing renames `compute_tax` (tax.py), and Ana (ana@x.com)'s unpushed work calls it at \
+billing.py:6 (`invoice_total`). Git will merge both without a conflict and the result will not run: keep `compute_tax` working \
+until they land, or tell them (`cork message`).".to_string()]);
         assert!(preview_lines(&json!({"ok": false}), &changed).is_empty(), "fails open");
         let _ = std::fs::remove_dir_all(&base);
     }

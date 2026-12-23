@@ -191,6 +191,17 @@ fn told_key(scope: &str, session: &str, fact: &str) -> String {
     format!("deltold:{scope}:{session}:{}", crate::hashing::sha256_hex(fact).get(..16).unwrap_or(""))
 }
 
+/// Whether this agent already heard `fact` (a fact id): from a Δ line, or
+/// from the gate's or a read's line about the same change (reach.rs).
+pub fn was_told(store: &Store, scope: &str, session: &str, fact: &str) -> bool {
+    store.eph_get(&told_key(scope, session, fact)).is_some()
+}
+
+/// `fact` was said to this agent another way: no Δ line says it again.
+pub fn mark_told(store: &Store, scope: &str, session: &str, fact: &str) {
+    let _ = store.eph_set(&told_key(scope, session, fact), &json!(now()), Some(WS_TTL_S));
+}
+
 /// The names this agent (presence::agent_session) changed itself since
 /// `since`, per file, from its own reported edits: what its next write is
 /// likely to touch again.

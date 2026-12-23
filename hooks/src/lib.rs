@@ -32,6 +32,7 @@
 //!   cork trunk on|off|status | cork branches | cork promote   (trunk mode; see trunk.rs)
 
 pub mod audit;
+pub mod scip;
 pub mod back;
 pub mod harness;
 pub mod hold;
@@ -251,6 +252,7 @@ pub fn run(args: Vec<String>) -> ! {
         // the report was `cork score` (and its record `cork evals`) until it became `cork eval`
         "eval" | "score" => score::run(&args[1..], &env),
         "eval-weeks" => score::weeks_command(&env),
+        "scip" => scip::command(&args[1..], &env),
         "merge-file" => mergefile::driver(&args[1..], &env),
         "merge" => mergefile::command(&args[1..], &env),
         "prs" => branchwatch::command(&args[1..], &env),

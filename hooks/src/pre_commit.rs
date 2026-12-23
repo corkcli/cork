@@ -21,9 +21,9 @@ use crate::http;
 
 const TOTAL_BUDGET: Duration = Duration::from_secs(3);
 const MAX_FILES: usize = 50;
-const LANGUAGE_ALLOWLIST: [&str; 16] = [
+const LANGUAGE_ALLOWLIST: [&str; 24] = [
     ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".rb", ".php", ".cs", ".cpp",
-    ".c", ".h", ".css", ".md",
+    ".c", ".h", ".css", ".md", ".kt", ".scala", ".swift", ".dart", ".lua", ".sh", ".bash", ".zig",
 ];
 
 /// Paths staged for this commit (added/copied/modified/renamed), filtered to

@@ -364,6 +364,12 @@ pub fn behind(store: &Store, scope: &str, user: &str, session: &str, path: &str)
 pub struct WriteFacts {
     pub adds: std::collections::BTreeSet<String>,
     pub changes: std::collections::BTreeSet<String>,
+    /// its renames, removals and new signatures (hooks v133+): what the
+    /// gate looks up callers of in other files (reach.rs)
+    pub breaks: Vec<crate::reach::Break>,
+    /// the other files the same tool call writes (a Codex patch): callers
+    /// there are being updated in that very step
+    pub with: Vec<String>,
 }
 
 impl WriteFacts {
@@ -374,7 +380,9 @@ impl WriteFacts {
             value.get(key).and_then(Value::as_array).into_iter().flatten()
                 .filter_map(Value::as_str).map(str::to_string).filter(|n| !n.is_empty()).take(200).collect()
         };
-        Some(WriteFacts { adds: names("adds"), changes: names("changes") })
+        let with: Vec<String> = value.get("with").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(Value::as_str).map(str::to_string).take(200).collect();
+        Some(WriteFacts { adds: names("adds"), changes: names("changes"), breaks: crate::reach::breaks_of(Some(value)), with })
     }
 
     fn all(&self) -> std::collections::BTreeSet<String> {
@@ -796,7 +804,7 @@ mod tests {
     }
 
     fn adds(names: &[&str]) -> WriteFacts {
-        WriteFacts { adds: names.iter().map(|n| n.to_string()).collect(), changes: Default::default() }
+        WriteFacts { adds: names.iter().map(|n| n.to_string()).collect(), ..Default::default() }
     }
 
     /// Study 8: sixteen agents each adding a test to tests/test_features.py
@@ -830,7 +838,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         saw(&db, scope, "u", "b1", p, &v2, true);
         edit_row(&db, scope, "u", "b1", p, json!([{"symbol": "test_a", "kind": "modified", "confidence": "certain"}]));
-        let mine = WriteFacts { adds: Default::default(), changes: ["test_a".to_string()].into() };
+        let mine = WriteFacts { changes: ["test_a".to_string()].into(), ..Default::default() };
         let said = gate_note(&db, scope, "u", "a1", p, "Bob", Some(&mine), true);
         let Some(Say::Block(reason)) = said else { panic!("{said:?}") };
         assert!(reason.contains("both of you change `test_a`") && reason.contains("not pushed"), "{reason}");

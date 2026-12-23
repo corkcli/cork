@@ -54,6 +54,8 @@ pub struct FileRecord {
     pub import_locals: Vec<String>,
     /// in the row's own order
     pub symbols: Vec<SymbolRecord>,
+    /// the compiler's links, symbol to (path, symbol) it references (exact.rs)
+    pub exact: BTreeMap<String, Vec<(String, String)>>,
 }
 
 pub struct SymbolRecord {
@@ -122,6 +124,7 @@ impl FileRecord {
             imports: import_specs_of(record),
             import_locals,
             symbols,
+            exact: crate::exact::of_record(record),
         }
     }
 
@@ -147,6 +150,9 @@ impl FileRecord {
         }
         for local in &self.import_locals {
             n += 24 + local.len();
+        }
+        for (symbol, refs) in &self.exact {
+            n += 48 + symbol.len() + refs.iter().map(|(p, s)| 48 + p.len() + s.len()).sum::<usize>();
         }
         for symbol in &self.symbols {
             n += 200 + symbol.name.len() + symbol.kind.len()
@@ -912,7 +918,15 @@ fn fold_file(
         .collect();
 
     let mut stored = record;
+    // the compiler's links of every symbol whose code is unchanged (exact.rs)
+    let carried = if stored.get("exact").is_none() { crate::exact::carried(old, &stored) } else { None };
     if let Some(map) = stored.as_object_mut() {
+        if let Some(links) = carried {
+            map.insert("exact".into(), links);
+            if let Some(tool) = old.get("exact_tool") {
+                map.insert("exact_tool".into(), tool.clone());
+            }
+        }
         map.insert("edges".into(), json!(edge_values));
         // the file set these edges were resolved against: while it is
         // unchanged a snapshot reuses them instead of re-resolving every file

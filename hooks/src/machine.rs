@@ -4618,6 +4618,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("cork pings on|off", "desktop notices when something matters (catches and finished handoffs by default)"),
     ("cork sound on|off", "a short sound when Cork blocks a collision (off by default)"),
     ("cork reads full|outline", "whether a big mapped file's whole-file Read gets its outline first (outline by default)"),
+    ("cork scip [index.scip]", "send a compiler's index (SCIP) so the code graph links this repo exactly; only names leave the machine"),
     ("cork audit", "exactly what this machine sent to Cork (kept here, never uploaded)"),
     ("cork login", "link this machine to your Cork account"),
     ("cork update", "get the newest version of cork now"),

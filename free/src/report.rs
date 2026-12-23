@@ -972,6 +972,12 @@ pub fn report_edit(store: &Store, input: &ReportInput) -> Value {
             new_symbols.iter().map(|(name, s)| (name.clone(), s.get("signature").and_then(Value::as_str).unwrap_or("").to_string())).collect()
         });
         crate::outcomes::on_write(store, input.scope, input.user_id, input.session, input.path, copy_before, written.as_ref());
+        // what this agent did about a warning that a change reaches other
+        // files: the measure of whether a warning is enough (reach.rs)
+        if status == semantics::CLEAN {
+            let agent = crate::presence::agent_session(input.session, input.worker);
+            crate::reach::on_write(store, input.scope, input.user_id, &agent, input.path, &new_symbols);
+        }
     }
 
     // the tree only ever advances on clean parses: a broken file leaves the
