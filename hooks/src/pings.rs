@@ -15,7 +15,9 @@
 //! none. One of a kind every ten minutes at most, and six an hour, so
 //! routine work never pings. Each is shown by a detached `cork ping`, so no
 //! hook waits on it, and says where it is from under its title: the repo's
-//! short name and the branch checked out there ("cork-cloud · main"). The sound (`cork sound on|off`) is off unless switched
+//! short name and the branch checked out there ("cork-cloud · main"). On a
+//! Mac its Show button goes back to the app the agent runs in
+//! ([`show_target`]). The sound (`cork sound on|off`) is off unless switched
 //! on, plays when a write is blocked, and is detached too.
 
 use std::path::{Path, PathBuf};
@@ -172,17 +174,42 @@ pub fn ping(env: &Env, kind: Kind, at: &Path, title: &str, body: &str) -> bool {
     let _ = std::fs::write(&path, record.to_string());
     let mut command = Command::new(program);
     command.arg("ping").arg(title).arg(body).arg(at);
+    // the agent's process, which outlives this hook: the app it runs in is
+    // found above it, off the hook's path
+    #[cfg(unix)]
+    command.arg(std::os::unix::process::parent_id().to_string()).arg(kind.key());
     detached(command);
     true
 }
 
-/// `cork ping <title> <body> [folder]`: the detached half of [`ping`].
+/// `cork ping <title> <body> [folder] [agent pid] [kind]`: the detached
+/// half of [`ping`].
 pub fn ping_command(args: &[String], env: &Env) -> i32 {
     let title = args.get(1).map(String::as_str).unwrap_or("Cork");
     let body = args.get(2).map(String::as_str).unwrap_or("");
-    let place = args.get(3).map(|dir| place(Path::new(dir))).unwrap_or_default();
-    crate::wake::notify(title, &place, body, env);
+    let at = args.get(3).map(PathBuf::from);
+    let place = at.as_deref().map(place).unwrap_or_default();
+    let agent = args.get(4).and_then(|pid| pid.parse::<u32>().ok());
+    let show = at.as_deref().map(|at| show_target(at, agent, args.get(5).map(String::as_str).unwrap_or(""), env)).unwrap_or_default();
+    crate::wake::notify(title, &place, body, &show, env);
     0
+}
+
+/// What a ping's Show button opens: the app the agent runs in (Terminal,
+/// VS Code, Cursor…), found above its process, so Show goes back to the
+/// agent the ping is about; else, as under tmux where that chain ends
+/// early, the Corkboard on the dashboard (a catch on its Collisions tab),
+/// on the workspace the browser has open: which of the person's workspaces
+/// holds the repo is the server's to know. Empty when neither is known (no
+/// account: no dashboard).
+fn show_target(at: &Path, agent: Option<u32>, kind: &str, env: &Env) -> String {
+    if let Some(app) = agent.and_then(crate::back::host_app_above) {
+        return app.bundle;
+    }
+    let Some(root) = at.ancestors().find(|d| d.join(".git").exists()) else { return String::new() };
+    let Some(config) = crate::machine::repo_config(root, env).filter(|c| !c.machine_local) else { return String::new() };
+    let tab = if kind == Kind::Catch.key() { "collisions" } else { "" };
+    crate::wake::corkboard_url(&config.server, "", "", tab, env)
 }
 
 /// Where a ping is from: the repo's short name (its origin's, else its

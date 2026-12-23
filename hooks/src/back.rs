@@ -50,10 +50,16 @@ fn bundle_of(answer: &str) -> String {
 /// knows as an app (the agent's shell and helpers are not). None off a Mac,
 /// or when the chain runs out first (a tmux server, a remote shell).
 pub fn host_app() -> Option<HostApp> {
+    host_app_above(std::process::id())
+}
+
+/// The nearest app above process `pid`, as [`host_app`] finds it: a
+/// detached helper looks above the hook's parent, which outlives the hook.
+pub fn host_app_above(pid: u32) -> Option<HostApp> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    let mut pid = std::process::id();
+    let mut pid = pid;
     for _ in 0..16 {
         let (up, program) = crate::listen::ancestor(pid)?;
         if up <= 1 {
