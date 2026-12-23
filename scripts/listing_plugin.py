@@ -33,12 +33,14 @@ PLUGIN = os.path.join(REPO, "plugin")
 FREE_SKILLS = os.path.join(REPO, "skills")
 TREE = "https://github.com/corkcli/cork/tree/main/listings"
 
-# login and status run the plugin's launcher; in a listing there is none,
-# so they run the machine install's program, and say how to get it
+# login, status and eval run the plugin's launcher; in a listing there is
+# none, so they run the machine install's program, and say how to get it
 LAUNCHER_LINES = {
     '"${CLAUDE_PLUGIN_ROOT}/bin/cork" login': "~/.cork/bin/cork login",
     '"${CLAUDE_PLUGIN_ROOT}/bin/cork" status': "~/.cork/bin/cork status",
 }
+# any other command a skill runs through the launcher
+LAUNCHER = ('"${CLAUDE_PLUGIN_ROOT}/bin/cork" ', "~/.cork/bin/cork ")
 LAUNCHER_NOTE = (
     "The program is `bin/cork` in this plugin's folder, two levels above this skill's folder; "
     "if the path above comes out empty, run it from there."
@@ -69,6 +71,8 @@ and hands each agent what the others already learned.
   when another agent changes code it depends on, and holds a clashing write.
 - **cork** teaches your agent to read what Cork tells it.
 - **login** and **status** sign the machine in and say what Cork is doing.
+- **eval** evaluates how you work with agents when you ask ("evaluate me"):
+  your own agent writes one page, kept in Cork when you say so.
 - The **MCP server** looks up any symbol, its blast radius and the team's
   notes; it asks you to sign in the first time an agent uses it.
 """
@@ -124,10 +128,11 @@ def common(out: str, readme: str) -> None:
 def write_skills(out: str, neutral: bool) -> None:
     skills = os.path.join(out, "skills")
     texts = {}
-    for name in ("cork", "login", "status"):
+    for name in ("cork", "login", "status", "eval"):
         text = open(os.path.join(PLUGIN, "skills", name, "SKILL.md")).read()
         for old, new in LAUNCHER_LINES.items():
             text = text.replace(old, new)
+        text = text.replace(*LAUNCHER)
         text = text.replace(LAUNCHER_NOTE, MACHINE_NOTE)
         # the line for a skill installed without the plugin says the same as the note now
         text = "\n".join(line for line in text.split("\n") if not line.startswith("Installed as a skill without the plugin"))

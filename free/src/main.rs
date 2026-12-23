@@ -225,6 +225,9 @@ mod waste;
 // coordination types, streaks, badges, Wrapped: the dashboard's alone
 #[cfg(feature = "cloud")]
 mod habits;
+// the Cork eval's weeks and the sheet a person's agent wrote: beside habits
+#[cfg(feature = "cloud")]
+mod scores;
 mod outcomes;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/foresight.rs"]
@@ -1971,6 +1974,15 @@ async fn brief_answer(app: Arc<App>, headers: HeaderMap, body: Value, asker: &mu
         if !lines.is_empty() {
             answer["morning"] = json!(lines);
         }
+        // how work is done here: the rules from the person's own Cork eval
+        // and their teammates' shared ones (scores.rs)
+        #[cfg(feature = "cloud")]
+        {
+            let ways = crate::scores::ways_for(&app.store, &caller.workspace, &caller.uid, &caller.repo_id);
+            if !ways.is_empty() {
+                answer["ways"] = json!(ways);
+            }
+        }
     }
     if !by_meaning.is_empty() {
         answer["meant"] = json!(by_meaning);
@@ -3260,16 +3272,21 @@ async fn local_room_endpoint(
     })
 }
 
-/// `cork evals`: each person's agents' record in this repo (evals.rs).
+/// `cork eval`'s record: each person's agents' record in this repo (evals.rs).
 async fn evals_endpoint(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
     let caller = match authorize_full(&app, &headers, &body, json!({"error": "this credential does not reach this repo's workspace"})) {
         Ok(caller) => caller,
         Err(refused) => return refused,
     };
-    Json(crate::evals::scorecards(&app.store, &caller.scope))
+    // a window (`cork eval`'s weekly numbers), else the last 90 days
+    let window = (body.get("since").and_then(Value::as_f64), body.get("until").and_then(Value::as_f64));
+    match window {
+        (Some(since), Some(until)) if since < until => Json(crate::evals::scorecards_between(&app.store, &caller.scope, since, until)),
+        _ => Json(crate::evals::scorecards(&app.store, &caller.scope)),
+    }
 }
 
-/// `cork evals require|drop|watch|enforce`: the repo's bar, which only the
+/// `cork eval require|drop|watch|enforce`: the repo's bar, which only the
 /// workspace's owner or an admin sets.
 async fn evals_policy_endpoint(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
     let caller = match authorize_full(&app, &headers, &body, json!({"error": "this credential does not reach this repo's workspace"})) {

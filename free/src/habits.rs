@@ -880,6 +880,7 @@ pub fn view(store: &Store, me: &Me, now: f64) -> Value {
                      "agents_at_once": all.peak, "since": weeks.keys().next().map(|m| m.format("%Y-%m-%d").to_string())},
         "invited": invited,
         "public": {"on": public.0, "slug": public.1},
+        "score": crate::scores::view(store, &me.uid, now),
         "computed_at": now,
     })
 }
@@ -1178,6 +1179,10 @@ pub fn digest_item(store: &Store, at: f64, uid: &str, label: &str, workspace: &s
         tokens(n(last, "tokens_saved") as i64), delta(n(moved, "tokens_saved"), &|x| tokens(x as i64)),
         whole(n(last, "handoffs")), delta(n(moved, "handoffs"), &whole),
     );
+    let text = match crate::scores::digest_line(store, uid, at) {
+        Some(score) => format!("{text} {score}"),
+        None => text,
+    };
     Some(crate::notify::Item {
         key: format!("card:{uid}:{}", view["week"]["label"].as_str().unwrap_or("")),
         ttl_s: 8.0 * DAY_S,

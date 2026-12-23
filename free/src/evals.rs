@@ -1,5 +1,7 @@
 //! Evals: what each person's agents' changes came to, area by area, and the
-//! bar a repo sets before an agent may change an area.
+//! bar a repo sets before an agent may change an area. People read it in
+//! `cork eval` (their record) and `cork eval team` (everyone's), and on
+//! the dashboard's You page.
 //!
 //! A CTO lets a junior touch production once their record says so. Cork
 //! already sees that record without asking the agent anything: every change
@@ -195,10 +197,18 @@ fn edits(store: &Store, scope: &str, since: f64) -> Vec<Edit> {
 /// Each person's record in this repo, overall, by area and by model; the
 /// bar, and what watch mode would have held, with how that went.
 pub fn scorecards(store: &Store, scope: &str) -> Value {
-    let since = now() - LOOKBACK_S;
+    let to = now();
+    scorecards_between(store, scope, to - LOOKBACK_S, to)
+}
+
+/// The record of the changes made from `since` until `until` (a week, for
+/// `cork eval`'s weekly numbers). A change still counts as undone when
+/// the write that put it back came after `until`.
+pub fn scorecards_between(store: &Store, scope: &str, since: f64, until: f64) -> Value {
     let policy = policy(store, scope);
     let named = named_areas(&policy);
-    let edits = edits(store, scope, since);
+    let mut edits = edits(store, scope, since);
+    edits.retain(|e| e.ts < until);
     // the model a session ran, from its writes
     let mut session_model: HashMap<String, String> = HashMap::new();
     for e in &edits {
@@ -215,6 +225,9 @@ pub fn scorecards(store: &Store, scope: &str) -> Value {
         }
     }
     for row in store.ledger_since_kinds(scope, since, &["tests_run", "block_outcome"]) {
+        if row.ts >= until {
+            continue;
+        }
         let p = &row.payload;
         let entry = people.entry(person(&text(p, "user"))).or_default();
         let model = session_model.get(&text(p, "session")).cloned().unwrap_or_else(|| "unknown".into());
@@ -241,7 +254,7 @@ pub fn scorecards(store: &Store, scope: &str) -> Value {
         })
         .collect();
     json!({
-        "people": cards, "policy": policy, "lookback_days": LOOKBACK_S / 86_400.0, "undo_window_days": UNDO_WINDOW_S / 86_400.0,
+        "people": cards, "policy": policy, "lookback_days": ((until - since) / 86_400.0).round(), "undo_window_days": UNDO_WINDOW_S / 86_400.0,
         "watch": watch_check(store, scope, since, &edits),
     })
 }
@@ -318,7 +331,7 @@ pub fn gate_check(store: &Store, scope: &str, user: &str, session: &str, path: &
     );
     if text(&policy, "mode") == "enforce" {
         return Some(format!(
-            "Cork evals: {why} Leave {path} as it is and tell the person: they can make this change themselves, or the repo's owner can lower the bar (cork evals require)."
+            "Cork eval: {why} Leave {path} as it is and tell the person: they can make this change themselves, or the repo's owner can lower the bar (cork eval require)."
         ));
     }
     let once = format!("evalhold:{scope}:{session}:{area}");
@@ -373,6 +386,21 @@ mod tests {
     }
 
     #[test]
+    fn a_week_counts_its_own_changes_and_an_undo_that_came_after_it() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let t = now() - 10.0 * 86_400.0;
+        edit(&store, "joe@x", "s1", "api/a.rs", "f", "h0", "h1", t);
+        edit(&store, "joe@x", "s1", "api/a.rs", "g", "g0", "g1", t + 3.0 * 86_400.0);
+        // ann puts joe's first change back after the week ends
+        edit(&store, "ann@x", "s2", "api/a.rs", "f", "", "h0", t + 2.0 * 86_400.0);
+        let week = scorecards_between(&store, "w:r", t - 1.0, t + 86_400.0);
+        let joe = week["people"].as_array().unwrap().iter().find(|c| c["person"] == "joe@x").unwrap().clone();
+        assert_eq!((joe["changes"].as_u64(), joe["undone"].as_u64()), (Some(1), Some(1)), "{week}");
+        assert!(week["people"].as_array().unwrap().iter().all(|c| c["person"] != "ann@x"), "ann's change came after the week");
+        assert_eq!(week["lookback_days"], json!(1.0));
+    }
+
+    #[test]
     fn watch_records_what_the_bar_would_hold_and_enforce_holds_it() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         assert_eq!(gate_check(&store, "w:r", "joe@x", "s1", "db/migrations/002.sql"), None, "no bar, no word");
@@ -385,7 +413,7 @@ mod tests {
         assert_eq!(gate_check(&store, "w:r", "joe@x", "s1", "web/app.ts"), None, "an area with no bar");
         let _ = set_policy(&store, "w:r", &json!({"mode": "enforce"}));
         let reason = gate_check(&store, "w:r", "joe@x", "s1", "db/migrations/002.sql").unwrap();
-        assert!(reason.starts_with("Cork evals:") && reason.contains("at least 5"), "{reason}");
+        assert!(reason.starts_with("Cork eval:") && reason.contains("at least 5"), "{reason}");
         assert!(set_policy(&store, "w:r", &json!({"mode": "yolo"})).is_err());
     }
 }

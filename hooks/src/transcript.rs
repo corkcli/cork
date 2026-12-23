@@ -1340,6 +1340,17 @@ fn task_path(session: &str, env: &Env) -> PathBuf {
 /// has one ("YOUR TASK: add an issue `kind` field ..."), else its first
 /// sentence that is not about who the agent is ("You are session B ...").
 /// "" for a prompt that names no task: a slash command, "still?", "yes".
+/// What a harness writes into the person's turn that the person did not
+/// type: commands, hook output, reminders, a background task's notice, a
+/// teammate's message delivered to the session, the summary a compacted
+/// session starts again from, a skill's text: anything that opens with a
+/// tag (`<teammate-message …>`) except what the person pasted.
+pub fn not_typed(prompt: &str) -> bool {
+    let p = prompt.trim_start();
+    let tagged = p.strip_prefix('<').and_then(|rest| rest.chars().next()).is_some_and(|c| c.is_ascii_lowercase()) && !p.starts_with("<pasted");
+    p.is_empty() || tagged || ["Caveat:", "[SYSTEM NOTIFICATION", "Another Claude session sent a message", "This session is being continued from a previous conversation", "Base directory for this skill"].iter().any(|tag| p.starts_with(tag))
+}
+
 pub fn task_of(prompt: &str) -> String {
     static NAMED: OnceLock<Regex> = OnceLock::new();
     static ROLE: OnceLock<Regex> = OnceLock::new();
@@ -1348,7 +1359,9 @@ pub fn task_of(prompt: &str) -> String {
         Regex::new(r"(?i)^(?:you are|you're|hi|hello|hey|context|background|note)\b").expect("role pattern")
     });
     let prompt = prompt.trim();
-    if prompt.starts_with('/') {
+    // a slash command, or what the harness put in the turn (a background
+    // task's notice is no task of the person's)
+    if prompt.starts_with('/') || not_typed(prompt) {
         return String::new();
     }
     let clean = |line: &str| line.trim().trim_start_matches(['#', '-', '*', '>', ' ']).trim().to_string();
@@ -2161,7 +2174,8 @@ backend in src/). Another Claude session is AT THE SAME TIME adding an issue `ki
         let cut = task_of(long);
         assert!(cut.ends_with('…') && cut.chars().count() <= 80 && long.starts_with(cut.trim_end_matches('…')), "{cut}");
         // a prompt that names no task leaves the one before
-        for none in ["still?", "yes", "/compact", "ok go"] {
+        for none in ["still?", "yes", "/compact", "ok go",
+                     "<task-notification>\n<task-id>b1</task-id>\n<summary>Background command \"Run the full suite\" completed (exit code 0)</summary>\n</task-notification>"] {
             assert_eq!(task_of(none), "", "{none}");
         }
         let dir = scratch("task");

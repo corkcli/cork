@@ -608,6 +608,17 @@ pub fn list_activity(
         (text(a, "user"), text(a, "session"), text(a, "repo_id"))
             .cmp(&(text(b, "user"), text(b, "session"), text(b, "repo_id")))
     });
+    // a row's repo_id is the scope holding the repo's history, which keeps
+    // the first name Cork saw: a renamed or moved repo is shown by the name
+    // it has now (rename.rs's preferred id)
+    for row in rows.iter_mut() {
+        let physical = text(row, "repo_id");
+        let preferred = store
+            .kv_get("repo_preferred", &format!("{workspace}:{physical}"))
+            .and_then(|r| r.get("preferred").and_then(Value::as_str).map(str::to_string))
+            .filter(|p| !p.is_empty());
+        row["repo_name"] = json!(preferred.unwrap_or(physical));
+    }
 
     let setup = match store.kv_get("setup_state", scope) {
         Some(mut state) => {
@@ -783,6 +794,19 @@ mod tests {
         let rows = view["workspaces"].as_array().expect("rows");
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["repo_id"], json!("github.com/acme/b"));
+    }
+
+    #[test]
+    fn a_renamed_repos_row_says_the_name_it_has_now() {
+        let store = Store::open(std::path::Path::new(":memory:")).expect("store");
+        let (scope, user, session) = ("w:github.com/acme/old-name", "b@x.io", "s1");
+        crate::presence::note_last_action(&store, scope, user, session, "reading", "pkg/a.py", "claude-code", "", &crate::presence::Effort::default(), "", "", "", "");
+        let visible: BTreeSet<String> = [scope.to_string()].into_iter().collect();
+        let row = |store: &Store| list_activity(store, scope, "github.com/acme/old-name", 600.0, &visible)["workspaces"][0].clone();
+        assert_eq!(row(&store)["repo_name"], json!("github.com/acme/old-name"), "never renamed: its own name");
+        store.kv_put("repo_preferred", "w:github.com/acme/old-name", &json!({"preferred": "github.com/newco/new-name", "canonical": "github.com/acme/old-name"}), 0.0).unwrap();
+        let shown = row(&store);
+        assert_eq!((shown["repo_id"].clone(), shown["repo_name"].clone()), (json!("github.com/acme/old-name"), json!("github.com/newco/new-name")), "the history stays under the first name");
     }
 
     #[test]

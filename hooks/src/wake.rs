@@ -75,18 +75,19 @@ fn woken_path(env: &Env) -> PathBuf {
 /// The agent program to start, found on this shell's PATH: Claude Code,
 /// else Codex. `(kind, path)`.
 fn find_agent(env: &Env) -> Option<(String, String)> {
+    ["claude", "codex"].into_iter().find_map(|kind| find_program(kind, env).map(|program| (kind.to_string(), program)))
+}
+
+/// Where `claude` or `codex` is on this PATH.
+pub(crate) fn find_program(kind: &str, env: &Env) -> Option<String> {
     let path = config::get(env, "PATH");
-    let names: &[(&str, &str)] = if cfg!(windows) {
-        &[("claude", "claude.exe"), ("claude", "claude.cmd"), ("codex", "codex.exe"), ("codex", "codex.cmd")]
-    } else {
-        &[("claude", "claude"), ("codex", "codex")]
-    };
+    let files: Vec<String> = if cfg!(windows) { vec![format!("{kind}.exe"), format!("{kind}.cmd")] } else { vec![kind.to_string()] };
     let sep = if cfg!(windows) { ';' } else { ':' };
-    for (kind, file) in names {
+    for file in &files {
         for dir in path.split(sep).filter(|d| !d.is_empty()) {
             let candidate = Path::new(dir).join(file);
             if candidate.is_file() {
-                return Some((kind.to_string(), candidate.to_string_lossy().to_string()));
+                return Some(candidate.to_string_lossy().to_string());
             }
         }
     }
@@ -646,7 +647,7 @@ fn remove_if_empty(root: &Path, name: &str) -> bool {
     !folder.exists()
 }
 
-fn wait_with_budget(mut child: std::process::Child, budget: Duration) -> (i32, String) {
+pub(crate) fn wait_with_budget(mut child: std::process::Child, budget: Duration) -> (i32, String) {
     use std::io::Read;
     let mut stdout = child.stdout.take();
     let reader = std::thread::spawn(move || {

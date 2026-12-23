@@ -748,6 +748,61 @@ pub fn asks_about_activity(prompt: &str) -> bool {
     .is_match(prompt)
 }
 
+/// The sessions told at their start how work is done here (the rules from
+/// a Cork eval, report.rs): a marker per session.
+fn ways_marker(session: &str, env: &Env) -> PathBuf {
+    let safe: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(80).collect();
+    crate::machine::local_dir(env).join("ways").join(safe)
+}
+
+pub fn note_ways(session: &str, env: &Env) {
+    if session.is_empty() {
+        return;
+    }
+    let path = ways_marker(session, env);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, "");
+}
+
+/// Whether a prompt asks for a change in a few words, naming nothing it is
+/// about: "fix the login", "make it look better". A session working by
+/// someone's rules asks before it starts (`run_user_prompt`).
+pub fn asks_vaguely(prompt: &str) -> bool {
+    static CHANGE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static NAMED: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let change = CHANGE.get_or_init(|| {
+        Regex::new(r"(?i)\b(add|fix|change|make|build|update|remove|delete|refactor|implement|create|redesign|rewrite|move|rename|clean up|improve|ship|deploy|push|redo|rework)\b").expect("change pattern")
+    });
+    // a file, a path, a symbol or a quoted name: it says what it is about
+    let named = NAMED.get_or_init(|| Regex::new(r"[\w-]+\.[a-z]{1,5}\b|/|`|::|\b[a-z]+_[a-z_]+\b|\b[a-z]+[A-Z]\w*\b").expect("named pattern"));
+    let words = prompt.split_whitespace().count();
+    (2..12).contains(&words) && change.is_match(prompt) && !named.is_match(prompt) && !only_continues(prompt) && !crate::transcript::not_typed(prompt)
+}
+
+/// Whether the prompt asks how the person works with their agents: "evaluate
+/// me", "score me", "how am I doing with agents", "am I getting better at
+/// this", "write my eval sheet". `cork eval` answers it (score.rs), and
+/// keeping its sheet on Cork is part of the same ask, not a note for later.
+pub fn asks_for_eval(prompt: &str) -> bool {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            // "evaluate me", "rate how I use agents"; never "review my code"
+            r"(?i)\b(?:evaluate|eval|assess|grade|rate|score|critique|review)\s+(?:me|myself)\b(?:[^.?!\n]{0,4}$|\s+(?:on|and|as|with|in|please|pls|now)\b|[.?!,])",
+            r"|\b(?:evaluate|eval|assess|grade|rate|score|critique|review)\s+how\s+(?:i|i'm|i\s+am)\s+(?:use|using|work|working|prompt|prompting|steer|steering|code|coding)\b",
+            r"|\b(?:evaluate|eval|assess|grade|rate|score|critique|review)\s+my\s+(?:agent\s+usage|usage\s+of\s+(?:agents?|ai|claude|codex)|prompting|habits|workflow\s+with\s+agents)\b",
+            r"|\bhow\s+(?:am\s+i|i(?:'m|\s+am))\s+(?:doing|using|working|prompting)\b[^.?!\n]{0,30}\b(?:agents?|claude|codex|cursor|ai)\b",
+            r"|\bhow\s+good\s+(?:am\s+i|i\s+am)\s+(?:at|with)\b[^.?!\n]{0,30}\b(?:agents?|claude|codex|cursor|ai|prompting)\b",
+            r"|\bam\s+i\s+getting\s+(?:better|worse)\b",
+            r"|\b(?:my|an?)\s+(?:eval(?:uation)?|score)\s+sheet\b|\bmy\s+cork\s+(?:score|eval)\b"
+        ))
+        .expect("score pattern")
+    })
+    .is_match(prompt)
+}
+
 /// Whether the prompt asks to keep where the work stands on Cork for later:
 /// "store this on Cork", "save the latest updates to Cork", "park our
 /// progress".
@@ -869,10 +924,42 @@ only fills what Cork cannot see, and say so.",
         );
         said = if said.is_empty() { line } else { format!("{said}\n{line}") };
     }
-    // the prompt asks to keep where things stand on Cork: kept for this
-    // person, for the next session or this one after a restart, never
-    // started on by another agent
-    if asks_to_store(&prompt) {
+    // a session working by someone's rules (a Cork eval's, told at its start)
+    // and a request that leaves out what those rules say a request has:
+    // ask before starting, the way the rules' owner would have been asked
+    if asks_vaguely(&prompt) && ways_marker(&session, env).is_file() {
+        let line = "Cork: this request is short next to how work is done here (the Prompting rules from this session's start). \
+Before you start, ask the user, in one short question each, for what it leaves out: the outcome they want, the scope (what to \
+leave alone), and how to check it; say what else the change would touch, and offer the sharper request back to them. Then go."
+            .to_string();
+        said = if said.is_empty() { line } else { format!("{said}\n{line}") };
+    }
+    // the prompt asks how the person works with agents: their own agent
+    // writes their sheet, kept on Cork when they say so ("evaluate me and
+    // store it in cork" is this, not a note for later)
+    if asks_for_eval(&prompt) {
+        let cork = |sub: &str| crate::machine::own_command(env, sub);
+        let keep = if cfg.machine_local {
+            format!("It stays on this machine: with an account (`{}`), `--save` keeps it on Cork.", cork("login"))
+        } else {
+            format!(
+                "If they asked to keep or store it in Cork, run `{}` instead: it writes the eval and keeps it for the server this \
+machine signs in to, where everyone in the server can read it. Otherwise offer that once it is shown (`{}` keeps the one just \
+written), and `{}` when they want their teammates' agents there to work by its rules too. Add `--server NAME` for another server; `--repo .` (or \
+`--repo REPO`) when they mean one repo, which makes it an eval of what works best there; and `--desc \"…\"` with what they \
+want it to be about, in their words (\"how I do API work\"), which the eval is weighed toward.",
+                cork("eval --write --save"), cork("eval --save"), cork("eval --share")
+            )
+        };
+        let line = format!(
+            "Cork: when the user means their own work with AI agents (not Cork's code), run `{}` with a 10-minute timeout: their own agent reads their eval numbers and their sessions on this machine and writes one page (how they work, what works, where sessions slip, three things to try), which the command prints. Show it to them as it is. {keep} For the numbers alone, `{}`.",
+            cork("eval --write"), cork("eval")
+        );
+        said = if said.is_empty() { line } else { format!("{said}\n{line}") };
+    } else if asks_to_store(&prompt) {
+        // the prompt asks to keep where things stand on Cork: kept for this
+        // person, for the next session or this one after a restart, never
+        // started on by another agent
         let line = format!(
             "Cork: the user wants where the work stands kept on Cork for later. Write it as one self-contained note (the \
 goal, what is done and where it lives, what is uncommitted, what is next in order, open questions) and run `{} --later \
@@ -1314,6 +1401,31 @@ callers: src/api.rs::create_issue · another `emit` in static/js/store.js"));
         }
         for more in ["continue the studio redesign", "ok continue, and make dark mode the default"] {
             assert!(asks_to_continue(more) && !only_continues(more), "{more}");
+        }
+    }
+
+    #[test]
+    fn a_short_change_that_names_nothing_is_asked_about_first() {
+        for vague in ["fix the login", "make it look better", "add dark mode", "clean up the dashboard", "redesign the hero"] {
+            assert!(asks_vaguely(vague), "{vague}");
+        }
+        for clear in ["fix the login in auth.ts so expired tokens redirect to /login", "add dark mode to `Settings`", "continue",
+                      "what does this do?", "fix parse_args", "rename fetchUser to loadUser", "ok keep going",
+                      "Add a refund endpoint to billing that reverses a charge and records why, with a test"] {
+            assert!(!asks_vaguely(clear), "{clear}");
+        }
+    }
+
+    #[test]
+    fn asking_to_be_evaluated_is_heard_in_the_prompt() {
+        for asked in ["evaluate me", "evaluate me and store it in cork", "Evaluate me please", "score me on how I use agents",
+                      "rate how I use claude", "how am I doing with agents?", "how good am I at prompting",
+                      "am I getting better at this?", "write my eval sheet", "what's my cork score", "what's my cork eval", "eval me", "grade me."] {
+            assert!(asks_for_eval(asked), "{asked}");
+        }
+        for not in ["review my code", "evaluate the model on the test set", "rate limit the api", "score the leads in crm.py",
+                    "review my PR", "evaluate men's sizes in the catalog", "how am I supposed to run this", "rate me later on the form"] {
+            assert!(!asks_for_eval(not), "{not}");
         }
     }
 

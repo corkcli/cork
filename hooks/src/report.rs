@@ -1846,10 +1846,16 @@ fn run_session_start(hook_input: &Value, env: &Env) -> i32 {
     // the user Cork's AGENTS.md section (it never writes it unasked)
     // (only to a session with a person at it: a headless agent cannot ask)
     let fresh = !RESUME_SOURCES.contains(&text(hook_input, "source").as_str());
+    // or, when that has nothing to ask, what `cork eval` has for them: the
+    // axes that moved last week, or the offer of a sheet (score.rs)
     if fresh && crate::machine::installed(env) && !crate::harness::headless(hook_input, env) {
         if let Some(ask) = crate::machine::agents_md_ask(&root, env) {
             said.push(ask);
+        } else if let Some(note) = crate::score::session_note(env) {
+            said.push(note);
         }
+        // each finished week's score, worked out detached once it is over
+        crate::score::spawn_weeks_if_due(env);
     }
     // no tip on how to message the others here: said at session start, it
     // made every agent announce its plan to every other (Study 8, second
@@ -1955,6 +1961,13 @@ fn run_session_start(hook_input: &Value, env: &Env) -> i32 {
         let morning: Vec<&str> = brief.get("morning").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
         if !morning.is_empty() {
             said.push(format!("{}\nTell the user this in one or two lines before anything else.", morning.join("\n")));
+        }
+        // how work is done here, from the Cork evals the person and their
+        // teammates saved (the engine's scores.rs `ways_for`)
+        if let Some(ways) = brief.get("ways").and_then(Value::as_str).filter(|w| !w.trim().is_empty()) {
+            said.push(ways.to_string());
+            // each prompt of this session is held to them (prompt.rs `asks_vaguely`)
+            crate::prompt::note_ways(&session, env);
         }
         // a repo no workspace has: the site asks where it goes
         if asks_where(&brief, cfg.machine_local, resume, crate::harness::headless(hook_input, env)) {

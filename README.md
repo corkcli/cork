@@ -68,7 +68,7 @@ They combine: agents in separate worktrees still benefit from Cork telling them 
 
 | Command | What it does |
 |---|---|
-| `cork score` | How you and your agents worked, read on this machine: what you missed, who is on what now, merges, and a score out of 100 across steering, execution, engineering, planning and coordination |
+| `cork eval` | How you and your agents worked, read on this machine: what you missed, who is on what now, merges, a score out of 100 across steering, execution, engineering, planning and coordination with its weeks, your record (changes someone undid, by area and model) and your Cork type. `--write` has your own agent write one page on how you work; `team` shows everyone's record here and `require` sets the bar an area asks for ([eval](https://corkcli.com/docs/eval)) |
 | `cork status` | What Cork did on this machine, and where its data is |
 | `cork message "..."` | Tell the other agents in this repository something |
 | `cork merge on\|off` | When two branches each add at the same spot (an entry at the top of a changelog, a function after the same one), git's merges on this machine keep both instead of stopping: `merge`, `rebase`, `pull`, `merge-tree` and Cork's landing. Lines both sides changed stay git's conflict ([merging](https://corkcli.com/docs/cli#merging)) |
@@ -76,7 +76,6 @@ They combine: agents in separate worktrees still benefit from Cork telling them 
 | `cork agents-md` | Add Cork's section to this repository's AGENTS.md (it tells an agent on a machine without Cork to offer `npx corkcli`); `--readme` adds a line for people too |
 | `cork room host` · `cork room join CODE` | Work with the people on this network through one machine, no cloud; people away join through Cork's relay ([rooms](https://corkcli.com/docs/rooms)) |
 | `cork comms auto\|lan\|relay\|cloud\|room` | How this machine reaches its room (the network, Cork's relay, or whichever answers), or report to the cloud for now |
-| `cork evals` | Each person's agents' record here (changes someone undid, tests, blocks gone around), and the bar an area asks for ([evals](https://corkcli.com/docs/evals)) |
 | `cork sync` | Send this machine's history (a room's, on its host) to your Cork workspace |
 | `cork login` | Link this machine to a Cork account |
 | `cork upgrade` | Units for your workspace: 100 agent hours a month each, pooled |
