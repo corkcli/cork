@@ -1,6 +1,6 @@
 ---
 name: cork-eval
-description: Evaluate how the user works with AI coding agents and keep it in Cork. Use when the user asks to be evaluated, scored, rated or graded on how they use agents ("evaluate me", "score me", "how am I doing with agents", "am I getting better at this", "write my eval sheet"), to keep or share that evaluation in Cork, or for their Cork eval.
+description: Evaluate how the user works with AI coding agents and keep it in Cork. Use when the user asks to be evaluated, scored, rated or graded on how they use agents ("evaluate me", "score me", "how am I doing with agents", "am I getting better at this", "write my eval sheet"), to keep or share that evaluation in Cork, to see the whole eval they keep there or change it ("show me my eval", "edit my eval", "change rule 3 of my eval"), or for their Cork eval.
 ---
 
 # Evaluate the user with Cork
@@ -41,6 +41,11 @@ and prints the sheet. Show the sheet to the user as it is.
   that back. Share only when they ask.
 - Without a Cork account the sheet stays on the machine; `cork login` adds
   one.
+
+## See it, or change it
+
+- To see the whole eval kept on Cork (both parts), run `cork eval --show` and show it as it is. Add `--server NAME` or `--repo REPO` for one kept elsewhere; it lists the others.
+- To change it, run `cork eval --edit`: it puts the copy kept on Cork into two files on this machine and prints their paths. Make the change the user asked for there with your edit tools: part one says how they work with agents; part two is the rules, one numbered rule a line with its evidence in brackets. Show them what changed, then run `cork eval --save` to replace the copy on Cork.
 
 For the numbers alone (the score, its weeks, their agents' record in each
 repo), run `cork eval` and summarize it in a few lines.

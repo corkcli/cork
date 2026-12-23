@@ -685,6 +685,9 @@ pub(crate) fn wait_with_budget(mut child: std::process::Child, budget: Duration)
 /// body, and on a Mac what its Show button opens: a web address, or an app
 /// by its bundle id (empty for nothing).
 pub(crate) fn notify(title: &str, subtitle: &str, body: &str, show: &str, env: &Env) {
+    if test_home(env) {
+        return;
+    }
     let one_line = |s: &str, most: usize| -> String { s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect() };
     let (title, subtitle, body) = (one_line(title, 80), one_line(subtitle, 80), one_line(body, 180));
     if cfg!(target_os = "macos") {
@@ -704,6 +707,25 @@ pub(crate) fn notify(title: &str, subtitle: &str, body: &str, show: &str, env: &
         let body = if subtitle.is_empty() { body } else { format!("{subtitle}\n{body}") };
         let _ = Command::new("notify-send").args([title.as_str(), &body]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
+}
+
+/// Whether Cork's data folder is in the system's temp folder, where only a
+/// test puts it (every suite of Cork's makes a home there): never a
+/// person's desktop. No notice goes out from it, and no copy of the notice
+/// app is registered with macOS from it: the deleted copies that suites
+/// left behind (58 on one machine) had Notification Center show Cork's
+/// notices with no icon, and their notices reached the real desktop.
+pub(crate) fn test_home(env: &Env) -> bool {
+    let data = crate::machine::data_dir(env);
+    let mut places = vec![data.clone()];
+    if let Ok(real) = std::fs::canonicalize(&data) {
+        places.push(real);
+    }
+    let temp = std::env::temp_dir();
+    places.iter().any(|p| {
+        let text = p.to_string_lossy();
+        p.starts_with(&temp) || ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"].iter().any(|t| text.starts_with(t))
+    })
 }
 
 /// The Corkboard on the dashboard behind `server`, where every message
@@ -877,6 +899,23 @@ pub fn woken_note(repo_id: &str, env: &Env) -> Option<String> {
 Tell the user in one line; ask before merging that work.",
         told.join("\n")
     ))
+}
+
+#[cfg(test)]
+mod test_home_tests {
+    use super::*;
+
+    /// A home a test made in the temp folder posts no notice; a person's does.
+    #[test]
+    fn a_home_in_the_temp_folder_is_a_tests() {
+        let temp = std::env::temp_dir().join(format!("cork-home-{}", std::process::id()));
+        let env_at = |home: &std::path::Path| -> Env {
+            [("HOME", home), ("CORK_HOME", home)].iter().map(|(k, v)| (k.to_string(), v.to_string_lossy().to_string())).collect()
+        };
+        assert!(test_home(&env_at(&temp)));
+        assert!(test_home(&env_at(std::path::Path::new("/private/var/folders/xy/T/pytest-1/home"))));
+        assert!(!test_home(&env_at(std::path::Path::new("/Users/someone"))));
+    }
 }
 
 #[cfg(test)]

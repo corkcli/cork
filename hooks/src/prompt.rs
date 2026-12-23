@@ -803,6 +803,29 @@ pub fn asks_for_eval(prompt: &str) -> bool {
     .is_match(prompt)
 }
 
+/// Whether the prompt asks to see or change the eval already kept: "show
+/// me my eval", "what does my eval say", "edit my eval", "change rule 3 of
+/// my eval". `Some("show")` or `Some("edit")`; checked before
+/// [`asks_for_eval`], which would write a new one.
+pub fn asks_about_kept_eval(prompt: &str) -> Option<&'static str> {
+    static EDIT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static SHOW: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let eval = r"(?:cork\s+)?(?:eval(?:uation)?|eval\s+sheet|score\s+sheet)(?:'?s)?(?:\s+(?:rules?|sheet))?";
+    let edit = EDIT.get_or_init(|| {
+        Regex::new(&format!(r"(?i)\b(?:edit|change|update|tweak|amend|rewrite|reword|fix|correct|adjust|remove|delete|add)\b[^.?!\n]{{0,40}}\bmy\s+{eval}\b")).expect("edit pattern")
+    });
+    let show = SHOW.get_or_init(|| {
+        Regex::new(&format!(r"(?i)\b(?:show|see|open|view|print|read|display|pull\s+up)\b(?:\s+me)?[^.?!\n]{{0,20}}\bmy\s+(?:full\s+|whole\s+|saved\s+|kept\s+)?{eval}\b|\bwhat\s+(?:does|did)\s+my\s+{eval}\s+say\b")).expect("show pattern")
+    });
+    if edit.is_match(prompt) {
+        Some("edit")
+    } else if show.is_match(prompt) {
+        Some("show")
+    } else {
+        None
+    }
+}
+
 /// Whether the prompt asks to keep where the work stands on Cork for later:
 /// "store this on Cork", "save the latest updates to Cork", "park our
 /// progress".
@@ -937,7 +960,19 @@ leave alone), and how to check it; say what else the change would touch, and off
     // the prompt asks how the person works with agents: their own agent
     // writes their sheet, kept on Cork when they say so ("evaluate me and
     // store it in cork" is this, not a note for later)
-    if asks_for_eval(&prompt) {
+    if let Some(ask) = asks_about_kept_eval(&prompt) {
+        // the eval already kept: shown whole, or changed and kept again
+        let cork = |sub: &str| crate::machine::own_command(env, sub);
+        let line = if ask == "edit" {
+            format!(
+                "Cork: the user wants to change their eval. Run `{}` (add `--server NAME` or `--repo REPO` when they name one): it puts the copy kept on Cork into two files and prints their paths. Make the change they asked for there with your edit tools (part one says how they work with agents; part two is the rules, one numbered rule a line with its evidence in brackets), show them what changed, then run `{}` to replace the copy on Cork.",
+                cork("eval --edit"), cork("eval --save")
+            )
+        } else {
+            format!("Cork: the user wants to see their eval: run `{}` (add `--server NAME` or `--repo REPO` when they name one) and show them what it prints, as it is.", cork("eval --show"))
+        };
+        said = if said.is_empty() { line } else { format!("{said}\n{line}") };
+    } else if asks_for_eval(&prompt) {
         let cork = |sub: &str| crate::machine::own_command(env, sub);
         let keep = if cfg.machine_local {
             format!("It stays on this machine: with an account (`{}`), `--save` keeps it on Cork.", cork("login"))
@@ -1413,6 +1448,18 @@ callers: src/api.rs::create_issue · another `emit` in static/js/store.js"));
                       "what does this do?", "fix parse_args", "rename fetchUser to loadUser", "ok keep going",
                       "Add a refund endpoint to billing that reverses a charge and records why, with a test"] {
             assert!(!asks_vaguely(clear), "{clear}");
+        }
+    }
+
+    #[test]
+    fn asking_to_see_or_change_the_kept_eval_is_heard() {
+        for (asked, want) in [("show me my eval", "show"), ("can I see my full eval?", "show"), ("what does my eval say", "show"),
+                              ("open my cork eval", "show"), ("edit my eval", "edit"), ("change rule 3 in my eval", "edit"),
+                              ("remove the sound rule from my eval's rules", "edit"), ("update my eval sheet to say I use plan mode now", "edit")] {
+            assert_eq!(asks_about_kept_eval(asked), Some(want), "{asked}");
+        }
+        for not in ["evaluate me", "show me the eval harness in tests/", "edit the evals_e2e.py script", "change the eval endpoint", "fix my code"] {
+            assert_eq!(asks_about_kept_eval(not), None, "{not}");
         }
     }
 

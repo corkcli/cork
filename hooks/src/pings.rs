@@ -134,7 +134,7 @@ fn desktop(env: &Env) -> bool {
         return false;
     }
     let markers = ["CI", "GITHUB_ACTIONS", "SSH_CONNECTION", "SSH_TTY", "CODESPACES", "CORK_WOKEN"];
-    if markers.iter().any(|m| !config::get(env, m).is_empty()) {
+    if markers.iter().any(|m| !config::get(env, m).is_empty()) || crate::wake::test_home(env) {
         return false;
     }
     !(cfg!(target_os = "linux") && config::get(env, "DISPLAY").is_empty() && config::get(env, "WAYLAND_DISPLAY").is_empty())

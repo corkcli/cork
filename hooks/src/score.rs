@@ -1591,11 +1591,13 @@ fn sheet_to_cork(env: &Env, shared: Option<bool>, place: &Place) -> i32 {
         println!("Cork: a sheet goes on a dashboard with an account: {}.", paint.command(&machine::cork_command(env, "login")));
         return 1;
     };
-    // where: what the flags say, else what the sheet was written about
+    // where: what the flags say, else what the sheet was written about (or,
+    // for one taken from Cork to edit, where it was kept)
     let meta = config::load_json(&sheet_meta_path(env));
     let repo = if place.repo.is_empty() { text(&meta, "repo") } else { place.repo.clone() };
     let desc = if place.desc.is_empty() { text(&meta, "desc") } else { place.desc.clone() };
-    let mut body = json!({"server": place.server, "repo": repo});
+    let server_named = if place.server.is_empty() { text(&meta, "server") } else { place.server.clone() };
+    let mut body = json!({"server": server_named, "repo": repo});
     if !desc.is_empty() {
         body["description"] = json!(desc);
     }
@@ -1659,6 +1661,174 @@ fn sheet_to_cork(env: &Env, shared: Option<bool>, place: &Place) -> i32 {
             1
         }
     }
+}
+
+// ----------------------------------------------------------------- show and edit
+
+/// The evals this person keeps on Cork (`GET /api/me/score`): `None` with no
+/// account, or no answer.
+fn kept_evals(env: &Env) -> Option<Vec<Value>> {
+    let (server, token) = account(env)?;
+    let answer = crate::http::get(&server, "/api/me/score", &token, &crate::report::user_agent(), Duration::from_secs(10)).ok()?;
+    Some(answer.get("evals").and_then(Value::as_array).cloned().unwrap_or_default())
+}
+
+/// Which kept eval a place names: with --repo, that repo's; with --server,
+/// that server's (by name or id); else the one for the server this machine
+/// signs in to (`mine`), else the only one.
+fn pick<'a>(evals: &'a [Value], place: &Place, mine: &str) -> Option<&'a Value> {
+    let scope = |e: &Value, k: &str| e.pointer(&format!("/scope/{k}")).and_then(Value::as_str).unwrap_or("").to_string();
+    let in_server = |e: &Value| place.server.is_empty() || scope(e, "workspace") == place.server
+        || scope(e, "workspace_name").eq_ignore_ascii_case(&place.server);
+    if !place.repo.is_empty() {
+        let want = repo_key(&place.repo);
+        return evals.iter().find(|e| scope(e, "kind") == "repo" && repo_key(&scope(e, "repo")) == want && in_server(e));
+    }
+    let servers: Vec<&Value> = evals.iter().filter(|e| scope(e, "kind") != "repo").collect();
+    if !place.server.is_empty() {
+        return servers.into_iter().find(|e| in_server(e));
+    }
+    servers.iter().find(|e| scope(e, "workspace") == mine).copied()
+        .or_else(|| (evals.len() == 1).then(|| &evals[0]))
+}
+
+/// Where a kept eval is kept: "the server Cork", "github.com/acme/api in the server Cork".
+fn kept_where(e: &Value) -> String {
+    let scope = |k: &str| e.pointer(&format!("/scope/{k}")).and_then(Value::as_str).unwrap_or("").to_string();
+    let server = Some(scope("workspace_name")).filter(|n| !n.is_empty()).unwrap_or_else(|| scope("workspace"));
+    if scope("kind") == "repo" { format!("{} in the server {server}", scope("repo")) } else { format!("the server {server}") }
+}
+
+/// The flags that name a kept eval's place again.
+fn place_flags(e: &Value) -> String {
+    let scope = |k: &str| e.pointer(&format!("/scope/{k}")).and_then(Value::as_str).unwrap_or("").to_string();
+    if scope("kind") == "repo" { format!(" --repo {}", scope("repo")) } else { String::new() }
+}
+
+/// `cork eval --show`: the whole eval kept on Cork for a place (else the one
+/// on this machine), both parts, and how to change it.
+fn show_sheet(env: &Env, place: &Place) -> i32 {
+    let paint = machine::Paint::new(env);
+    let local = (std::fs::read_to_string(sheet_md_path(env)).unwrap_or_default(), std::fs::read_to_string(ways_md_path(env)).unwrap_or_default());
+    let evals = kept_evals(env);
+    let mine = text(&machine::settings(env), "workspace");
+    let chosen = evals.as_deref().and_then(|all| pick(all, place, &mine));
+    let (sheet, rules) = match chosen {
+        Some(e) => {
+            let about = Some(text(e, "description")).filter(|d| !d.is_empty()).map(|d| format!(" (\"{d}\")")).unwrap_or_default();
+            let from = e.get("sessions").and_then(Value::as_u64).map(|n| format!(", written from {n} sessions")).unwrap_or_default();
+            let shared = if e.get("shared").and_then(Value::as_bool) == Some(true) { "your teammates' agents there work by its rules too" } else { "your own agents work by its rules there" };
+            println!("{}", paint.title(&format!("Your eval, kept for {}{about}{from}: {shared}.", kept_where(e))));
+            (text(e, "markdown"), text(e, "context"))
+        }
+        None if !local.0.trim().is_empty() => {
+            println!("{}", paint.title("Your eval on this machine (not kept on Cork):"));
+            local.clone()
+        }
+        None => {
+            match &evals {
+                Some(all) if !all.is_empty() => println!("Cork: none of your kept evals is for that place. You keep {}.",
+                    all.iter().map(kept_where).collect::<Vec<_>>().join("; ")),
+                _ => println!("Cork: no eval yet: {} writes one.", paint.command(&machine::cork_command(env, "eval --write"))),
+            }
+            return 1;
+        }
+    };
+    println!();
+    println!("{}", sheet.trim());
+    if !rules.trim().is_empty() {
+        println!();
+        println!("---");
+        println!();
+        println!("{}", rules.trim());
+    }
+    println!();
+    let flags = chosen.map(place_flags).unwrap_or_default();
+    if let Some(e) = chosen {
+        if !local.0.trim().is_empty() && (local.0.trim() != text(e, "markdown").trim() || local.1.trim() != text(e, "context").trim()) {
+            println!("This machine's copy differs from the one on Cork: {} keeps this machine's.", paint.command(&machine::cork_command(env, &format!("eval --save{flags}"))));
+        }
+    }
+    println!("To change it: {}.", paint.command(&machine::cork_command(env, &format!("eval --edit{flags}"))));
+    if let Some(all) = &evals {
+        let others: Vec<String> = all.iter().filter(|e| chosen.is_none_or(|c| text(c, "key") != text(e, "key"))).map(kept_where).collect();
+        if !others.is_empty() {
+            println!("You also keep an eval for {} (--server NAME or --repo REPO shows one).", others.join("; "));
+        }
+    }
+    0
+}
+
+/// `cork eval --edit`: the eval kept on Cork for a place, in this machine's
+/// two files, to change and keep again. In a terminal with $VISUAL or
+/// $EDITOR it opens them there and asks before keeping the edit; an agent
+/// is told the files and the command that keeps them.
+fn edit_sheet(env: &Env, place: &Place) -> i32 {
+    let paint = machine::Paint::new(env);
+    let (sheet_path, ways_path) = (sheet_md_path(env), ways_md_path(env));
+    let local = (std::fs::read_to_string(&sheet_path).unwrap_or_default(), std::fs::read_to_string(&ways_path).unwrap_or_default());
+    let evals = kept_evals(env).unwrap_or_default();
+    let mine = text(&machine::settings(env), "workspace");
+    let chosen = pick(&evals, place, &mine).cloned();
+    let (where_, flags) = match &chosen {
+        Some(e) => {
+            let (markdown, context) = (text(e, "markdown"), text(e, "context"));
+            // a different copy here is kept beside them, never lost
+            if (!local.0.trim().is_empty() && local.0.trim() != markdown.trim()) || (!local.1.trim().is_empty() && local.1.trim() != context.trim()) {
+                let _ = std::fs::write(sheet_path.with_extension("local.md"), &local.0);
+                let _ = std::fs::write(ways_path.with_extension("local.md"), &local.1);
+                println!("Cork: this machine's copy differed from the one on Cork; it is kept beside it as eval-sheet.local.md and eval-ways.local.md.");
+            }
+            let _ = std::fs::write(&sheet_path, format!("{}\n", markdown.trim()));
+            let _ = std::fs::write(&ways_path, format!("{}\n", context.trim()));
+            let scope = |k: &str| e.pointer(&format!("/scope/{k}")).and_then(Value::as_str).unwrap_or("").to_string();
+            crate::report::save_json(&sheet_meta_path(env), &json!({
+                "at": e.get("at").cloned().unwrap_or(Value::Null), "agent": text(e, "agent"),
+                "score": e.get("score").cloned().unwrap_or(Value::Null), "sessions": e.get("sessions").cloned().unwrap_or(Value::Null),
+                "repo": if scope("kind") == "repo" { scope("repo") } else { String::new() }, "desc": text(e, "description"),
+                "server": scope("workspace"),
+            }));
+            (kept_where(e), place_flags(e))
+        }
+        None if !local.0.trim().is_empty() => ("no server yet (it is only on this machine)".to_string(), String::new()),
+        None => {
+            println!("Cork: no eval to edit yet: {} writes one.", paint.command(&machine::cork_command(env, "eval --write")));
+            return 1;
+        }
+    };
+    let save = machine::cork_command(env, &format!("eval --save{flags}"));
+    use std::io::IsTerminal;
+    let editor = std::env::var("VISUAL").ok().or_else(|| std::env::var("EDITOR").ok()).filter(|e| !e.trim().is_empty());
+    if let (true, Some(editor)) = (std::io::stdin().is_terminal() && chosen.is_some(), editor) {
+        let opened = Command::new("sh").arg("-c").arg(format!("{editor} \"$@\"")).arg("sh").arg(&sheet_path).arg(&ways_path).status();
+        if !opened.map(|s| s.success()).unwrap_or(false) {
+            println!("Cork: {editor} did not open them. Edit {} and {}, then run {}.", sheet_path.display(), ways_path.display(), paint.command(&save));
+            return 1;
+        }
+        let edited = (std::fs::read_to_string(&sheet_path).unwrap_or_default(), std::fs::read_to_string(&ways_path).unwrap_or_default());
+        if let Some(e) = &chosen {
+            if edited.0.trim() == text(e, "markdown").trim() && edited.1.trim() == text(e, "context").trim() {
+                println!("Cork: nothing changed; the eval kept for {where_} is as it was.");
+                return 0;
+            }
+        }
+        use std::io::Write;
+        print!("Keep your edit on Cork for {where_}? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if answer.trim().eq_ignore_ascii_case("y") || answer.trim().eq_ignore_ascii_case("yes") {
+            return sheet_to_cork(env, None, &Place::default());
+        }
+        println!("Cork: kept on this machine only; {} keeps it on Cork.", paint.command(&save));
+        return 0;
+    }
+    println!("Cork: your eval for {where_} is in two files on this machine. Change them as asked: part one (how you work with agents) in");
+    println!("  {}", sheet_path.display());
+    println!("and part two (the rules: one numbered rule a line, each with its evidence in brackets) in");
+    println!("  {}", ways_path.display());
+    println!("Then {} replaces the copy on Cork.", paint.command(&save));
+    0
 }
 
 /// `cork eval upload on|off`.
@@ -1802,6 +1972,13 @@ pub fn run(args: &[String], env: &Env) -> i32 {
             return 1;
         }
     };
+    // the eval kept on Cork, whole, and a way to change it
+    if flag("--show") {
+        return show_sheet(env, &place);
+    }
+    if flag("--edit") {
+        return edit_sheet(env, &place);
+    }
     // with --write, --save and --share say where the new sheet goes
     // ("evaluate me and keep it in Cork" is one command)
     let keep = if flag("--share") { Some(Some(true)) } else if flag("--save") { Some(None) } else { None };
@@ -2342,6 +2519,23 @@ mod tests {
         assert!(kept.get("sent").is_none(), "no account: nothing sent");
         assert!(!kept.to_string().contains("refund"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `--show` and `--edit` find the eval a place names among the kept ones.
+    #[test]
+    fn a_place_names_one_kept_eval() {
+        let kept = |kind: &str, ws: &str, name: &str, repo: &str| json!({"key": format!("{kind}:{ws}:{repo}"),
+            "scope": {"kind": kind, "workspace": ws, "workspace_name": name, "repo": repo}});
+        let evals = vec![kept("server", "w1", "Cork", ""), kept("server", "w2", "Acme", ""), kept("repo", "w1", "Cork", "github.com/corkcli/cork")];
+        let at = |server: &str, repo: &str| Place { server: server.into(), repo: repo.into(), ..Default::default() };
+        let key = |e: Option<&Value>| e.map(|e| text(e, "key")).unwrap_or_default();
+        assert_eq!(key(pick(&evals, &at("", ""), "w1")), "server:w1:", "this machine's server");
+        assert_eq!(key(pick(&evals, &at("acme", ""), "w1")), "server:w2:", "a server by its name, any case");
+        assert_eq!(key(pick(&evals, &at("w2", ""), "w1")), "server:w2:", "or its id");
+        assert_eq!(key(pick(&evals, &at("", "https://github.com/corkcli/cork.git"), "w1")), "repo:w1:github.com/corkcli/cork");
+        assert!(pick(&evals, &at("", ""), "w9").is_none(), "several, none for this machine: say which");
+        assert_eq!(kept_where(&evals[2]), "github.com/corkcli/cork in the server Cork");
+        assert_eq!(place_flags(&evals[2]), " --repo github.com/corkcli/cork");
     }
 
     /// A writer that tried to look around answers with its tool calls
