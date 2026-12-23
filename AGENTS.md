@@ -38,7 +38,7 @@ cd core && cargo test --release
 cd protocol && cargo test --release
 python scripts/hook_smoke.py hooks/target/release/cork-hook
 python scripts/free_smoke.py free/target/release/cork
-python -m pytest tests
+python -m pytest hooks/tests/python
 cd python && pip install -e ".[test]" && python -m pytest
 cd vscode && npm ci && npm run compile
 cd app && npm ci && npm run typecheck && npm test && npm run build
@@ -47,7 +47,8 @@ cd protocol/clients/ts && npm install && npm test
 
 `cd hooks && cargo test --lib` runs only the hooks' unit tests, in seconds.
 
-The end-to-end tests in `hooks/tests/` need git. They build `../free` and
+The end-to-end tests in `hooks/tests/` need git (`hooks/tests/python/`
+drives the built hook against a recorded server instead). They build `../free` and
 the protocol's reference server in release mode, so the first run takes
 minutes. `shared_checkout.rs` also needs node and npm, and skips itself
 without them.

@@ -73,7 +73,7 @@ They combine: agents in separate worktrees still benefit from Cork telling them 
 | `cork message "..."` | Tell the other agents in this repository something |
 | `cork merge on\|off` | When two branches each add at the same spot (an entry at the top of a changelog, a function after the same one), git's merges on this machine keep both instead of stopping: `merge`, `rebase`, `pull`, `merge-tree` and Cork's landing. Lines both sides changed stay git's conflict ([merging](https://corkcli.com/docs/cli#merging)) |
 | `cork prs` | Your open pull requests: one that conflicts only because both sides added at the same spot gets its base merged in and pushed (a plain push), and one that needs you is said to your agent once |
-| `cork agents-md` | Add Cork's section to this repository's AGENTS.md, after what is already there |
+| `cork agents-md` | Add Cork's section to this repository's AGENTS.md (it tells an agent on a machine without Cork to offer `npx corkcli`); `--readme` adds a line for people too |
 | `cork room host` · `cork room join CODE` | Work with the people on this network through one machine, no cloud; people away join through Cork's relay ([rooms](https://corkcli.com/docs/rooms)) |
 | `cork comms auto\|lan\|relay\|cloud\|room` | How this machine reaches its room (the network, Cork's relay, or whichever answers), or report to the cloud for now |
 | `cork sync` | Send this machine's history (a room's, on its host) to your Cork workspace |
@@ -141,17 +141,21 @@ npx skills add corkcli/cork
 
 | Folder | What it is | License |
 |---|---|---|
-| `hooks/` | What runs in your agent sessions: briefings, the write gate, landing, messages, the MCP bridge, install | MIT |
+| `hooks/` | The client: what runs in your agent sessions (briefings, the write gate, landing, messages, the MCP bridge, install). It talks to an engine, on this machine or Cork's servers | MIT |
+| `free/` | The engine: the server that keeps the map, the briefings, lint, landing and memory. It also builds `cork`, the one program you install: the hooks and the engine linked together, the engine started as `cork local` | [FSL-1.1-MIT](free/LICENSE.md) |
 | `core/` | The code parser and graph the hooks and the engine share | MIT |
-| `free/` | The engine: the local server that keeps the map, the briefings, lint, landing and memory | [FSL-1.1-MIT](free/LICENSE.md) |
 | `protocol/` | The real-time protocol the hooks speak: spec, schema, engine, domains, a reference server and a TypeScript client | MIT |
-| `plugin/` | The Claude Code and Codex plugin | MIT |
-| `listings/` | The plugin as each plugin directory lists it, skills and MCP server with no hooks: `claude/` for Claude's, `chatgpt/` for ChatGPT's | MIT |
-| `skills/` | Cork's official agent skills | MIT |
+| `plugin/` | The Claude Code and Codex plugin. `.claude-plugin/` and `.codex-plugin/` inside it are each tool's manifest for the same plugin | MIT |
+| `.claude-plugin/`, `.agents/plugins/` | The marketplace catalogs Claude Code and Codex read at this repository's root (`/plugin marketplace add corkcli/cork`); both point at `plugin/` | MIT |
+| `listings/` | Generated from `plugin/` by `scripts/listing_plugin.py`, for the plugin directories, with skills and the MCP server and no hooks: `claude/` for Claude's, `chatgpt/` for ChatGPT's | MIT |
+| `skills/` | Cork's official agent skills, for any agent that reads skills (`npx skills add corkcli/cork`). `plugin/skills/` holds the plugin's own commands, and `listings/*/skills/` the copies each directory lists | MIT |
 | `npm/` | `npx corkcli`: installs `cork` on a machine and sets it up for your agent tools | MIT |
-| `python/` | `cork-sdk`, Cork's Python SDK | MIT |
+| `python/` | `cork-sdk`, Cork's Python SDK for its REST API (`collide_sdk` keeps old imports working) | MIT |
 | `vscode/` | Cork's VS Code extension | MIT |
 | `app/` | Cork, the desktop app | [FSL-1.1-MIT](app/LICENSE.md) |
+| `scripts/` | The smoke and end-to-end runs through the built programs, and the generators for `listings/` and the protocol export | MIT |
+
+Each part keeps its own tests: `hooks/tests/` (end to end in Rust, and `python/` driving the built hook against a recorded server), and `free/`, `core/`, `protocol/`, `python/`, `app/` and `vscode/` each with theirs. `server.json` is Cork's entry in the MCP registry.
 
 The engine's and the app's license lets you use, change and share them for anything except offering a competing product or service; each version becomes MIT two years after its release.
 

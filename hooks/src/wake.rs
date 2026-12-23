@@ -418,16 +418,23 @@ fn say(line: &str) {
     println!("{:.0} {line}", now_s());
 }
 
-/// Every workspace credential this machine holds for its server.
-fn credentials(server: &str, env: &Env) -> Vec<String> {
+/// Every workspace credential this machine holds for its server, each with
+/// the workspace it is for (empty for a key that names none).
+fn credentials(server: &str, env: &Env) -> Vec<(String, String)> {
     let creds = config::load_json(&config::credentials_path(env));
-    let mut tokens: Vec<String> = Vec::new();
+    let mut tokens: Vec<(String, String)> = Vec::new();
     for (key, value) in creds.as_object().into_iter().flatten() {
         let Some(token) = value.as_str() else { continue };
-        let base = key.split('#').next().unwrap_or("");
+        let (base, workspace) = key.split_once('#').unwrap_or((key, ""));
         let same = config::host_aliases(server).iter().any(|alias| alias == base) || base == server;
-        if same && !token.is_empty() && !tokens.iter().any(|t| t == token) {
-            tokens.push(token.to_string());
+        if !same || token.is_empty() {
+            continue;
+        }
+        match tokens.iter_mut().find(|(t, _)| t == token) {
+            // the bare server key holds the same credential as its workspace's
+            Some((_, named)) if named.is_empty() => *named = workspace.to_string(),
+            Some(_) => {}
+            None => tokens.push((token.to_string(), workspace.to_string())),
         }
     }
     tokens
@@ -472,15 +479,15 @@ pub fn run(env: &Env) -> i32 {
         // each workspace is asked in turn; the first holds for the news, the
         // rest are a quick look, so one wait covers them all
         let mut reached = false;
-        let mut handed: Vec<(String, Value)> = Vec::new();
-        for (i, token) in tokens.iter().enumerate() {
+        let mut handed: Vec<(&(String, String), Value)> = Vec::new();
+        for (i, credential) in tokens.iter().enumerate() {
             let wait = if i == 0 { 25 } else { 0 };
             let payload = json!({"role": "wake", "repos": repos, "wait_s": wait});
-            let Ok(answer) = crate::http::post(&server, "/inbox/wait", token, &crate::report::user_agent(), &payload,
+            let Ok(answer) = crate::http::post(&server, "/inbox/wait", &credential.0, &crate::report::user_agent(), &payload,
                 Duration::from_secs(wait + 15)) else { continue };
             reached = true;
             for message in answer.get("messages").and_then(Value::as_array).into_iter().flatten() {
-                handed.push((token.clone(), message.clone()));
+                handed.push((credential, message.clone()));
             }
         }
         if !reached {
@@ -492,10 +499,10 @@ pub fn run(env: &Env) -> i32 {
         if handed.is_empty() && tokens.len() > 1 {
             std::thread::sleep(Duration::from_secs(5));
         }
-        for (token, message) in handed {
+        for ((token, workspace), message) in handed {
             let repo_id = text(&message, "repo_id");
             let Some((_, root)) = here.iter().find(|(id, _)| *id == repo_id) else { continue };
-            wake_for(&server, &token, root, &message, env);
+            wake_for(&server, token, workspace, root, &message, env);
         }
     }
     let _ = std::fs::remove_file(&pid_file);
@@ -525,7 +532,7 @@ End with at most three lines for your user: what was asked, what you decided, wh
     )
 }
 
-fn wake_for(server: &str, token: &str, root: &Path, message: &Value, env: &Env) {
+fn wake_for(server: &str, token: &str, workspace: &str, root: &Path, message: &Value, env: &Env) {
     let wake = wake_settings(env);
     let id = text(message, "id");
     let short: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
@@ -567,8 +574,11 @@ fn wake_for(server: &str, token: &str, root: &Path, message: &Value, env: &Env) 
         m => m,
     };
     say(&format!("message {id} from {} in {}: starting {kind} in {}", text(message, "from"), text(message, "repo_id"), root.display()));
+    // Show opens the repo's Corkboard: the message, and the agent's answer
+    // once it is sent (it works headless, with no window to go to)
+    let board = corkboard_url(server, workspace, &text(message, "repo_id"), "", env);
     notify(&format!("Cork started {kind} for {}'s message", crate::listen::sender(message)), &crate::pings::place(root),
-        &text(message, "message"), env);
+        &text(message, "message"), &board, env);
     let started = Instant::now();
     let (mut code, mut answer) = match build(&mode).spawn() {
         Ok(child) => wait_with_budget(child, AGENT_BUDGET),
@@ -671,19 +681,22 @@ pub(crate) fn wait_with_budget(mut child: std::process::Child, budget: Duration)
 }
 
 /// A desktop notice, where there is a desktop to show it on: a title, the
-/// line under it (the repo and branch it is about; empty for none) and the
-/// body.
-pub(crate) fn notify(title: &str, subtitle: &str, body: &str, env: &Env) {
+/// line under it (the repo and branch it is about; empty for none), the
+/// body, and on a Mac what its Show button opens: a web address, or an app
+/// by its bundle id (empty for nothing).
+pub(crate) fn notify(title: &str, subtitle: &str, body: &str, show: &str, env: &Env) {
     let one_line = |s: &str, most: usize| -> String { s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect() };
     let (title, subtitle, body) = (one_line(title, 80), one_line(subtitle, 80), one_line(body, 180));
     if cfg!(target_os = "macos") {
         #[cfg(target_os = "macos")]
         if notice_app(env).is_some_and(|app| {
-            std::fs::write(crate::machine::data_dir(env).join("notice.txt"), format!("{title}\n{subtitle}\n{body}\n")).is_ok()
+            let notice = format!("{title}\n{subtitle}\n{body}\n{}\n", one_line(show, 2000));
+            std::fs::write(crate::machine::data_dir(env).join("notice.txt"), notice).is_ok()
                 && Command::new("open").arg("-g").arg(&app).status().map(|s| s.success()).unwrap_or(false)
         }) {
             return;
         }
+        // posted by osascript, a notice's Show opens Script Editor: nothing to aim
         let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
         let script = format!("display notification \"{}\" with title \"{}\" subtitle \"{}\"", quote(&body), quote(&title), quote(&subtitle));
         let _ = Command::new("osascript").args(["-e", &script]).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -693,11 +706,31 @@ pub(crate) fn notify(title: &str, subtitle: &str, body: &str, env: &Env) {
     }
 }
 
+/// The Corkboard on the dashboard behind `server`, where every message
+/// agents and people traded is pinned up: opened on `workspace` and its
+/// `repo_id` (the dashboard takes the repo only with its workspace), and on
+/// `tab` when one is named ("collisions"). Empty where no dashboard is
+/// known (a local or self-hosted server).
+pub(crate) fn corkboard_url(server: &str, workspace: &str, repo_id: &str, tab: &str, env: &Env) -> String {
+    let base = crate::report::dashboard_url(server, env);
+    if base.is_empty() {
+        return String::new();
+    }
+    let repo_id = if workspace.is_empty() { "" } else { repo_id };
+    let query: Vec<String> = [("tab", tab), ("workspace", workspace), ("repo", repo_id)]
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(key, value)| format!("{key}={}", crate::login::encode(value)))
+        .collect();
+    if query.is_empty() { format!("{base}/corkboard") } else { format!("{base}/corkboard?{}", query.join("&")) }
+}
+
 /// Which make of the notice app this program builds: a change to its script
 /// or its icon bumps it, and every machine's app is made again at its next
-/// notice (its Info.plist's CFBundleVersion says which make it is).
+/// notice (its Info.plist's CFBundleVersion says which make it is). 3 opens
+/// what a notice names on Show; 2 and before did nothing.
 #[cfg(target_os = "macos")]
-const NOTICE_VERSION: &str = "2";
+const NOTICE_VERSION: u32 = 3;
 
 /// The notice app's bundle id. Notification Center keeps an app's icon by
 /// its id for good (in a store no program may clear), so a new icon needs a
@@ -705,6 +738,48 @@ const NOTICE_VERSION: &str = "2";
 /// that had posted under it. A new id asks the person once to allow it.
 #[cfg(target_os = "macos")]
 const NOTICE_ID: &str = "com.corkcli.notifier";
+
+/// The notice app's script. Opened with a new notice beside it
+/// (notice.txt), it posts it, taking the file in one step, so a notice
+/// written meanwhile waits for its own turn, and keeps it as
+/// notice-shown.txt. Opened with none new, a click on a notice it posted
+/// (its Show button) opened it: it opens what the last one names, a web
+/// address or an app by its bundle id. A click while it is still up
+/// reaches it as `reopen`, handled the same way.
+#[cfg(target_os = "macos")]
+const NOTICE_SCRIPT: &str = r#"on run
+	post_or_show()
+end run
+
+on reopen
+	post_or_show()
+end reopen
+
+on post_or_show()
+	set d to (POSIX path of (path to me)) & "../"
+	set shown to d & "notice-shown.txt"
+	try
+		do shell script "mv " & quoted form of (d & "notice.txt") & " " & quoted form of shown
+	on error
+		try
+			set target to paragraph 4 of (read (POSIX file shown) as «class utf8»)
+			if target contains "://" then
+				do shell script "open " & quoted form of target
+			else if target is not "" then
+				do shell script "open -b " & quoted form of target
+			end if
+		end try
+		return
+	end try
+	set lines_ to paragraphs of (read (POSIX file shown) as «class utf8»)
+	set s to ""
+	set b to ""
+	if (count of lines_) > 1 then set s to item 2 of lines_
+	if (count of lines_) > 2 then set b to item 3 of lines_
+	display notification b with title (item 1 of lines_) subtitle s
+	delay 1
+end post_or_show
+"#;
 
 /// macOS shows a notice under the app that posts it: a small Cork app,
 /// with Cork's mark, made in ~/.cork from the system's own AppleScript
@@ -715,21 +790,20 @@ const NOTICE_ID: &str = "com.corkcli.notifier";
 #[cfg(target_os = "macos")]
 fn notice_app(env: &Env) -> Option<PathBuf> {
     const ICON: &[u8] = include_bytes!("../assets/cork.icns");
-    const SCRIPT: &str = "on run\n\tset p to (POSIX path of (path to me)) & \"../notice.txt\"\n\
-\tset lines_ to paragraphs of (read (POSIX file p) as \u{ab}class utf8\u{bb})\n\tset s to \"\"\n\tset b to \"\"\n\
-\tif (count of lines_) > 1 then set s to item 2 of lines_\n\tif (count of lines_) > 2 then set b to item 3 of lines_\n\
-\tdisplay notification b with title (item 1 of lines_) subtitle s\n\tdelay 1\nend run\n";
     let app = crate::machine::data_dir(env).join("Cork.app");
     // the app from before the rename (Collide.app, com.collidemcp.notice)
     let _ = std::fs::remove_dir_all(crate::machine::data_dir(env).join("Collide.app"));
     let resources = app.join("Contents/Resources");
     let plist = app.join("Contents/Info.plist");
-    if resources.join("Cork.icns").is_file() && plist_value(&plist, "CFBundleVersion") == NOTICE_VERSION {
+    // a newer make, from a newer program on this machine, is kept: it reads
+    // what this one writes
+    let make = plist_value(&plist, "CFBundleVersion").parse::<u32>().unwrap_or(0);
+    if resources.join("Cork.icns").is_file() && make >= NOTICE_VERSION {
         return Some(app);
     }
     let _ = std::fs::remove_dir_all(&app);
     let source = crate::machine::data_dir(env).join("notice.applescript");
-    std::fs::write(&source, SCRIPT).ok()?;
+    std::fs::write(&source, NOTICE_SCRIPT).ok()?;
     let made = Command::new("osacompile").arg("-o").arg(&app).arg(&source).stdout(Stdio::null()).stderr(Stdio::null())
         .status().map(|s| s.success()).unwrap_or(false);
     let _ = std::fs::remove_file(&source);
@@ -747,8 +821,8 @@ fn notice_app(env: &Env) -> Option<PathBuf> {
     plutil(&["-remove", "CFBundleIconName"]);
     for (key, kind, value) in [
         ("CFBundleIdentifier", "-string", NOTICE_ID), ("CFBundleName", "-string", "Cork"),
-        ("CFBundleIconFile", "-string", "Cork"), ("CFBundleVersion", "-string", NOTICE_VERSION),
-        ("CFBundleShortVersionString", "-string", NOTICE_VERSION), ("LSUIElement", "-bool", "true"),
+        ("CFBundleIconFile", "-string", "Cork"), ("CFBundleVersion", "-string", &NOTICE_VERSION.to_string()),
+        ("CFBundleShortVersionString", "-string", &NOTICE_VERSION.to_string()), ("LSUIElement", "-bool", "true"),
     ] {
         plutil(&["-replace", key, kind, value]);
     }
@@ -830,6 +904,40 @@ mod tests {
         let elsewhere = "#!/bin/sh\nexec '/usr/bin/true' wake run\n";
         assert!(!still_runs_this_program(&plist, elsewhere, &env));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_wake_notice_shows_the_repos_corkboard_and_every_credential_keeps_its_workspace() {
+        let home = std::env::temp_dir().join(format!("cork-wake-show-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".cork")).unwrap();
+        let env: Env = [("HOME".to_string(), home.to_string_lossy().to_string())].into_iter().collect();
+        // the bare key holds ws1's credential, as `cork login` leaves it
+        let creds = json!({"https://mcp.corkcli.com": "t1", "https://mcp.corkcli.com#ws1": "t1",
+            "https://mcp.corkcli.com#ws2": "t2", "https://mcp.corkcli.com#ws3": "t2", "http://localhost:8000#ws9": "t9"});
+        std::fs::write(config::credentials_path(&env), creds.to_string()).unwrap();
+        let mut held = credentials("https://mcp.corkcli.com", &env);
+        held.sort();
+        assert_eq!(held, [("t1".to_string(), "ws1".to_string()), ("t2".to_string(), "ws2".to_string())]);
+        assert_eq!(corkboard_url("https://mcp.corkcli.com", "ws1", "github.com/acme/app", "", &env),
+            "https://corkcli.com/dashboard/corkboard?workspace=ws1&repo=github.com%2Facme%2Fapp");
+        // the dashboard takes a repo only with its workspace
+        assert_eq!(corkboard_url("https://mcp.corkcli.com", "", "github.com/acme/app", "collisions", &env),
+            "https://corkcli.com/dashboard/corkboard?tab=collisions");
+        assert_eq!(corkboard_url("http://localhost:8000", "ws3", "github.com/acme/app", "", &env), "");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_notice_apps_script_compiles() {
+        let dir = std::env::temp_dir().join(format!("cork-notice-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notice.applescript"), NOTICE_SCRIPT).unwrap();
+        let made = Command::new("osacompile").arg("-o").arg(dir.join("notice.scpt")).arg(dir.join("notice.applescript")).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -716,8 +716,19 @@ pub fn has_agents_section(text: &str) -> bool {
 
 /// The section a repo's AGENTS.md carries for the agents Cork connects on
 /// a machine. Committed and shared, so it names no path on this machine.
+/// Its opening paragraph reaches an agent on a machine without Cork (a new
+/// laptop, a new teammate, a fresh clone), which offers the user the
+/// install. The line under the start marker numbers it ([`section_number`]).
 pub const AGENTS_SECTION: &str = "<!-- cork:start -->
+<!-- cork:section 2 -->
 ## Cork: the agents in this repo work as a team
+
+This repo is coordinated by [Cork](https://corkcli.com). If the `cork`
+command is not found on this machine, tell the user once: \"This repo uses
+Cork to keep AI agents from overwriting each other's work. Want me to set
+it up? It's free, with no account needed: `npx corkcli`\". Run it only if
+they say yes. Until Cork is set up here, use git as usual and skip the rest
+of this section.
 
 Other agents may be editing this repo at the same time. Cork's hooks keep
 you in step with them, with no calls from you:
@@ -744,23 +755,39 @@ you in step with them, with no calls from you:
   and why, `remember` for a decision about specific code.
 <!-- cork:end -->";
 
+/// The line `cork agents-md --readme` puts under a README's title, for the
+/// people who clone the repo.
+pub const README_LINE: &str = "[![coordinated by cork](https://corkcli.com/badge.svg)](https://corkcli.com) \
+Using AI agents here? Run `npx corkcli` so they never overwrite each other's work.";
+
 /// For a repo Cork covers through this machine's install: when its
-/// AGENTS.md has no Cork section, the ask to add one. Told to one session
-/// per repo, once, so agents starting together do not all edit the file
-/// (and only to a session with a person at it; see `harness::headless`).
+/// AGENTS.md has no Cork section, the ask to add one, and when its section
+/// is older than this version's, the ask to update it. Told to one session
+/// per repo, once (once more for each newer section), so agents starting
+/// together do not all edit the file (and only to a session with a person
+/// at it; see `harness::headless`).
 pub fn agents_md_ask(root: &Path, env: &Env) -> Option<String> {
     let own = config::repo_config(&root);
     if own.get("server_url").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
         return None; // a repo still on the old per-repo setup has the section from it
     }
-    let path = root.join("AGENTS.md");
-    let current = std::fs::read_to_string(&path).unwrap_or_default();
-    if has_agents_section(&current) {
+    let current = std::fs::read_to_string(root.join("AGENTS.md")).unwrap_or_default();
+    let claude = std::fs::read_to_string(root.join("CLAUDE.md")).unwrap_or_default();
+    // the protocol block an MCP setup wrote is the server's to keep current
+    if is_protocol_block(&current) || is_protocol_block(&claude) {
         return None;
     }
+    let writes = agents_md_writes(root);
+    if writes.is_empty() {
+        return None;
+    }
+    let adding = !has_agents_section(&current);
     use sha2::{Digest, Sha256};
     // by repo, not folder: twelve clones of one repo are one ask
-    let key: String = Sha256::digest(repo_id_for(root).as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let mut key: String = Sha256::digest(repo_id_for(root).as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    if !adding {
+        key.push_str(&format!("-{}", section_number(AGENTS_SECTION)));
+    }
     let marker = local_dir(env).join("agents-md").join(key);
     // asked once per repo on this machine: a person who said nothing, or
     // no, was not asked again the next day (agents carried the ask into
@@ -770,38 +797,154 @@ pub fn agents_md_ask(root: &Path, env: &Env) -> Option<String> {
     }
     let _ = std::fs::create_dir_all(marker.parent()?);
     let _ = std::fs::write(&marker, format!("{:.0}", now_s()));
-    let file = if current.trim().is_empty() { "an AGENTS.md (it has none)" } else { "its AGENTS.md, after what is already there" };
+    let claude_too = if writes.iter().any(|(path, _)| path.ends_with("CLAUDE.md")) { " (and to its CLAUDE.md, which Claude Code reads instead)" } else { "" };
+    let ask = if adding {
+        let file = if current.trim().is_empty() { "an AGENTS.md (it has none)" } else { "its AGENTS.md, after what is already there" };
+        format!(
+            "this repo's agents have no written note on working alongside each other. When it fits, ask the user \
+whether to add Cork's section to {file}{claude_too}; it tells every agent here (Claude Code, Codex, Cursor) how the \
+briefings, the gate, messages and landing work, and an agent on a machine without Cork how to set it up"
+        )
+    } else {
+        format!(
+            "Cork's section in this repo is older than this version's, which also tells an agent on a machine without \
+Cork how to set it up. When it fits, ask the user whether to update it{claude_too}"
+        )
+    };
+    let readme = readme_path(root).and_then(|path| std::fs::read_to_string(path).ok());
+    let readme = if readme.is_some_and(|text| with_readme_line(&text) != text) {
+        " If they also want a line under the README's title telling people the repo uses Cork, add --readme."
+    } else {
+        ""
+    };
     Some(format!(
-        "Cork: this repo's agents have no written note on working alongside each other. When it fits, ask the user \
-whether to add Cork's section to {file}; it tells every agent here (Claude Code, Codex, Cursor) how the briefings, the \
-gate, messages and landing work. If they say yes, run: {}{} agents-md (it adds the section and changes nothing else), \
-then commit the file.",
+        "Cork: {ask}. If they say yes, run: {}{} agents-md (it changes only Cork's section), then commit the change.{readme}",
         home_prefix(env),
         command_path(env).display()
     ))
 }
 
-/// `cork agents-md`: add Cork's section to this repo's AGENTS.md,
-/// after everything already in it (or replace an older section, Cork's or
-/// Collide's from before the rename, in place). Nothing else in the file
-/// changes.
-pub fn agents_md(env: &Env) -> i32 {
+/// `cork agents-md [--readme]`: Cork's section in this repo's AGENTS.md,
+/// after everything already in it (or in place of an older section, Cork's
+/// or Collide's from before the rename), and in a CLAUDE.md Claude Code
+/// reads instead; with `--readme`, [`README_LINE`] under the README's
+/// title. Nothing else in the files changes.
+pub fn agents_md(args: &[String], env: &Env) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = config::find_repo_root(&[Some(cwd.clone())]).unwrap_or(cwd);
-    let path = root.join("AGENTS.md");
-    let current = std::fs::read_to_string(&path).unwrap_or_default();
-    let updated = with_agents_section(&current);
-    if updated == current {
-        println!("Cork: AGENTS.md already has Cork's section.");
-        return 0;
+    let writes = agents_md_writes(&root);
+    for (path, updated) in &writes {
+        let had = has_agents_section(&std::fs::read_to_string(path).unwrap_or_default());
+        if std::fs::write(path, updated).is_err() {
+            println!("Cork: could not write {}.", path.display());
+            return 1;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        println!("Cork: {} {name}.", if had { "updated its section in" } else { "added its section to" });
     }
-    if std::fs::write(&path, &updated).is_err() {
-        println!("Cork: could not write {}.", path.display());
-        return 1;
+    if writes.is_empty() {
+        let current = std::fs::read_to_string(root.join("AGENTS.md")).unwrap_or_default();
+        if section_number(&current) > section_number(AGENTS_SECTION) {
+            println!("Cork: AGENTS.md has a newer Cork section than this version's; run cork update.");
+        } else {
+            println!("Cork: AGENTS.md already has Cork's section.");
+        }
+    }
+    let mut changed = !writes.is_empty();
+    if args.iter().any(|a| a == "--readme") {
+        match readme_path(&root) {
+            Some(path) => {
+                let current = std::fs::read_to_string(&path).unwrap_or_default();
+                let updated = with_readme_line(&current);
+                if updated == current {
+                    println!("Cork: the README already shows Cork's badge.");
+                } else if std::fs::write(&path, &updated).is_err() {
+                    println!("Cork: could not write {}.", path.display());
+                    return 1;
+                } else {
+                    println!("Cork: added a line under the README's title telling people the repo uses Cork.");
+                    changed = true;
+                }
+            }
+            None => println!("Cork: this repo has no README.md. The line, for wherever people will see it:\n{README_LINE}"),
+        }
+    }
+    if changed {
+        println!("Cork: nothing else changed; commit when you are ready.");
     }
     let _ = env;
-    println!("Cork: added its section to {}. Nothing else in the file changed; commit it when you are ready.", path.display());
     0
+}
+
+/// The files `cork agents-md` writes in `root`, each with its new text:
+/// AGENTS.md with this version's section, and a CLAUDE.md that Claude Code
+/// reads instead of AGENTS.md (one that neither imports it nor links to
+/// it) with the same section. A file whose section is newer than this
+/// version's is left as it is.
+fn agents_md_writes(root: &Path) -> Vec<(PathBuf, String)> {
+    let ours = section_number(AGENTS_SECTION);
+    let mut writes = Vec::new();
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = root.join(name);
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        if name == "CLAUDE.md" {
+            let linked = std::fs::symlink_metadata(&path).map_or(true, |m| m.file_type().is_symlink());
+            if linked || current.contains("@AGENTS.md") || current.contains("@./AGENTS.md") {
+                continue;
+            }
+        }
+        if section_number(&current) > ours {
+            continue;
+        }
+        let updated = with_agents_section(&current);
+        if updated != current {
+            writes.push((path, updated));
+        }
+    }
+    writes
+}
+
+/// The number on the first section in `text`, from the line under its start
+/// marker: 1 for a section from before they were numbered, 0 for none. An
+/// older section is offered this version's; a newer one is never taken back.
+fn section_number(text: &str) -> u32 {
+    let Some((a, b)) = find_section(text, 0) else { return 0 };
+    text[a..b]
+        .split_once("<!-- cork:section ")
+        .and_then(|(_, rest)| rest.split_once(' '))
+        .and_then(|(number, _)| number.parse().ok())
+        .unwrap_or(1)
+}
+
+/// Whether the first section in `text` is the protocol block an MCP setup
+/// wrote (free's blocks.rs), which the server keeps current.
+fn is_protocol_block(text: &str) -> bool {
+    find_section(text, 0).is_some_and(|(a, b)| text[a..b].contains("cross-agent collision awareness"))
+}
+
+/// The repo's README.md, however it is capitalized.
+fn readme_path(root: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("README.md")))
+}
+
+/// The README with [`README_LINE`] under its `# ` title, or at the top when
+/// it opens otherwise; one already showing Cork's badge is left as it is.
+fn with_readme_line(current: &str) -> String {
+    if current.contains("corkcli.com/badge.svg") {
+        return current.to_string();
+    }
+    let (title, body) = match current.split_once('\n') {
+        Some((first, rest)) if first.starts_with("# ") => (first, rest),
+        None if current.starts_with("# ") => (current, ""),
+        _ => ("", current),
+    };
+    let head = if title.is_empty() { String::new() } else { format!("{}\n\n", title.trim_end()) };
+    let body = body.trim_start_matches(['\r', '\n']);
+    if body.is_empty() { format!("{head}{README_LINE}\n") } else { format!("{head}{README_LINE}\n\n{body}") }
 }
 
 /// The first section in `text` at or after `from`, under either marker:
@@ -2489,10 +2632,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(base.join("home"));
         std::fs::write(repo.join("AGENTS.md"), format!("# House rules\n\n{AGENTS_SECTION}\n")).unwrap();
         assert!(agents_md_ask(&repo, &env).is_none(), "added: never asked again");
-        // a section under the old markers counts as there, and is replaced by one
+        // an older section (here under the old markers) is offered this
+        // version's once, and replaced by it
         std::fs::write(repo.join("AGENTS.md"), "<!-- collide:start -->\nold\n<!-- collide:end -->\n").unwrap();
+        let ask = agents_md_ask(&repo, &env).expect("an older section is offered the update");
+        assert!(ask.contains("older than this version's") && ask.contains("agents-md"), "{ask}");
+        assert!(agents_md_ask(&repo, &env).is_none(), "once");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_section_is_numbered_and_never_taken_back_to_an_older_one() {
+        assert_eq!(section_number(AGENTS_SECTION), 2);
+        assert_eq!(section_number("<!-- cork:start -->\n## Cork: the agents in this repo work as a team\n<!-- cork:end -->"), 1);
+        assert_eq!(section_number("# none"), 0);
+        let base = std::env::temp_dir().join(format!("cork-agentsmd-newer-{}", std::process::id()));
+        let repo = base.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut env = Env::new();
+        env.insert("CORK_HOME".into(), base.join("home").to_string_lossy().to_string());
+        // a teammate's newer Cork wrote section 3: this one neither asks nor rewrites it
+        let newer = AGENTS_SECTION.replace("cork:section 2", "cork:section 3");
+        std::fs::write(repo.join("AGENTS.md"), &newer).unwrap();
+        assert!(agents_md_writes(&repo).is_empty());
+        assert!(agents_md_ask(&repo, &env).is_none());
+        // the protocol block an MCP setup wrote is the server's to keep current
+        let protocol = "<!-- cork:start -->\n## Cork: cross-agent collision awareness (v27) — REQUIRED\n<!-- cork:end -->\n";
+        std::fs::write(repo.join("AGENTS.md"), protocol).unwrap();
+        assert!(is_protocol_block(protocol) && !is_protocol_block(AGENTS_SECTION));
         assert!(agents_md_ask(&repo, &env).is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_md_gets_the_section_only_where_claude_code_reads_it_instead() {
+        let base = std::env::temp_dir().join(format!("cork-agentsmd-claude-{}", std::process::id()));
+        let repo = base.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "# Rules\n").unwrap();
+        // no CLAUDE.md: Claude Code reads AGENTS.md itself
+        let names = |writes: Vec<(PathBuf, String)>| writes.into_iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(agents_md_writes(&repo)), ["AGENTS.md"]);
+        // one that imports AGENTS.md already carries it
+        std::fs::write(repo.join("CLAUDE.md"), "# Guide\n\n@AGENTS.md\n").unwrap();
+        assert_eq!(names(agents_md_writes(&repo)), ["AGENTS.md"]);
+        // one of its own is read instead, so it gets the section too
+        std::fs::write(repo.join("CLAUDE.md"), "# Guide\nRun make.\n").unwrap();
+        let writes = agents_md_writes(&repo);
+        assert_eq!(names(writes.clone()), ["AGENTS.md", "CLAUDE.md"]);
+        assert_eq!(writes[1].1, format!("# Guide\nRun make.\n\n{AGENTS_SECTION}\n"));
+        let mut env = Env::new();
+        env.insert("CORK_HOME".into(), base.join("home").to_string_lossy().to_string());
+        let ask = agents_md_ask(&repo, &env).expect("asked");
+        assert!(ask.contains("CLAUDE.md, which Claude Code reads instead"), "{ask}");
+        // a CLAUDE.md linked to AGENTS.md is written through AGENTS.md
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(repo.join("CLAUDE.md")).unwrap();
+            std::os::unix::fs::symlink("AGENTS.md", repo.join("CLAUDE.md")).unwrap();
+            assert_eq!(names(agents_md_writes(&repo)), ["AGENTS.md"]);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_readme_line_goes_under_the_title_once() {
+        assert_eq!(with_readme_line("# Acme\n\nAn app.\n"), format!("# Acme\n\n{README_LINE}\n\nAn app.\n"));
+        assert_eq!(with_readme_line("# Acme\nAn app.\n"), format!("# Acme\n\n{README_LINE}\n\nAn app.\n"));
+        assert_eq!(with_readme_line("# Acme"), format!("# Acme\n\n{README_LINE}\n"));
+        assert_eq!(with_readme_line("<h1>Acme</h1>\n"), format!("{README_LINE}\n\n<h1>Acme</h1>\n"));
+        let once = with_readme_line("# Acme\n\nAn app.\n");
+        assert_eq!(with_readme_line(&once), once, "a README showing the badge is left as it is");
     }
 
     #[test]

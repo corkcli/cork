@@ -63,7 +63,7 @@ Measured on this machine, same input, same work:
 
 ## Tested end to end
 
-`tests/test_rust_hooks.py` and `tests/test_hook_responses.py` drive this
+`tests/python/test_rust_hooks.py` and `tests/python/test_hook_responses.py` drive this
 binary against a fake server and assert the exit code, stdout, stderr and the
 exact request body it sent: allow and block, fail-open when the server is
 down, repo-root discovery from a subdirectory, shell-write detection,
