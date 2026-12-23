@@ -19,11 +19,11 @@ It runs the user's own agent on their own plan, with no tools and no hooks, and 
 
 ## Keep it in Cork
 
-- When the user asked to keep, store or save it in Cork, run `~/.cork/bin/cork eval --write --save` instead: it writes the eval and keeps it for the Cork server this machine signs in to, where only they see it.
+- When the user asked to keep, store or save it in Cork, run `~/.cork/bin/cork eval --write --save` instead: it writes the eval and keeps it for the Cork server this machine signs in to, where everyone in the server can read it (a repo eval: those with access to the repo).
 - Where and what about: add `--server NAME` for another server; `--repo .` (or `--repo REPO`) when they mean one repo, which makes it an eval of what works best there; `--desc "…"` with what they want it to be about, in their words ("how I do API work").
-- Saved, its rules go to their own agents' sessions in that server or repo; shared, to everyone's there, and those agents coach each person to ask the way the rules say.
+- Saved, its rules go to their own agents' sessions in that server or repo; shared, to their teammates' agents there too, and those agents coach each person to ask the way the rules say.
 - After a plain `--write`, offer that once. On a yes, run `~/.cork/bin/cork eval --save` to keep the sheet just written.
-- `~/.cork/bin/cork eval --share` (with the same `--server` / `--repo`) shows it to everyone in that server and has their agents work by it; `--unshare` takes that back. Share only when they ask.
+- `~/.cork/bin/cork eval --share` (with the same `--server` / `--repo`) has their teammates' agents there work by its rules; `--unshare` takes that back. Share only when they ask.
 - Without a Cork account the sheet stays on the machine; `~/.cork/bin/cork login` adds one.
 
 For the numbers alone (the score, its weeks, their agents' record in each repo), run `~/.cork/bin/cork eval` and summarize it in a few lines.

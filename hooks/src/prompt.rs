@@ -944,8 +944,8 @@ leave alone), and how to check it; say what else the change would touch, and off
         } else {
             format!(
                 "If they asked to keep or store it in Cork, run `{}` instead: it writes the eval and keeps it for the server this \
-machine signs in to, where only they see it. Otherwise offer that once it is shown (`{}` keeps the one just written), and \
-`{}` when they want everyone there to see it and work by its rules. Add `--server NAME` for another server; `--repo .` (or \
+machine signs in to, where everyone in the server can read it. Otherwise offer that once it is shown (`{}` keeps the one just \
+written), and `{}` when they want their teammates' agents there to work by its rules too. Add `--server NAME` for another server; `--repo .` (or \
 `--repo REPO`) when they mean one repo, which makes it an eval of what works best there; and `--desc \"…\"` with what they \
 want it to be about, in their words (\"how I do API work\"), which the eval is weighed toward.",
                 cork("eval --write --save"), cork("eval --save"), cork("eval --share")

@@ -460,19 +460,31 @@ data, a push), say what it would affect and let them confirm. The evidence in br
     )
 }
 
-/// The evals a server's members shared for it (the server, or a repo in
-/// it), newest first.
-pub fn shared_sheets(store: &Store, workspace: &str) -> Vec<Value> {
+/// Every eval saved for a server that `viewer` may read, newest first: its
+/// members' server evals, and their repo evals in the repos the viewer has
+/// access to (the access the rest of Cork applies: an owner every repo, a
+/// member their repos), viewers too. Each says whose it is and whether it is
+/// the viewer's own. Saved is readable by the server; `shared` says whether
+/// teammates' agents also work by its rules.
+pub fn visible_evals(store: &Store, workspace: &str, viewer: &str) -> Vec<Value> {
+    let Some(me) = crate::auth::member(store, workspace, viewer) else { return Vec::new() };
     let mut out: Vec<Value> = Vec::new();
     for m in crate::workspaces::members(store, workspace) {
         let uid = crate::text(&m, "uid");
         let email = crate::text(&m, "email");
         let label = if email.is_empty() { uid.clone() } else { email };
         for (key, e) in evals_of(&record(store, &uid)) {
-            let shared = e.get("shared").and_then(Value::as_bool) == Some(true);
-            if shared && text(&e, "workspace") == workspace {
-                out.push(json!({"who": {"uid": uid, "label": label, "name": crate::text(&m, "name")}, "sheet": eval_json(store, &key, &e)}));
+            if text(&e, "workspace") != workspace {
+                continue;
             }
+            if text(&e, "kind") == "repo" && uid != viewer && !crate::access::has_repo_access(Some(&me), text(&e, "repo")) {
+                continue;
+            }
+            out.push(json!({
+                "who": {"uid": uid, "label": label, "name": crate::text(&m, "name"), "role": crate::text(&m, "role")},
+                "mine": uid == viewer,
+                "sheet": eval_json(store, &key, &e),
+            }));
         }
     }
     out.sort_by(|a, b| b.pointer("/sheet/at").and_then(Value::as_f64).unwrap_or(0.0).total_cmp(&a.pointer("/sheet/at").and_then(Value::as_f64).unwrap_or(0.0)));
@@ -535,8 +547,9 @@ pub async fn api_delete_sheet(State(app): State<Arc<App>>, headers: HeaderMap, Q
     (StatusCode::OK, Json(json!({"ok": true})))
 }
 
-/// GET /api/workspaces/{id}/score-sheets: the sheets its members shared.
-pub async fn api_shared_sheets(
+/// GET /api/workspaces/{id}/evaluations: every eval saved for the server
+/// that the caller may read ([`visible_evals`]).
+pub async fn api_evaluations(
     State(app): State<Arc<App>>, Path(workspace_id): Path<String>, headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     let now = crate::store::now();
@@ -545,7 +558,7 @@ pub async fn api_shared_sheets(
         Ok(auth) => auth,
         Err((status, body)) => return (StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN), Json(body)),
     };
-    (StatusCode::OK, Json(json!({"sheets": shared_sheets(&app.store, &auth.workspace)})))
+    (StatusCode::OK, Json(json!({"evals": visible_evals(&app.store, &auth.workspace, &auth.uid)})))
 }
 
 /// GET /api/workspaces/{id}/evals?repo=…: every person's record in the
@@ -676,9 +689,15 @@ mod tests {
         let side = ways_for(&store, "ws2", "u1", "github.com/side/app");
         assert!(side.contains("Never deploy on Fridays") && !side.contains("Say what done looks like") && !side.contains("force-push"), "each server has its own: {side}");
         assert_eq!(ways_for(&store, "other", "u1", "github.com/acme/api"), "");
-        let team = shared_sheets(&store, "ws");
-        assert_eq!(team.len(), 1);
-        assert_eq!(team[0]["sheet"]["scope"]["kind"], json!("server"));
+        let seen = visible_evals(&store, "ws", "u2");
+        assert_eq!(seen.len(), 4, "every eval saved for Acme: {seen:?}");
+        // ann loses the API repo: kevin's eval for it is out of her sight, his server one is not
+        store.kv_put("member", "ws/u2", &json!({"uid": "u2", "email": "ann@x.dev", "role": "member", "repos": ["github.com/acme/web"]}), 0.0).unwrap();
+        let seen = visible_evals(&store, "ws", "u2");
+        assert!(seen.iter().all(|e| e["sheet"]["scope"]["kind"] != "repo"), "{seen:?}");
+        assert_eq!(seen.len(), 3);
+        assert!(visible_evals(&store, "ws", "mallory").is_empty(), "not a member: nothing");
+        assert!(visible_evals(&store, "ws2", "u1").iter().all(|e| e["sheet"]["scope"]["workspace"] == "ws2"), "only Side's in Side");
     }
 
     #[test]
@@ -688,11 +707,10 @@ mod tests {
         let now = crate::store::now();
         assert!(save_sheet(&store, "u1", "ws", &json!({"shared": true}), now).is_err(), "nothing to share yet");
         let sheet = save_sheet(&store, "u1", "ws", &json!({"markdown": "# How Kevin works", "agent": "Claude Code", "score": 71}), now).unwrap();
-        assert_eq!(sheet["shared"], json!(false));
-        assert!(shared_sheets(&store, "ws").is_empty(), "private until shared");
+        assert_eq!(sheet["shared"], json!(false), "teammates' agents work by it only once shared");
+        let seen = visible_evals(&store, "ws", "u2");
+        assert_eq!((seen.len(), seen[0]["who"]["label"].clone(), seen[0]["mine"].clone()), (1, json!("kevin@x.dev"), json!(false)), "saved for Acme: Acme reads it");
         save_sheet(&store, "u1", "ws", &json!({"shared": true}), now).unwrap();
-        let shared = shared_sheets(&store, "ws");
-        assert_eq!((shared.len(), shared[0]["who"]["label"].clone()), (1, json!("kevin@x.dev")));
         let again = save_sheet(&store, "u1", "ws", &json!({"markdown": "# How Kevin works now"}), now + 1.0).unwrap();
         assert_eq!(again["shared"], json!(true), "rewriting it keeps it shared");
         assert!(save_sheet(&store, "u1", "ws", &json!({"markdown": "x".repeat(SHEET_MAX + 1)}), now).is_err());

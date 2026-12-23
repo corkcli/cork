@@ -1456,7 +1456,7 @@ fn write_sheet(report: &Value, main: &[&Session], ways: &crate::ways::Ways, root
         None => println!("With an account ({}), it can be kept on a Cork server.", paint.command(&machine::cork_command(env, "login"))),
         Some(_) if std::io::stdin().is_terminal() => {
             use std::io::Write;
-            print!("Keep it on Cork for your server? Only you see it until you share it. [y/N] ");
+            print!("Keep it on Cork for your server? Everyone there can read it on the Evaluations tab. [y/N] ");
             let _ = std::io::stdout().flush();
             let mut said = String::new();
             let _ = std::io::stdin().read_line(&mut said);
@@ -1466,7 +1466,7 @@ fn write_sheet(report: &Value, main: &[&Session], ways: &crate::ways::Ways, root
             println!("Kept here only. {} keeps it on Cork for your server.", paint.command(&machine::cork_command(env, "eval --save")));
         }
         Some(_) => println!(
-            "To keep it on Cork for your server (only you see it until you share it; --server NAME for another): {}",
+            "To keep it on Cork for your server, where everyone there can read it (--server NAME for another; --repo . for this repo): {}",
             paint.command(&machine::cork_command(env, "eval --save"))
         ),
     }
@@ -1590,14 +1590,15 @@ fn sheet_to_cork(env: &Env, shared: Option<bool>, place: &Place) -> i32 {
                 Some(d) => format!(" (\"{d}\")"),
                 None => String::new(),
             };
+            let readers = if text(&scope, "kind") == "repo" { "everyone there with access to the repo" } else { "everyone there" };
             if answer.pointer("/sheet/shared").and_then(Value::as_bool) == Some(true) {
                 println!(
-                    "Cork: your eval is kept for {place}{about}, shared: everyone there reads it on the dashboard, and their agents work by its rules there. {} takes that back.",
+                    "Cork: your eval is kept for {place}{about}: {readers} can read it on the dashboard's Evaluations tab, and your teammates' agents there work by its rules, as yours do. {} keeps their agents off it.",
                     again("--unshare")
                 );
             } else {
                 println!(
-                    "Cork: your eval is kept for {place}{about}. Only you see it on the dashboard, and your own agents work by its rules there. {} shares it with everyone in it.",
+                    "Cork: your eval is kept for {place}{about}: {readers} can read it on the dashboard's Evaluations tab, and your own agents work by its rules there. {} has your teammates' agents work by them too.",
                     again("--share")
                 );
             }
