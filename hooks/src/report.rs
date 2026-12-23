@@ -1318,9 +1318,10 @@ fn run_session_end(hook_input: &Value, env: &Env, started: Instant) -> i32 {
 // (then only what changed), and a Read posts the file it read. Only the
 // languages the parser knows are worth sending. Mirrors report_hook.py.
 
-pub(crate) const MAP_EXTS: [&str; 24] = [
+pub(crate) const MAP_EXTS: [&str; 34] = [
     ".py", ".pyi", ".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs",
     ".java", ".cs", ".rb", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".php",
+    ".kt", ".kts", ".scala", ".sc", ".swift", ".dart", ".lua", ".sh", ".bash", ".zig",
 ];
 const OBSERVE_MAX_BYTES: u64 = 512_000;
 /// A session start may wait this long; the rest continues detached.
@@ -2040,6 +2041,8 @@ pub fn index_command(root: &str, env: &Env) -> i32 {
     let cfg = config::config(Some(&root), env);
     if cfg.usable() {
         let _ = index_repo(&root, &cfg, env, Duration::from_secs(600));
+        // a compiler's index beside it, newer than the last one sent (scip.rs)
+        let _ = crate::scip::send_if_new(&root, &cfg, env, Duration::from_secs(300));
     }
     0
 }
@@ -2822,10 +2825,10 @@ fn run_event(stdin_data: &str, env: &Env) -> i32 {
                         &cfg.server, "/observe", &cfg.token, &user_agent(),
                         &Value::Object(payload), budget_left(),
                     );
-                    let (note, inbox) = answer
-                        .map(|a| (crate::prompt::recent_write_note(&a, &inside, crate::land::lands(&root, env)), crate::machine::inbox(&a)))
+                    let (note, reach, inbox) = answer
+                        .map(|a| (crate::prompt::recent_write_note(&a, &inside, crate::land::lands(&root, env)), text(&a, "reach_note"), crate::machine::inbox(&a)))
                         .unwrap_or_default();
-                    return emit(&crate::prompt::join_notes(&[&sync_note, &note, &inbox]));
+                    return emit(&crate::prompt::join_notes(&[&sync_note, &note, &reach, &inbox]));
                 }
             }
         }

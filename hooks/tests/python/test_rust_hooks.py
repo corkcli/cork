@@ -1322,9 +1322,11 @@ def test_gate_hooks_send_their_session_and_reads_carry_a_recent_writer(tmp_path,
     fake_server.reset()
     run_rust("gate", write, root, env)
     rs_gate = [r["payload"] for r in fake_server.requests if r["path"] == "/gate"]
-    # and what the write does to the file, by name (a rename here), never text
+    # and what the write does to the file, by name (a rename here), never
+    # text: the rename again under breaks, for the callers elsewhere it reaches
     assert rs_gate == [{"repo_id": REPO_ID, "path": "src/app.py", "session": "sessGATE01", "lands": True,
-                        "write": {"adds": [], "changes": ["handle", "hbndle"]}}], rs_gate
+                        "write": {"adds": [], "changes": ["handle", "hbndle"],
+                                  "breaks": [{"symbol": "handle", "kind": "renamed", "new_name": "hbndle"}]}}], rs_gate
 
     fake_server.http.canned["/observe"] = {"ok": True, "files": [{"path": "src/app.py", "parse": "clean", "map": "unchanged"}],
                                            "recent_write": {"user": "t@example.com", "agent": "collide-report-hook",

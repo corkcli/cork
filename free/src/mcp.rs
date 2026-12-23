@@ -90,6 +90,7 @@ pub fn tool_annotations(name: &str) -> Option<ToolAnnotations> {
         "get_briefing" => Some(ToolAnnotations::new().read_only(true).destructive(false).open_world(false)),
         "get_symbol" => Some(ToolAnnotations::new().read_only(true).destructive(false).open_world(false)),
         "blast_radius" => Some(ToolAnnotations::new().read_only(true).destructive(false).open_world(false)),
+        "explore" => Some(ToolAnnotations::new().read_only(true).destructive(false).open_world(false)),
         "explain_code" => Some(ToolAnnotations::new().read_only(true).destructive(false).open_world(false)),
         "recap" => Some(ToolAnnotations::new().read_only(true).destructive(false).open_world(false)),
         // it counts a use, which is bookkeeping, not a change an agent makes
@@ -165,6 +166,9 @@ pub fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
         ("blast_radius",
          r#"Before renaming, changing a signature or deleting: every symbol that depends on this one, level by level, with each dependent's file, owner and any in-flight work over it. Answers "what breaks if I change this" from the live code graph; skip it when the briefing's Scope line says every dependent is listed. Read-only."#,
          json!({"type": "object", "properties": {"repo_id": {"type": "string", "description": "The repository id, e.g. github.com/org/repo (repo_id in .cork/config.json, or .collide/config.json in a repo set up before the rename)."}, "path": {"type": "string", "description": "Repo-relative file path of the symbol."}, "symbol": {"type": "string", "description": "The symbol whose dependents to list; omit for the whole file."}, "depth": {"type": "integer", "description": "How many hops of dependents to follow, 1 to 6 (default 3)."}}, "required": ["repo_id", "path"]})),
+        ("explore",
+         r#"One question about the code, one answer: what a symbol or file is (signature, doc, lines), who calls it and from which line, what it calls, how it is reached from an entry point, which tests reach it, how far a change to it reaches, and who is working on it now. Ask by name (compute_tax), place (billing.py or billing.py::invoice_total) or words (where is tax rounded); pass to= to also get how two symbols connect, and across=true to ask every repo of the workspace you can read. The answer fits budget (tokens, default 1200) and says what it cut. Use it instead of opening files to orient; use blast_radius for every dependent of a change. Read-only."#,
+         json!({"type": "object", "properties": {"repo_id": {"type": "string", "description": "The repository id, e.g. github.com/org/repo (repo_id in .cork/config.json, or .collide/config.json in a repo set up before the rename)."}, "query": {"type": "string", "description": "A symbol name, a file path, path::symbol, or a few words."}, "to": {"type": "string", "description": "Optional second symbol or place: the answer also says how the two connect."}, "budget": {"type": "integer", "description": "The answer's size in tokens, 300 to 4000 (default 1200)."}, "across": {"type": "boolean", "description": "true: put the question to every repo of this workspace you can read, and explore the best match."}}, "required": ["repo_id", "query"]})),
         ("plan_work",
          "BEFORE dispatching agents, and the live gate while they run. Collapse a list of work units — {path, symbol, op?} each — into the fewest independent groups, then check every group against what is open right now: a group nobody else has a claim on is run_now; one that overlaps another agent's intent, a hot file, or whose typed ops cannot be proven to commute is hold, with who blocks it. dispatch=true claims each run_now group as an intent (pass its intent_id to the agent you spawn, to heartbeat and complete) and queues the held ones: when the agents in their way finish, a release line arrives in your context; wait for it rather than guessing. Units whose blast radii (to `depth`) touch the same files are one group: two agents there would collide, and one agent already has the context. Units that are the same transform (same op on the same symbol across files) are one group: six call sites needing the same change is one agent doing six ops, not six agents paying the fixed cost. Returns the groups with their union of files; the suggested agent count is the group count.",
          json!({"type": "object", "properties": {"repo_id": {"type": "string"}, "units": {"type": "array", "items": {"type": "object"}}, "depth": {"type": "integer"},
@@ -1183,6 +1187,36 @@ impl CorkMcp {
             }
             "get_symbol" => crate::memory::get_symbol(
                 store, &caller.scope, &text_of(&args, "path"), &text_of(&args, "symbol")),
+            "explore" => {
+                let (query, to) = (text_of(&args, "query"), text_of(&args, "to"));
+                let budget = args.get("budget").and_then(Value::as_u64).map(|b| b as usize).unwrap_or(crate::explore::DEFAULT_BUDGET);
+                let ask = |scope: &str| {
+                    let graph = crate::graphview::snapshot(store, scope);
+                    let overlays = crate::graphview::overlays_for(store, scope, &graph, self.app.idle_after_s, 30.0, true, true);
+                    crate::explore::explore(store, scope, &graph, &overlays, &query, &to, budget)
+                };
+                if args.get("across").and_then(Value::as_bool) == Some(true) {
+                    // every repo of the workspace this person may read, once
+                    // each however many names it went by
+                    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                    let mut answers: Vec<(String, Value)> = Vec::new();
+                    for repo in crate::workspaces::repos(store, &caller.workspace, false) {
+                        if answers.len() >= crate::explore::MAX_REPOS {
+                            break;
+                        }
+                        let scope = self.app.aliases.scope_for(&caller.workspace, &repo);
+                        if !seen.insert(scope.clone())
+                            || matches!(crate::access::enforce_repo_access(store, &caller.workspace, &caller.uid, &repo), crate::access::Access::Denied(_))
+                        {
+                            continue;
+                        }
+                        answers.push((repo.clone(), ask(&scope)));
+                    }
+                    crate::explore::across(answers, budget)
+                } else {
+                    ask(&caller.scope)
+                }
+            }
             "blast_radius" | "graph_neighbors" | "graph_path" | "repo_map" | "plan_work" => {
                 // one snapshot and one overlay pass serve all four; assembling
                 // the graph is the expensive step and it is cached besides

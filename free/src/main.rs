@@ -97,6 +97,9 @@ mod selfseat;
 #[path = "free/selfseat.rs"]
 mod selfseat;
 mod freshness;
+mod reach;
+mod explore;
+mod exact;
 #[cfg(feature = "cloud")]
 #[path = "../cloud/vectors.rs"]
 mod vectors;
@@ -1534,12 +1537,18 @@ async fn land_endpoint(
         "signal" => crate::land::signal(&app.store, &caller.scope, &caller.user_id, &session, &body, now),
         "baseline" => crate::land::baseline(&app.store, &caller.scope, &caller.user_id, &body, now),
         // before the push: which of the symbols it carries other live
-        // sessions on the same branch are changing too (merge.rs). Advice:
-        // the hook prints it and lands anyway
+        // sessions on the same branch are changing too (merge.rs), and
+        // which of its renames, removals and new signatures their unpushed
+        // files call (reach.rs). Advice: the hook prints it and lands anyway
         "preview" => {
             crate::branches::note(&app.store, &caller.scope, &caller.user_id, &session, &text(&body, "branch"), &text(&body, "target"));
             let changed = body.get("changed").and_then(Value::as_array).cloned().unwrap_or_default();
-            crate::merge::preview_landing(&app.store, &caller.scope, &caller.user_id, &session, &changed)
+            let mut answer = crate::merge::preview_landing(&app.store, &caller.scope, &caller.user_id, &session, &changed);
+            let reaches = crate::reach::landing_reach(&app.store, &caller.scope, &caller.user_id, &session, &changed);
+            if !reaches.is_empty() {
+                answer["reaches"] = json!(reaches);
+            }
+            answer
         }
         _ => json!({"ok": false, "reason": "action is acquire, release, renames, signal, baseline or preview"}),
     })
@@ -2340,6 +2349,25 @@ async fn brief_stats_endpoint(
     Json(crate::briefstat::stats(&app.store, &caller.scope))
 }
 
+/// A compiler's links for files the map holds (exact.rs): the hook read a
+/// SCIP index on its machine and sends, per symbol, what it references, by
+/// path and name.
+async fn exact_links_endpoint(
+    State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>,
+) -> Json<Value> {
+    let open = json!({"ok": false});
+    let caller = match authorize_bound(&app, &headers, &body, open.clone()) {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
+    };
+    if caller.read_only {
+        return viewer_refusal(&app, &caller, &open);
+    }
+    let files = body.get("files").and_then(Value::as_array).cloned().unwrap_or_default();
+    let (linked, refs, skipped) = crate::exact::store_links(&app.store, &caller.scope, &files, &text(&body, "tool"), crate::store::now());
+    Json(json!({"ok": true, "linked": linked, "references": refs, "skipped": skipped}))
+}
+
 async fn observe_endpoint(
     State(app): State<Arc<App>>, headers: HeaderMap, Json(mut body): Json<Value>,
 ) -> Json<Value> {
@@ -2490,6 +2518,15 @@ async fn observe_endpoint(
                     if let Some(map) = response.as_object_mut() {
                         map.insert("recent_write".into(), entry);
                     }
+                }
+            }
+            // a teammate's rename, removal or new signature this file calls,
+            // said as it is read unless already said (reach.rs)
+            let (lines, facts) = crate::reach::inbound(&app.store, &caller.scope, &caller.user_id, &reader, path);
+            if !lines.is_empty() {
+                if let Some(map) = response.as_object_mut() {
+                    map.insert("reach_note".into(), json!(lines.join("\n")));
+                    map.insert("facts".into(), json!(facts));
                 }
             }
         }
@@ -3770,6 +3807,7 @@ pub(crate) fn build_router(app: &Arc<App>) -> Router {
         .route("/presence", post(presence_endpoint))
         .route("/report", post(report_endpoint))
         .route("/observe", post(observe_endpoint))
+        .route("/graph/exact", post(exact_links_endpoint))
         .route("/brief", post(brief_endpoint))
         .route("/brief/touch", post(touch_brief_endpoint))
         .route("/hook-alive", post(hook_alive_endpoint))

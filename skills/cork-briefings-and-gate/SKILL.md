@@ -32,6 +32,12 @@ act on it. While the hooks run, do not call `declare_intent`,
   tell the user so, and retry.
 - **The repo's check**: every edit is reported and the repository's check
   runs after writes. Its verdict arrives in your next tool result.
+- **Cork: … breaks work in progress**: the rename, removal or new signature
+  you are writing is called by code a teammate is writing right now and has
+  not pushed. Keep the old interface working (an alias, a default) or message
+  them at the anchor it names, then retry: the write goes through.
+- **Cork: … reaches past this file**: other files call what you are
+  changing, listed by file and line. Update them in the same change.
 - **Semantic lint**: a teammate renamed, removed or re-signatured a symbol you
   use. Apply a mechanical fix yourself. "Not on origin yet" means their change
   has not landed: keep the old name until it has.
@@ -51,6 +57,12 @@ with an anchor and no kind.
 
 Call a Cork MCP tool only when it adds something the briefing lacks:
 
+- `explore`: one question, one answer, sized to a budget: what a symbol or
+  file is, who calls it and from which line, what it calls, how it is reached
+  from an entry point, which tests reach it and who is on it now. Ask by
+  name, path or a few words; `to=` adds how two symbols connect, and
+  `across=true` asks every repo of the workspace. Use it instead of opening
+  files to orient.
 - `get_symbol`: exact facts about one symbol or module.
 - `blast_radius`: every dependent, before a rename, a signature change or a
   delete. Skip it when the briefing's Scope line says every dependent is

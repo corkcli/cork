@@ -636,7 +636,13 @@ fn http_gate(
         if !crate::report::is_collide_artifact(&path)
             && std::fs::metadata(target).map(|m| m.len() <= 512 * 1024).unwrap_or(true)
         {
-            if let Some(facts) = crate::proto::write_facts(write.tool, write.input, target, write.cwd, &path) {
+            if let Some(mut facts) = crate::proto::write_facts(write.tool, write.input, target, write.cwd, &path) {
+                // the other files this one tool call writes: callers there are
+                // updated in this very step (the server's reach.rs)
+                let with: Vec<String> = targets.iter().filter(|t| *t != target).filter_map(|t| config::rel_path(t, root)).collect();
+                if !with.is_empty() {
+                    facts["with"] = json!(with);
+                }
                 payload["write"] = facts;
             }
         }

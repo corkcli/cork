@@ -464,6 +464,17 @@ pub fn gate_with(
             Some(crate::freshness::Say::Notice(line)) => notices.push(line),
             None => {}
         }
+        // where this write's own renames, removals and new signatures reach,
+        // and the teammates' changes this file calls: warnings, never holds
+        // (reach.rs)
+        let empty = crate::freshness::WriteFacts::default();
+        let facts_of = write.unwrap_or(&empty);
+        if let Some(line) = crate::reach::check(store, scope, user_id, &me, path, &facts_of.breaks, &facts_of.with).notice {
+            notices.push(line);
+        }
+        let (lines, told) = crate::reach::inbound(store, scope, user_id, &me, path);
+        notices.extend(lines);
+        facts.extend(told);
         let mut body = json!({"allow": true, "path": path});
         if !notices.is_empty() {
             body["notice"] = json!(notices.join("\n"));

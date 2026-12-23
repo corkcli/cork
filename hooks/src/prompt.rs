@@ -1069,7 +1069,11 @@ fn searches_code(command: &str, root: &std::path::Path) -> bool {
         if path.is_absolute() && !full.starts_with(&root) {
             return false;
         }
-        if full.is_file() && !crate::report::is_map_source(&token.trim_start_matches("./").to_string()) {
+        // a shell script is in the map for its functions, but a grep of one
+        // is nearly always for a variable or a line: not a code search
+        let rel = token.trim_start_matches("./").to_string();
+        let script = rel.ends_with(".sh") || rel.ends_with(".bash");
+        if full.is_file() && (script || !crate::report::is_map_source(&rel)) {
             return false;
         }
     }

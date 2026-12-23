@@ -231,6 +231,7 @@ pub fn day(store: &Store, scopes: &[String], viewer: Viewer, since: f64, at: f64
     let mut repos: BTreeSet<String> = BTreeSet::new();
     let mut left: Vec<String> = Vec::new();
     let (mut handoffs, mut deferred) = (0usize, 0usize);
+    let mut warnings: Vec<Value> = Vec::new();
     for scope in scopes {
         let repo = scope.split_once(':').map(|(_, r)| r).unwrap_or(scope).to_string();
         let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -259,6 +260,10 @@ pub fn day(store: &Store, scopes: &[String], viewer: Viewer, since: f64, at: f64
         }
         caught += store.ledger_fields_since(scope, since, &CATCH_KINDS, &["user"], 10_000)
             .into_iter().filter(|(_, _, f)| viewer.mine(&f[0])).count();
+        // the warnings that a change reaches other files, and what came of them
+        if active {
+            warnings.push(crate::reach::stats(store, scope, since, &|user: &str| viewer.mine(user)));
+        }
         let kinds: Vec<&str> = crate::briefstat::SOURCE_KINDS.iter().map(|(k, _)| *k).collect();
         for row in if active { store.ledger_since_kinds(scope, since, &kinds) } else { Vec::new() } {
             if !viewer.mine(&text(&row.payload, "user")) {
@@ -302,6 +307,10 @@ pub fn day(store: &Store, scopes: &[String], viewer: Viewer, since: f64, at: f64
         0 => "Nothing collided.".to_string(),
         n => format!("Cork caught {} before it landed.", plural(n, "collision", "collisions")),
     });
+    let warned = crate::reach::day_line(&warnings);
+    if !warned.is_empty() {
+        lines.push(warned);
+    }
     if tokens_saved > 0 {
         lines.push(format!("Its briefings saved about {} tokens (~${:.2}).", tokens_words(tokens_saved), usd_saved.max(0.0)));
     }
@@ -318,6 +327,7 @@ pub fn day(store: &Store, scopes: &[String], viewer: Viewer, since: f64, at: f64
     lines.push(if open.is_empty() { "Nothing is left open.".to_string() } else { format!("Left open: {}.", open.join("; ")) });
     json!({
         "since": since, "sessions": sessions, "edits": edits, "repos": repos.len(), "caught": caught,
+        "warnings": warnings,
         "tokens_saved": tokens_saved, "est_usd_saved": (usd_saved.max(0.0) * 100.0).round() / 100.0,
         "top_files": top.iter().take(5).map(|(p, n)| json!([p, n])).collect::<Vec<_>>(),
         "open": {"handoffs": handoffs, "deferred": deferred, "left": left.iter().take(5).collect::<Vec<_>>()},

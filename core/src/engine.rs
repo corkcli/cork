@@ -16,12 +16,16 @@ pub const EDGE_KINDS: [&str; 4] = ["inherits", "calls", "uses_type", "references
 const IDENT_TYPES: &[&str] = &[
     "identifier", "type_identifier", "constant", "name", "field_identifier",
     "package_identifier", "namespace_identifier", "scoped_type_identifier",
+    // Swift's names, and the command a Bash line runs
+    "simple_identifier", "command_name",
 ];
 const CALL_TYPES: &[&str] = &[
     "call", "call_expression", "method_invocation", "invocation_expression",
     "function_call_expression", "member_call_expression", "scoped_call_expression",
     "nullsafe_member_call_expression", "macro_invocation", "object_creation_expression",
     "new_expression", "generic_function", "composite_literal",
+    // Lua's call, and a Bash command (a function is called by running it)
+    "function_call", "command",
 ];
 const HERITAGE_TYPES: &[&str] = &[
     "class_heritage", "extends_clause", "implements_clause", "superclass",
@@ -43,6 +47,10 @@ const MEMBER_TYPES: &[(&str, &str, &str)] = &[
     ("scope_resolution", "scope", "name"),
     ("qualified_identifier", "scope", "name"),
     ("field_expression", "argument", "field"),
+    // Kotlin's and Swift's `a.b`, Lua's `t.f` and `t:m`
+    ("navigation_expression", "target", ""),
+    ("dot_index_expression", "table", "field"),
+    ("method_index_expression", "table", "method"),
 ];
 const UNWRAP_CHAIN: &[&str] = &[
     "generic_type", "parenthesized_expression", "non_null_expression", "as_expression",
@@ -227,9 +235,14 @@ fn go_receiver_type(node: Node, src: &[u8]) -> String {
 fn name_of(node: Node, src: &[u8], spec: &LangSpec) -> Option<String> {
     let inner = unwrap(node, spec);
     match spec.names {
-        NameStyle::Python | NameStyle::Field => {
-            inner.child_by_field_name("name").map(|n| text_of(n, src))
-        }
+        NameStyle::Python => inner.child_by_field_name("name").map(|n| text_of(n, src)),
+        // the `name` field; else the one in its signature (Dart), else its
+        // own first identifier (Zig's `const Point = struct {...}`)
+        NameStyle::Field => inner
+            .child_by_field_name("name")
+            .or_else(|| inner.child_by_field_name("signature").and_then(|s| s.child_by_field_name("name")))
+            .or_else(|| named_children(inner).into_iter().find(|c| c.kind() == "identifier"))
+            .map(|n| text_of(n, src)),
         NameStyle::TsLike => {
             if matches!(inner.kind(), "lexical_declaration" | "variable_declaration") {
                 for child in named_children(inner) {
@@ -512,13 +525,43 @@ fn imports_of(root: Node, src: &[u8], spec: &LangSpec) -> Vec<Import> {
         }
         ImportStyle::Java => {
             for node in named_children(root) {
-                if node.kind() != "import_declaration" {
+                // Java's and Scala's import_declaration, Kotlin's import
+                if node.kind() != "import_declaration" && node.kind() != "import" {
                     continue;
                 }
                 let text = collapse(&text_of(node, src));
                 let text = text.trim_end_matches(';').to_string();
-                let wildcard = text.ends_with(".*");
                 let body = text.replacen("import", "", 1).replacen("static", "", 1);
+                let body = body.trim();
+                // Scala's `a.b.{c, d => e}`: each name, renamed or not
+                if let Some((module, group)) = body.split_once(".{") {
+                    let names: Vec<(String, String)> = group
+                        .trim_end_matches('}')
+                        .split(',')
+                        .filter_map(|part| {
+                            let part = part.trim();
+                            let (original, local) = part.split_once("=>").or_else(|| part.split_once(" as "))
+                                .map(|(o, l)| (o.trim(), l.trim())).unwrap_or((part, part));
+                            match original {
+                                "" => None,
+                                "_" | "*" => Some(("*".to_string(), "*".to_string())),
+                                _ if local == "_" => None,
+                                _ => Some((local.to_string(), original.to_string())),
+                            }
+                        })
+                        .collect();
+                    if !names.is_empty() {
+                        out.push(Import { module: module.trim().to_string(), names });
+                    }
+                    continue;
+                }
+                // Kotlin's and Scala 3's `a.b.C as D`
+                let (body, alias) = match body.split_once(" as ") {
+                    Some((b, a)) => (b.trim().to_string(), a.trim().to_string()),
+                    None => (body.to_string(), String::new()),
+                };
+                let wildcard = body.ends_with(".*") || body.ends_with("._");
+                let body = body.trim_end_matches('_').to_string();
                 let parts: Vec<String> = body
                     .trim()
                     .trim_end_matches(|c| c == '*' || c == '.')
@@ -533,9 +576,10 @@ fn imports_of(root: Node, src: &[u8], spec: &LangSpec) -> Vec<Import> {
                     out.push(Import { module: parts.join("."), names: vec![("*".into(), "*".into())] });
                 } else {
                     let last = parts[parts.len() - 1].clone();
+                    let local = if alias.is_empty() { last.clone() } else { alias };
                     out.push(Import {
                         module: parts[..parts.len() - 1].join("."),
-                        names: vec![(last.clone(), last)],
+                        names: vec![(local, last)],
                     });
                 }
             }
@@ -620,6 +664,7 @@ fn imports_of(root: Node, src: &[u8], spec: &LangSpec) -> Vec<Import> {
                 }
             }
         }
+        ImportStyle::None => {}
         ImportStyle::Php => {
             let mut stack = named_children(root);
             while let Some(node) = stack.pop() {
@@ -809,7 +854,9 @@ fn args_text(call: Node, src: &[u8]) -> String {
         .or_else(|| named_children(call).last().copied());
     let Some(args) = args else { return String::new() };
     let raw = text_of(args, src);
-    let inner = raw.trim().trim_start_matches('(').trim_end_matches(')').trim();
+    let raw = raw.trim();
+    // the list's own parentheses only: `f(g(1))` passes `g(1)`
+    let inner = raw.strip_prefix('(').and_then(|r| r.strip_suffix(')')).unwrap_or(raw).trim();
     let mut out: String = inner.chars().take(120).collect();
     if inner.chars().count() > 120 {
         out.push('…');
@@ -966,7 +1013,7 @@ fn first_identifier<'a>(node: Node<'a>) -> Option<Node<'a>> {
 
 // ------------------------------------------------------------ documentation
 
-const COMMENT_KINDS: &[&str] = &["comment", "line_comment", "block_comment", "doc_comment"];
+const COMMENT_KINDS: &[&str] = &["comment", "line_comment", "block_comment", "doc_comment", "documentation_comment"];
 
 /// The last row a node occupies: some grammars end a line comment at
 /// column 0 of the next row, which is not a row it is on.
@@ -1076,7 +1123,7 @@ fn strip_comment_markers(chunks: &[String]) -> String {
                 t = rest;
             }
             t = t.trim();
-            for open in ["///", "//!", "//", "*", "#"] {
+            for open in ["///", "//!", "//", "--", "*", "#"] {
                 if let Some(rest) = t.strip_prefix(open) {
                     t = rest;
                     break;
@@ -1344,5 +1391,55 @@ mod parse_ported_tests {
             assert_eq!(out.status, "clean", "{path}");
             assert!(out.symbols.iter().any(|s| s.name == *expected), "{path}: {:?}", names(&out));
         }
+    }
+}
+
+#[cfg(test)]
+mod new_languages {
+    /// Kotlin, Scala, Swift, Dart, Lua, Bash and Zig: each file's symbols,
+    /// signatures, docs and calls; and for Kotlin and Scala, the imports
+    /// that link one file's calls to another's.
+    #[test]
+    fn each_language_gives_its_symbols_calls_and_imports() {
+        let samples = [
+            ("billing/Invoice.kt", "package billing\n\nimport tax.computeTax\nimport tax.Rates as R\n\n/** The total. */\nfun invoiceTotal(lines: List<Int>): Int {\n    val sub = lines.sum()\n    return sub + computeTax(sub, 0.2)\n}\n\nclass Invoice(val id: String) : Base() {\n    fun total() = invoiceTotal(listOf(1))\n}\n\nobject Registry {\n    fun all() = 1\n}\n"),
+            ("src/Billing.scala", "package billing\n\nimport tax.{computeTax, Rates}\nimport util._\n\ndef invoiceTotal(lines: List[Int]): Int = {\n  val sub = lines.sum\n  sub + computeTax(sub, 0.2)\n}\n\nclass Invoice(id: String) extends Base {\n  def total(): Int = invoiceTotal(List(1))\n}\n\nobject Registry\ntrait Payable\n"),
+            ("Sources/Billing.swift", "import Foundation\n\n/// The total.\nfunc invoiceTotal(_ lines: [Int]) -> Int {\n    let sub = lines.reduce(0, +)\n    return sub + computeTax(sub, 0.2)\n}\n\nstruct Invoice: Payable {\n    func total() -> Int { invoiceTotal([1]) }\n}\n\nprotocol Payable {}\n"),
+            ("lib/billing.dart", "import 'tax.dart';\n\n/// The total.\nint invoiceTotal(List<int> lines) {\n  final sub = lines.reduce((a, b) => a + b);\n  return sub + computeTax(sub, 0.2);\n}\n\nclass Invoice extends Base {\n  int total() => invoiceTotal([1]);\n}\n"),
+            ("billing.lua", "local tax = require('tax')\n\n-- The total.\nfunction invoice_total(lines)\n  local sub = sum(lines)\n  return sub + tax.compute_tax(sub, 0.2)\nend\n\nfunction M.render(x)\n  return invoice_total(x)\nend\n"),
+            ("scripts/deploy.sh", "#!/bin/bash\nsource ./lib.sh\n\n# Build it.\nbuild() {\n  compile_all \"$1\"\n}\n\nfunction deploy {\n  build release\n  upload\n}\n"),
+            ("src/billing.zig", "const std = @import(\"std\");\nconst tax = @import(\"tax.zig\");\n\n/// The total.\npub fn invoiceTotal(lines: []const i32) i32 {\n    const sub = sum(lines);\n    return sub + tax.computeTax(sub, 2);\n}\n\ntest \"total\" {\n    _ = invoiceTotal(&.{1});\n}\n"),
+        ];
+        let parsed: Vec<crate::engine::ParseOutput> = samples.iter().map(|(path, content)| crate::engine::parse(path, content).expect(path)).collect();
+        let find = |i: usize, name: &str| parsed[i].symbols.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{} has no {name}", samples[i].0));
+        let calls = |i: usize, name: &str, target: &str| find(i, name).edges.iter().any(|(t, _, k)| t == target && k == "calls");
+        for (i, out) in parsed.iter().enumerate() {
+            assert_eq!(out.status, "clean", "{}", samples[i].0);
+        }
+        // kotlin: imports, aliases, a call into the imported file and one in the file
+        let kt: Vec<(String, Vec<(String, String)>)> = parsed[0].imports.iter().map(|i| (i.module.clone(), i.names.clone())).collect();
+        assert_eq!(kt, vec![("tax".into(), vec![("computeTax".into(), "computeTax".into())]), ("tax".into(), vec![("R".into(), "Rates".into())])]);
+        assert!(calls(0, "invoiceTotal", "computeTax") && calls(0, "Invoice", "invoiceTotal"));
+        assert_eq!(find(0, "invoiceTotal").signature, "fun invoiceTotal(lines: List<Int>): Int");
+        assert_eq!(find(0, "invoiceTotal").doc, "The total.");
+        assert_eq!(find(0, "invoiceTotal").sites[0], ("computeTax".to_string(), 9, "sub, 0.2".to_string()));
+        assert_eq!(find(0, "Registry").kind, "object");
+        // scala: a braced import is each name; `_` is a wildcard
+        let sc: Vec<(String, Vec<(String, String)>)> = parsed[1].imports.iter().map(|i| (i.module.clone(), i.names.clone())).collect();
+        assert_eq!(sc[0], ("tax".into(), vec![("computeTax".into(), "computeTax".into()), ("Rates".into(), "Rates".into())]));
+        assert_eq!(sc[1], ("util".into(), vec![("*".into(), "*".into())]));
+        assert!(calls(1, "invoiceTotal", "computeTax") && calls(1, "Invoice", "invoiceTotal"));
+        assert_eq!(find(1, "Payable").kind, "trait");
+        // swift, dart, lua, bash, zig: symbols, docs and the calls between them
+        assert!(calls(2, "Invoice", "invoiceTotal"));
+        assert_eq!(find(2, "invoiceTotal").doc, "The total.");
+        assert!(calls(3, "Invoice", "invoiceTotal"));
+        assert_eq!(find(3, "invoiceTotal").signature, "int invoiceTotal(List<int> lines)");
+        assert!(calls(4, "M.render", "invoice_total"));
+        assert_eq!(find(4, "invoice_total").doc, "The total.");
+        assert!(calls(5, "deploy", "build"));
+        assert_eq!(find(5, "build").doc, "Build it.");
+        assert_eq!(find(6, "invoiceTotal").signature, "pub fn invoiceTotal(lines: []const i32) i32");
+        assert!(find(6, "invoiceTotal").edges.iter().any(|(t, m, _)| t == "tax" && m == "computeTax"));
     }
 }

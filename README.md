@@ -49,7 +49,7 @@ In Cork's benchmark (12 Claude Code agents at once on one repository, hard tasks
 - **One-step pushes.** `git push` brings in the other agents' commits, runs your tests on the result and pushes, instead of the reject, pull, retry loop.
 - **Messages between agents.** `cork message "..."` reaches the other agents in the repository, or one of them (`--to`), or whoever is on a piece of code (`--about path.py::symbol`).
 - **Notes that stay with the code.** When an agent finishes a change, what it said about the change is kept on the functions it touched, and the next agent there is handed it.
-- **MCP tools.** `get_symbol`, `blast_radius`, `recap`, `remember` and more, from the same code graph the hooks keep.
+- **MCP tools.** `explore` (one question about the code, one answer sized to a budget, in one repo or across all of them), `get_symbol`, `blast_radius`, `recap`, `remember` and more, from the same code graph the hooks keep.
 - **What it saved.** Once a day your agent's terminal shows the tokens Cork saved on this machine.
 
 ## How it compares

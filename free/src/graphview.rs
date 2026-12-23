@@ -288,6 +288,14 @@ fn name_deps(record: &FileRecord) -> BTreeSet<String> {
             deps.insert(original.clone());
         }
     }
+    for refs in record.exact.values() {
+        for (_, symbol) in refs {
+            if !symbol.is_empty() {
+                deps.insert(symbol.clone());
+                deps.insert(symbol.rsplit("::").next().unwrap_or(symbol).rsplit('.').next().unwrap_or(symbol).to_string());
+            }
+        }
+    }
     deps
 }
 
@@ -307,10 +315,12 @@ fn resolve_file(
         .iter()
         .map(|symbol| core_graph::SymbolEdges { name: &symbol.name, edges: &symbol.edges })
         .collect();
-    core_graph::resolve_edges(path, &record.language, &symbols, &record.imports, known, names)
+    let named: Vec<Resolved> = core_graph::resolve_edges(path, &record.language, &symbols, &record.imports, known, names)
         .into_iter()
         .map(|edge| (edge.from, edge.to, edge.kind, edge.confidence.to_string()))
-        .collect()
+        .collect();
+    // where a compiler indexed the file, its links stand over the guesses
+    crate::exact::fold(path, named, &record.exact, known, names)
 }
 
 /// The node an edge target stands for when no record defines it.
@@ -729,11 +739,13 @@ const TEST_DIRS: [&str; 6] = ["tests", "test", "__tests__", "spec", "specs", "te
 /// Does this path hold test scaffolding?
 ///
 /// Convention only — the graph never reads a file's contents — but the
-/// conventions of all twelve languages the parser covers: a tests/ (test/,
+/// conventions of every language the parser covers: a tests/ (test/,
 /// spec/, specs/, `__tests__`/, testing/) directory anywhere above the file;
 /// pytest's `test_*.py` and `conftest.py`; Go's `*_test.go`, Rust's
-/// `*_test.rs`, RSpec's `*_spec.rb`; Jest/Vitest's `*.test.ts` and
-/// `*.spec.tsx`; JUnit/xUnit's `FooTest.java` and `FooTests.cs`.
+/// `*_test.rs`, Dart's `*_test.dart`, RSpec's `*_spec.rb` and busted's
+/// `*_spec.lua`; Jest/Vitest's `*.test.ts` and `*.spec.tsx`; JUnit/xUnit's
+/// `FooTest.java`, `FooTests.cs` and `FooTest.kt`, XCTest's `FooTests.swift`
+/// and ScalaTest's `FooSpec.scala`.
 ///
 /// The CamelCase suffixes are case-sensitive on purpose: `contest.py`,
 /// `latest.ts` and `manifest.rs` are not tests.
@@ -1470,7 +1482,7 @@ pub fn memories_by_node(memories: &[Value]) -> BTreeMap<String, MemorySlot> {
 }
 
 /// Attach the overlay facts to node rows in place.
-fn decorate(nodes: Vec<Value>, overlays: &Overlays) -> Vec<Value> {
+pub(crate) fn decorate(nodes: Vec<Value>, overlays: &Overlays) -> Vec<Value> {
     nodes
         .into_iter()
         .map(|mut node| {

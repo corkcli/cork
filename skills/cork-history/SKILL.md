@@ -28,7 +28,7 @@ example `github.com/acme/web`. A repository with no remote is
   you touch; use this to search beyond them, before re-deciding something the
   team may already have settled.
 - `get_symbol` and `blast_radius`: what the code is now, and what depends on
-  it.
+  it. `explore` answers a whole question about it in one call.
 
 All four are read-only.
 

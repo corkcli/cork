@@ -488,6 +488,11 @@ pub fn predict_after(current: Option<&str>, tool: &str, tool_input: &Value, targ
 /// file as it is, or no parser knows the file. With it the gate tells two
 /// agents each adding their own tests to one file apart from two editing
 /// the same test.
+///
+/// A rename, a removal or a new signature is also listed in `breaks`, with
+/// the new name or signature: what callers in other files were written
+/// against, which the gate looks up in the graph before the write lands
+/// (reach.rs).
 pub fn write_facts(tool: &str, tool_input: &Value, target: &Path, cwd: &Path, rel: &str) -> Option<Value> {
     let current = std::fs::read(target).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
     let after = predict_after(current.as_deref(), tool, tool_input, target, cwd)?;
@@ -497,24 +502,40 @@ pub fn write_facts(tool: &str, tool_input: &Value, target: &Path, cwd: &Path, re
     }
     let mut adds: BTreeSet<String> = BTreeSet::new();
     let mut changes: BTreeSet<String> = BTreeSet::new();
+    let mut breaks: Vec<Value> = Vec::new();
     for op in plan(rel, &before, &after) {
         let name = key_symbol(&op.key);
+        let said = |key: &str| op.public.get(key).and_then(Value::as_str).unwrap_or("").to_string();
         match op.kind {
             "insert" => {
                 adds.insert(name);
             }
             "rename" => {
-                changes.insert(name);
-                if let Some(new) = op.public.get("new_name").and_then(Value::as_str) {
-                    changes.insert(new.to_string());
+                let new = said("new_name");
+                if !new.is_empty() {
+                    changes.insert(new.clone());
                 }
+                breaks.push(json!({"symbol": name, "kind": "renamed", "new_name": new}));
+                changes.insert(name);
+            }
+            "signature_change" => {
+                breaks.push(json!({"symbol": name, "kind": "signature", "signature": said("new_signature")}));
+                changes.insert(name);
+            }
+            "delete" if op.key != file_key(rel) => {
+                breaks.push(json!({"symbol": name, "kind": "removed"}));
+                changes.insert(name);
             }
             _ => {
                 changes.insert(name);
             }
         }
     }
-    Some(json!({"adds": adds, "changes": changes}))
+    let mut facts = json!({"adds": adds, "changes": changes});
+    if !breaks.is_empty() {
+        facts["breaks"] = json!(breaks);
+    }
+    Some(facts)
 }
 
 fn apply_edit(content: &mut String, edit: &Value) -> Option<()> {
@@ -2146,6 +2167,21 @@ mod tests {
         // an edit that does not apply says nothing: the server judges the file whole
         let stale = json!({"file_path": target.to_string_lossy(), "old_string": "nowhere", "new_string": "x"});
         assert_eq!(write_facts("Edit", &stale, &target, &dir, "tests/test_features.py"), None);
+        // what callers elsewhere were written against: a rename with its new
+        // name, a new signature, a removal
+        let tax = dir.join("tax.py");
+        std::fs::write(&tax, TAX).unwrap();
+        let rename = json!({"file_path": tax.to_string_lossy(), "old_string": "def compute_tax(", "new_string": "def tax_for("});
+        assert_eq!(write_facts("Edit", &rename, &tax, &dir, "tax.py").unwrap()["breaks"],
+            json!([{"symbol": "compute_tax", "kind": "renamed", "new_name": "tax_for"}]));
+        let resign = json!({"file_path": tax.to_string_lossy(), "old_string": "(amount, rate)", "new_string": "(amount, rate, region)"});
+        assert_eq!(write_facts("Edit", &resign, &tax, &dir, "tax.py").unwrap()["breaks"],
+            json!([{"symbol": "compute_tax", "kind": "signature", "signature": "def compute_tax(amount, rate, region)"}]));
+        let remove = json!({"file_path": tax.to_string_lossy(), "old_string": "\n\ndef total(items):\n    return sum(items)\n", "new_string": ""});
+        assert_eq!(write_facts("Edit", &remove, &tax, &dir, "tax.py").unwrap()["breaks"], json!([{"symbol": "total", "kind": "removed"}]));
+        // a body edit breaks nothing
+        let body = json!({"file_path": tax.to_string_lossy(), "old_string": "rate, 2)", "new_string": "rate, 3)"});
+        assert!(write_facts("Edit", &body, &tax, &dir, "tax.py").unwrap().get("breaks").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -62,14 +62,14 @@ try:
     code, out = cork("evals", "require", "db", "--changes", "5", "--undone-at-most", "10%")
     check("cork evals require db (watch)", code == 0 and "db/" in out and "watch mode" in out, out)
     code, out = gate("sess-c", "db/schema.py")
-    check("watch: the gate lets the write through", code == 0 and "Cork evals" not in out, out)
+    check("watch: the gate lets the write through", code == 0 and "Cork eval" not in out, out)
     code, out = cork("evals")
     check("cork evals: it would have held one write", "would have held 1 write" in out, out)
 
     code, out = cork("evals", "enforce")
     check("cork evals enforce", code == 0 and "enforced" in out, out)
     code, out = gate("sess-d", "db/schema.py")
-    check("enforce: the gate holds the write and says why", "Cork evals" in out and "at least 5" in out, out)
+    check("enforce: the gate holds the write and says why", "Cork eval:" in out and "at least 5" in out, out)
     code, out = gate("sess-d", "billing.py")
     check("enforce: an area with no bar is not held", "Cork evals" not in out, out)
 finally:

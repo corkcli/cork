@@ -33,6 +33,8 @@ fn ext_candidates(language: &str) -> &'static [&'static str] {
         "ruby" => &[".rb"],
         "php" => &[".php"],
         "java" => &[".java"],
+        "kotlin" => &[".kt", ".kts"],
+        "scala" => &[".scala", ".sc"],
         "c_sharp" => &[".cs"],
         _ => &[""],
     }
@@ -249,7 +251,7 @@ pub fn resolve_module(
                 None
             }
         }
-        "java" | "c_sharp" | "php" => {
+        "java" | "kotlin" | "scala" | "c_sharp" | "php" => {
             let separator = if language == "php" { '\\' } else { '.' };
             let parts: Vec<&str> = module.split(separator).filter(|p| !p.is_empty()).collect();
             if parts.is_empty() {
@@ -260,7 +262,7 @@ pub fn resolve_module(
             }
             let lowered: Vec<String> = parts
                 .iter()
-                .map(|p| if language == "java" { p.to_lowercase() } else { p.to_string() })
+                .map(|p| if matches!(language, "java" | "kotlin" | "scala") { p.to_lowercase() } else { p.to_string() })
                 .collect();
             dir_match(&lowered.join("/"), known).or_else(|| dir_match(&parts.join("/"), known))
         }
