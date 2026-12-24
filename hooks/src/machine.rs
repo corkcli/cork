@@ -4273,11 +4273,21 @@ pub(crate) fn machine_name(env: &Env) -> String {
             return value.to_string();
         }
     }
-    Command::new("hostname")
-        .output()
-        .ok()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        .unwrap_or_default()
+    let said = |program: &str, args: &[&str]| {
+        Command::new(program).args(args).output().ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|name| !name.is_empty())
+    };
+    // a Mac's own name ("Kevin's MacBook Pro"): its `hostname` can be one the
+    // network handed out, another device's from an earlier lease, and the
+    // dashboard then said a stranger's machine had synced
+    if cfg!(target_os = "macos") {
+        if let Some(name) = said("scutil", &["--get", "ComputerName"]).or_else(|| said("scutil", &["--get", "LocalHostName"])) {
+            return name;
+        }
+    }
+    said("hostname", &[]).unwrap_or_default()
 }
 
 fn local_cfg(env: &Env) -> config::Config {
@@ -4392,7 +4402,7 @@ fn link(server: &str, connected: &Value, env: &Env) -> i32 {
         .unwrap_or_default();
     let scratch = std::env::temp_dir().join(format!("collide-machine-login-{}.json", std::process::id()));
     let saved = std::fs::write(&scratch, Value::Object(fragment).to_string()).is_ok()
-        && crate::report::add_credentials(&scratch.to_string_lossy(), env) == 0;
+        && crate::report::merge_credentials(&scratch.to_string_lossy(), env, false) == 0;
     let _ = std::fs::remove_file(&scratch);
     if !saved {
         println!("Cork login: signed in, but the credential could not be saved to {}.", tilde(&config::credentials_path(env), env));
@@ -4438,18 +4448,34 @@ fn link(server: &str, connected: &Value, env: &Env) -> i32 {
     switch_to_cloud(env, &account);
     if styled {
         println!("  {} signed in{who}", paint.yellow("✓"));
-    } else if connected.get("paid").and_then(Value::as_bool) == Some(true) {
-        println!("Signed in{who}. This machine now works with {name}; syncing its local history...");
-    } else {
-        println!(
-            "Signed in{who}. This machine now works with {name}: your agents here and on every machine you sign in on \
-see each other's work. {name} is on Free, metered in agent hours ({} shows this month's). Syncing its local history...",
-            paint.command(&cork_command(env, "status"))
-        );
+        // signed in either way: a history that could not be read now is
+        // sent by `cork sync` later, and a new machine has none to send
+        let _ = sync_said(env, false);
+        return 0;
     }
-    // signed in either way: a history that could not be read now is sent
-    // by `cork sync` later, and a new machine has none to send
-    let _ = sync_said(env, !styled);
+    // the moment it took: corked in, as who and where, then what came along
+    let user = text(&account, "user");
+    println!();
+    println!("  {} {}", paint.yellow("✓"), paint.title("You're corked in."));
+    let here = [user.as_str(), name.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" \u{b7} ");
+    if !here.is_empty() {
+        println!("    {}", paint.bold(&here));
+    }
+    println!("    {}", paint.dim("Your agents here and on every machine you sign in on now see each other's work."));
+    if connected.get("paid").and_then(Value::as_bool) != Some(true) {
+        println!("    {}", paint.dim(&format!("{name} is on Free, metered in agent hours: {} shows this month's.", cork_command(env, "status"))));
+    }
+    let (_, rows, notes) = sync_run(env, false);
+    if rows + notes > 0 {
+        let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        println!("    {}", paint.dim(&format!("Synced {} and {} from this machine.", plural(rows, "entry of history", "entries of history"), plural(notes, "note", "notes"))));
+    }
+    println!();
+    println!("  {} start an agent in any repo: Cork briefs it from its first prompt.", paint.dim("Next:"));
+    let dashboard = text(&account, "dashboard_url");
+    if !dashboard.is_empty() {
+        println!("  {} {}/dashboard", paint.dim("Dashboard:"), dashboard.trim_end_matches('/'));
+    }
     0
 }
 
@@ -4461,13 +4487,19 @@ pub fn sync(env: &Env) -> i32 {
 
 /// The same; with `say` false only what went wrong is said.
 fn sync_said(env: &Env, say: bool) -> i32 {
+    sync_run(env, say).0
+}
+
+/// The sync, and what it sent: (exit code, history entries, notes). Its
+/// trouble is always said; what it sent, with `say`.
+fn sync_run(env: &Env, say: bool) -> (i32, u64, u64) {
     let paint = Paint::new(env);
     let machine = settings(env);
     let account = machine.get("account").cloned().unwrap_or(Value::Null);
     let server = text(&account, "server_url");
     if server.is_empty() {
         println!("Cork sync: sign in first with: {}", paint.command(&cork_command(env, "login")));
-        return 1;
+        return (1, 0, 0);
     }
     let creds = config::load_json(&config::credentials_path(env));
     let token = config::resolve_token(&creds, &server, &text(&account, "workspace"));
@@ -4476,10 +4508,10 @@ fn sync_said(env: &Env, say: bool) -> i32 {
             if say {
                 println!("Cork sync: this machine has no local history yet, so there is nothing to send.");
             }
-            return 0;
+            return (0, 0, 0);
         }
         println!("Cork sync: the local server did not start, so its history could not be read. Run it again: {}", paint.command(&cork_command(env, "sync")));
-        return 1;
+        return (1, 0, 0);
     }
     let local = local_cfg(env);
     let cursor_path = local_dir(env).join("sync.json");
@@ -4492,7 +4524,7 @@ fn sync_said(env: &Env, say: bool) -> i32 {
             .unwrap_or(Value::Null);
         if batch.get("ok").and_then(Value::as_bool) != Some(true) {
             println!("Cork sync: could not read the local record.");
-            return 1;
+            return (1, rows, notes);
         }
         let more = batch.get("more").and_then(Value::as_bool).unwrap_or(false);
         let body = json!({"machine": id, "repos": batch["repos"], "final": !more, "all_repos": batch["all_repos"]});
@@ -4501,7 +4533,7 @@ fn sync_said(env: &Env, say: bool) -> i32 {
         if answer.get("ok").and_then(Value::as_bool) != Some(true) {
             let why = text(&answer, "error");
             println!("Cork sync: stopped{}. Run {} to continue.", if why.is_empty() { String::new() } else { format!(" ({why})") }, paint.command(&cork_command(env, "sync")));
-            return 1;
+            return (1, rows, notes);
         }
         rows += answer.get("rows").and_then(Value::as_u64).unwrap_or(0);
         notes += answer.get("notes").and_then(Value::as_u64).unwrap_or(0);
@@ -4512,9 +4544,11 @@ fn sync_said(env: &Env, say: bool) -> i32 {
         }
     }
     if say {
-        println!("Cork sync: {rows} entries of history and {notes} notes from this machine are in your workspace now.");
+        let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        println!("Cork sync: {} and {} from this machine are in your workspace now.",
+            plural(rows, "entry of history", "entries of history"), plural(notes, "note", "notes"));
     }
-    0
+    (0, rows, notes)
 }
 
 /// At a session start on a signed-in machine, now and then: does the

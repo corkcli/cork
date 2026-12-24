@@ -88,9 +88,37 @@ pub(crate) fn open_browser(url: &str) {
     let _ = tried;
 }
 
+/// Text for an HTML page.
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The page the browser lands on when it comes back (assets/login.html):
+/// "You're corked in." with the pin pressed in, or why the sign-in did not
+/// finish. `dashboard` is the dashboard's address ("" for a server with
+/// none); `error` what the browser said when it did not finish.
+fn callback_page(ok: bool, dashboard: &str, error: &str) -> String {
+    const PAGE: &str = include_str!("../assets/login.html");
+    let close = "Close this tab with <kbd>⌘</kbd> <kbd>W</kbd> and switch back to your terminal.";
+    let (state, title, head, line, next) = if ok {
+        let next = if dashboard.is_empty() {
+            close.to_string()
+        } else {
+            format!("Your agents' work shows up on <a href=\"{}/dashboard\">your dashboard</a>.", escape_html(dashboard.trim_end_matches('/')))
+        };
+        ("ok", "Cork \u{b7} you're corked in", "You're <em>corked in</em>.".to_string(),
+         "This browser signed you in. Your terminal is finishing up: switch back to it, and close this tab.".to_string(), next)
+    } else {
+        let said = if error.is_empty() { close.to_string() } else { format!("The browser said: {}.", escape_html(error)) };
+        ("failed", "Cork \u{b7} sign-in didn't finish", "Sign-in didn't finish.".to_string(),
+         "Nothing changed on this machine. Go back to your terminal and run <kbd>cork login</kbd> again.".to_string(), said)
+    };
+    PAGE.replace("{{STATE}}", state).replace("{{TITLE}}", title).replace("{{HEAD}}", &head).replace("{{LINE}}", &line).replace("{{NEXT}}", &next)
+}
+
 /// Wait for the browser's redirect; answer it with a page that says what
 /// happened. Returns the query string of the callback.
-fn wait_for_callback(listener: &TcpListener) -> Option<String> {
+fn wait_for_callback(listener: &TcpListener, dashboard: &str) -> Option<String> {
     let deadline = Instant::now() + WAIT;
     listener.set_nonblocking(true).ok()?;
     while Instant::now() < deadline {
@@ -111,13 +139,7 @@ fn wait_for_callback(listener: &TcpListener) -> Option<String> {
                     continue;
                 }
                 let ok = !query_param(query, "code").is_empty();
-                let body = if ok {
-                    "<!doctype html><meta charset=utf-8><title>Cork</title><body style=\"font:16px system-ui;margin:3em\">\
-<h1 style=\"font-size:20px\">Cork is connected.</h1><p>You can close this tab and go back to your terminal.</p>"
-                } else {
-                    "<!doctype html><meta charset=utf-8><title>Cork</title><body style=\"font:16px system-ui;margin:3em\">\
-<h1 style=\"font-size:20px\">Sign-in did not finish.</h1><p>Go back to your terminal and run the login again.</p>"
-                };
+                let body = callback_page(ok, dashboard, &query_param(query, "error"));
                 let _ = stream.write_all(
                     format!("HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
                         .as_bytes(),
@@ -168,15 +190,18 @@ pub fn sign_in_as(server: &str, env: &Env, client_name: &str) -> Result<String, 
         encode(&client_id), encode(&redirect)
     );
     // from an install, whose heading already says a browser opens
+    let paint = crate::machine::Paint::new(env);
     if config::get(env, "CORK_STYLE") == "1" {
-        println!("  {}\n  {url}", crate::machine::Paint::new(env).dim("if your browser does not open, visit:"));
+        println!("  {}\n  {url}", paint.dim("if your browser does not open, visit:"));
     } else {
-        println!("Opening your browser to sign in to Cork. If it does not open, visit:\n  {url}");
+        println!("{} {}", paint.title("Cork"), paint.dim("\u{b7} sign in"));
+        println!("Opening your browser. If it does not open, visit:\n  {url}");
     }
     if config::get(env, "CORK_NO_BROWSER") != "1" {
         open_browser(&url);
     }
-    let Some(query) = wait_for_callback(&listener) else {
+    let dashboard = crate::report::dashboard_url(server, env);
+    let Some(query) = wait_for_callback(&listener, &dashboard) else {
         return Err("no answer from the browser within five minutes. Run it again when you are ready".into());
     };
     if query_param(&query, "state") != state {
@@ -228,6 +253,20 @@ mod tests {
         assert_eq!(query_param("code=abc%2Fd&state=s%20t", "code"), "abc/d");
         assert_eq!(query_param("code=abc&state=s+t", "state"), "s t");
         assert_eq!(query_param("code=abc", "state"), "");
+    }
+
+    /// The page the browser comes back to: corked in, or why not, with
+    /// nothing left unfilled and the browser's words escaped.
+    #[test]
+    fn the_page_says_corked_in_or_why_not() {
+        let ok = callback_page(true, "https://corkcli.com", "");
+        assert!(ok.contains("data-state=\"ok\"") && ok.contains("You're <em>corked in</em>."), "{ok}");
+        assert!(ok.contains("href=\"https://corkcli.com/dashboard\""));
+        assert!(!ok.contains("{{"));
+        assert!(callback_page(true, "", "").contains("<kbd>W</kbd>"), "no dashboard: how to close the tab");
+        let failed = callback_page(false, "https://corkcli.com", "access_denied<script>");
+        assert!(failed.contains("data-state=\"failed\"") && failed.contains("Sign-in didn't finish."));
+        assert!(failed.contains("access_denied&lt;script&gt;") && !failed.contains("<script>"), "{failed}");
     }
 
     #[test]

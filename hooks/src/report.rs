@@ -2866,6 +2866,12 @@ fn run_event(stdin_data: &str, env: &Env) -> i32 {
 /// ~/.collide/credentials.json — never overwrite, so one machine keeps every
 /// workspace's tokens.
 pub fn add_credentials(source: &str, env: &Env) -> i32 {
+    merge_credentials(source, env, true)
+}
+
+/// `add_credentials`, saying what it merged only when `say` (a sign-in has
+/// its own words for it).
+pub fn merge_credentials(source: &str, env: &Env, say: bool) -> i32 {
     let raw = if source.is_empty() {
         let mut buffer = String::new();
         use std::io::Read;
@@ -2922,7 +2928,9 @@ pub fn add_credentials(source: &str, env: &Env) -> i32 {
         .iter()
         .filter(|(key, value)| existing.get(*key) != Some(*value))
         .count();
-    println!("merged {added} credential key(s) into {}", target.display());
+    if say {
+        println!("merged {added} credential key(s) into {}", target.display());
+    }
     0
 }
 
