@@ -28,5 +28,5 @@
  "parse_block_version_present": 20,
  "parse_block_version_absent": null,
  "BLOCK_VERSION": 29,
- "HOOK_ARTIFACT_VERSION": 134
+ "HOOK_ARTIFACT_VERSION": 135
 }
