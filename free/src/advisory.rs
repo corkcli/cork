@@ -335,10 +335,35 @@ pub fn client_runs_hooks(agent: &str) -> bool {
     agent.is_empty() || HOOK_CLIENTS.iter().any(|client| agent.contains(client))
 }
 
-/// Whether this agent has Cork's hooks: its client is one they run in, and
-/// its person's hooks have reported in this scope.
+/// How long after a person's last hook call their hooks count as running.
+/// Every prompt's hook calls Cork first, so a session whose hooks run has
+/// called within one turn; two hours covers a long one.
+pub const HOOKS_RUNNING_S: f64 = 2.0 * 3600.0;
+
+/// A hook call from this person in this scope: their hooks are running,
+/// here and on their account (`mcp::ceremony_hidden` reads that one).
+pub fn mark_hooks_running(store: &Store, scope: &str, user_id: &str) {
+    let stamp = json!({"ts": crate::store::now()});
+    let _ = store.eph_set(&format!("hooksrunning:{scope}:{user_id}"), &stamp, Some(HOOKS_RUNNING_S));
+    let _ = store.eph_set(&format!("hooksrunning:{user_id}"), &stamp, Some(HOOKS_RUNNING_S));
+}
+
+/// Whether this person's hooks have called in the last `HOOKS_RUNNING_S`:
+/// in `scope`, or anywhere when `scope` is empty.
+pub fn hooks_running(store: &Store, scope: &str, user_id: &str) -> bool {
+    let key = if scope.is_empty() { format!("hooksrunning:{user_id}") } else { format!("hooksrunning:{scope}:{user_id}") };
+    store.eph_get(&key).is_some()
+}
+
+/// Whether this agent has Cork's hooks: its client is one they run in, its
+/// person's hooks have reported in this scope, and they are running now. A
+/// Claude Code session with no hooks on an account whose hooks reported
+/// once (a cloud session, a machine without them) was told hooks were live
+/// and lost `report_edit` from its menu, and its edits went unreported.
 pub fn hooks_on(store: &Store, caller: &Caller, agent: &str) -> bool {
-    client_runs_hooks(agent) && hooks_seen(store, &caller.scope, &caller.user_id)
+    client_runs_hooks(agent)
+        && hooks_seen(store, &caller.scope, &caller.user_id)
+        && hooks_running(store, &caller.scope, &caller.user_id)
 }
 
 /// The briefing's counterpart to `hooks_pending`: with hooks live, say so
@@ -616,6 +641,7 @@ mod hooked_client_tests {
         // the person's machine has reported through its hooks, and a
         // teammate wrote to them
         store.kv_put("hookseen", &format!("{}:{}", caller.scope, caller.user_id), &json!({"ts": 1.0}), 1.0).unwrap();
+        mark_hooks_running(&store, &caller.scope, &caller.user_id);
         crate::agenttools::send_agent_message(&store, &caller.scope, "bob", "kevin", "the schema moved to v2", CLAUDE_CODE);
 
         let mut hooked = json!({});
@@ -630,5 +656,24 @@ mod hooked_client_tests {
         assert!(chat.get("hooks_live").is_none(), "a chat is not told its hooks are live: {chat}");
         let pending = chat["messages_pending"].as_array().cloned().unwrap_or_default();
         assert!(pending.iter().any(|m| m["message"].as_str().unwrap_or("").contains("schema moved")), "a chat gets its messages: {chat}");
+    }
+
+    #[test]
+    fn a_claude_code_session_without_running_hooks_is_told_nothing_they_would_do() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let caller = caller();
+        // the hooks reported once, long ago, and have not called since
+        store.kv_put("hookseen", &format!("{}:{}", caller.scope, caller.user_id), &json!({"ts": 1.0}), 1.0).unwrap();
+        let mut quiet = json!({});
+        apply_hooks_live(&store, &caller, CLAUDE_CODE, &mut quiet);
+        assert!(quiet.get("hooks_live").is_none(), "{quiet}");
+        // a hook call in this repo: they are running again
+        mark_hooks_running(&store, &caller.scope, &caller.user_id);
+        assert!(hooks_on(&store, &caller, CLAUDE_CODE));
+        // running in another repo says nothing about this one
+        let elsewhere = Caller { scope: "ws1:github.com/acme/web".into(), ..caller };
+        store.kv_put("hookseen", &format!("{}:{}", elsewhere.scope, elsewhere.user_id), &json!({"ts": 1.0}), 1.0).unwrap();
+        assert!(!hooks_on(&store, &elsewhere, CLAUDE_CODE));
+        assert!(hooks_running(&store, "", &elsewhere.user_id), "the account's hooks are running");
     }
 }

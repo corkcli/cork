@@ -234,7 +234,16 @@ struct Session {
     /// what the usage counted in `tokens` cost, row by row, the way `costs`
     /// prices it
     usd: f64,
+    /// its rows that came over MCP, and the ones its hooks sent
+    over_mcp: i64,
+    from_hooks: i64,
 }
+
+/// What a session that called Cork over MCP, with no row from hooks, is
+/// told: its edits and tokens read 0 because nothing reported them, not
+/// because nothing happened (a session on a machine or in a cloud sandbox
+/// where the hooks do not run).
+pub const NO_HOOKS_NOTE: &str = "no hooks ran in this session: it called Cork over MCP, but nothing reported its edits or tokens, so they read 0 whatever it changed";
 
 /// One session summed over its stretches in the window (`journal`'s `whole`).
 #[derive(Default)]
@@ -299,6 +308,8 @@ pub fn journal(store: &Store, scope: &str, days: f64) -> Value {
                 intents_completed: 0,
                 watchdog: 0,
                 usd: 0.0,
+                over_mcp: 0,
+                from_hooks: 0,
             });
             open_by_key.insert(key.clone(), sessions.len() - 1);
         }
@@ -308,6 +319,11 @@ pub fn journal(store: &Store, scope: &str, days: f64) -> Value {
         // a run grouped by agent name may pick its session id up later
         if current.session.is_empty() {
             current.session = text(payload, "session");
+        }
+        match payload.pointer("/via/mcp").and_then(Value::as_bool) {
+            Some(true) => current.over_mcp += 1,
+            Some(false) => current.from_hooks += 1,
+            None => {}
         }
 
         // what the run spent: an edit's own usage (hooks before v72), or a
@@ -413,7 +429,7 @@ pub fn journal(store: &Store, scope: &str, days: f64) -> Value {
                     "rationales": w.rationales,
                 })
             });
-            json!({
+            let mut entry = json!({
                 "whole": whole,
                 "user": s.user, "agent": s.agent, "model": s.model,
                 "effort": s.effort.effort, "ultracode": s.effort.ultracode,
@@ -431,7 +447,11 @@ pub fn journal(store: &Store, scope: &str, days: f64) -> Value {
                 // priced per model, rounded, the way `costs` prices the window
                 "est_usd": python_round(s.usd, 2),
                 "files": s.paths.order.len(),
-            })
+            });
+            if s.over_mcp > 0 && s.from_hooks == 0 {
+                entry["no_hooks"] = json!(NO_HOOKS_NOTE);
+            }
+            entry
         })
         .collect();
 
@@ -582,8 +602,15 @@ pub fn recap(store: &Store, scope: &str, days: f64) -> Value {
     let window = days.max(0.02).min(90.0);
     let mut out = journal(store, scope, window);
     let costs_value = costs(store, scope, window);
+    // said once, up top, where an agent summing the sessions reads first
+    let unreported = out["sessions"].as_array().map_or(0, |all| all.iter().filter(|s| s["no_hooks"].is_string()).count());
     if let Some(map) = out.as_object_mut() {
         map.insert("costs".to_string(), costs_value);
+        if unreported > 0 {
+            map.insert("no_hooks".to_string(), json!(format!(
+                "{unreported} session{} here called Cork over MCP with no hooks running: what {} changed was not reported, so its edits and tokens read 0, not nothing done",
+                if unreported == 1 { "" } else { "s" }, if unreported == 1 { "it" } else { "they" })));
+        }
     }
     out
 }
@@ -753,6 +780,28 @@ mod tests {
         assert_eq!(sessions[0]["tokens"], json!(100 + 10_000 + 1_000_000 + 100_000 + 1_000_000));
         assert_eq!(sessions[0]["edits"], json!(0));
         assert_eq!(sessions[0]["model"], json!("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn a_session_with_no_hooks_says_its_zeros_are_unreported_not_nothing() {
+        let store = Store::open(std::path::Path::new(":memory:")).expect("store");
+        let scope = "w:github.com/acme/edge";
+        let stamp = now() - 600.0;
+        // a Claude Code session that only called Cork's tools (no session id
+        // over MCP), and one whose hooks reported its edit
+        let mcp = json!({"user": "dana@x.dev", "agent": "Claude Code 2.1.354", "via": {"host": "mcp.x", "path": "/mcp", "mcp": true}});
+        store.ledger_append(scope, "memory_saved", &mcp, stamp).unwrap();
+        store.ledger_append(scope, "memory_saved", &mcp, stamp + 60.0).unwrap();
+        let hook = json!({"user": "lee@x.dev", "agent": "cork-report-hook", "session": "s1", "path": "a.py",
+                          "via": {"host": "mcp.x", "path": "/report", "mcp": false}});
+        store.ledger_append(scope, "edit_reported", &hook, stamp).unwrap();
+        let view = recap(&store, scope, 1.0);
+        let sessions = view["sessions"].as_array().unwrap();
+        let of = |user: &str| sessions.iter().find(|s| s["user"] == json!(user)).unwrap().clone();
+        assert_eq!(of("dana@x.dev")["no_hooks"], json!(NO_HOOKS_NOTE));
+        assert_eq!(of("dana@x.dev")["edits"], json!(0));
+        assert!(of("lee@x.dev")["no_hooks"].is_null(), "its hooks reported");
+        assert!(view["no_hooks"].as_str().unwrap().starts_with("1 session here"), "{view}");
     }
 
     #[test]

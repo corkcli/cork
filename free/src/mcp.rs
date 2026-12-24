@@ -62,13 +62,16 @@ const CEREMONY_TOOLS: [&str; 6] = [
 ];
 
 /// Whether the menu leaves out `CEREMONY_TOOLS` for this person and client:
-/// their hooks have reported, in any repo, and the client is one hooks run in
-/// (`advisory::client_runs_hooks`). A chat on the same account keeps them:
-/// it has no hooks, and a client that calls only listed tools could not
-/// follow the write protocol without them.
+/// their hooks have reported, in any repo, are running now, and the client is
+/// one hooks run in (`advisory::client_runs_hooks`). A chat on the same
+/// account keeps them, and so does a session on an account whose hooks have
+/// gone quiet: neither has hooks, and a client that calls only listed tools
+/// could not follow the write protocol without them.
 fn ceremony_hidden(store: &crate::store::Store, label: &str, agent: &str) -> bool {
     let suffix = format!(":{label}");
-    crate::advisory::client_runs_hooks(agent) && store.kv_list("hookseen", "").iter().any(|(key, _)| key.ends_with(&suffix))
+    crate::advisory::client_runs_hooks(agent)
+        && crate::advisory::hooks_running(store, "", label)
+        && store.kv_list("hookseen", "").iter().any(|(key, _)| key.ends_with(&suffix))
 }
 
 /// All an unclaimed anonymous agent may call (`crate::authorize_sandbox`):
@@ -1890,6 +1893,8 @@ mod ceremony_tests {
         let (code, chat) = ("Claude Code 2.1.354", "Anthropic/ClaudeAI 1.0.0");
         assert!(!ceremony_hidden(&store, "kevin", code), "no hook traffic yet");
         store.kv_put("hookseen", "ws1:github.com/acme/api:kevin", &json!({"ts": 1.0}), 1.0).unwrap();
+        assert!(!ceremony_hidden(&store, "kevin", code), "hooks that reported once and went quiet");
+        crate::advisory::mark_hooks_running(&store, "ws1:github.com/acme/api", "kevin");
         assert!(ceremony_hidden(&store, "kevin", code), "the hooks do the ceremony");
         assert!(!ceremony_hidden(&store, "kevin", chat), "a chat has no hooks");
         assert!(!ceremony_hidden(&store, "evin", code), "another person's hooks");

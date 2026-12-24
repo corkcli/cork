@@ -1279,6 +1279,8 @@ fn mark_hooks_seen(store: &Store, scope: &str, user_id: &str) {
     if !compat::truthy(store.kv_get("hookseen", &hook_key).as_ref()) {
         let _ = store.kv_put("hookseen", &hook_key, &json!({"ts": store::now()}), store::now());
     }
+    // and that they are running now (`advisory::hooks_on`)
+    advisory::mark_hooks_running(store, scope, user_id);
 }
 
 /// Whether this person's hooks have ever reported in this repo: their
