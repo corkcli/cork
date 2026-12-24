@@ -183,7 +183,7 @@ pub fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
          json!({"type": "object", "properties": {"repo_id": {"type": "string"}, "from_path": {"type": "string"}, "to_path": {"type": "string"}, "from_symbol": {"type": "string"}, "to_symbol": {"type": "string"}},
                 "required": ["repo_id", "from_path", "to_path"]})),
         ("repo_map",
-         "The repo in one response: subsystems and their hub symbols, the god nodes everything leans on, what is being edited right now, and where past attempts left scars. Read this instead of grepping — it is built from every teammate's reported edits, so it gets sharper (and cheaper) the more agents work the repo.",
+         "The repo in one response: subsystems and their hub symbols, the symbols everything leans on, what is being edited right now, and where past attempts left scars. Read this instead of grepping — it is built from every teammate's reported edits, so it gets sharper (and cheaper) the more agents work the repo.",
          json!({"type": "object", "properties": {"repo_id": {"type": "string"}, "budget": {"type": "integer"}},
                 "required": ["repo_id"]})),
         ("list_activity",

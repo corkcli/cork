@@ -837,15 +837,6 @@ fn hub_rows(graph: &Snapshot) -> Vec<HubRow> {
     rows
 }
 
-/// The connectivity ranking with nothing taken out — every dependent counts
-/// the same, wherever it lives. `hub_lists` is what a reader wants; this is
-/// what it measures itself against.
-pub fn god_nodes(graph: &Snapshot, limit: usize) -> Vec<Value> {
-    let mut rows = hub_rows(graph);
-    rows.sort_by(|a, b| a.by_total.cmp(&b.by_total).then(a.id.cmp(&b.id)));
-    rows.into_iter().take(limit).map(|row| row.row).collect()
-}
-
 /// The two hub lists and what it took to separate them.
 pub struct HubLists {
     pub hubs: Vec<Value>,
