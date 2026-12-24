@@ -1274,13 +1274,26 @@ fn discards_answer(action: &str, body: &Value) -> bool {
 /// durably, once, so the install nudge never fires for them again. Only the
 /// hook paths (/report, /observe) call this — a report made by the model
 /// through the MCP tool is exactly the case the nudge exists for.
+///
+/// The record also keeps the latest hook call (`last`), rewritten at most
+/// once an hour, so whether the hooks are running now (`advisory::hooks_on`)
+/// survives a deploy without a write on every call. A record from before
+/// keeps its shape, first time or none, so `hooks_seen_since` reads the same.
 fn mark_hooks_seen(store: &Store, scope: &str, user_id: &str) {
     let hook_key = format!("{scope}:{user_id}");
-    if !compat::truthy(store.kv_get("hookseen", &hook_key).as_ref()) {
-        let _ = store.kv_put("hookseen", &hook_key, &json!({"ts": store::now()}), store::now());
+    let now = store::now();
+    let seen = store.kv_get("hookseen", &hook_key);
+    let last = seen.as_ref().and_then(|rec| rec.get("last")).and_then(Value::as_f64).unwrap_or(0.0);
+    if compat::truthy(seen.as_ref()) && now - last < advisory::HOOKS_LAST_EVERY_S {
+        return;
     }
-    // and that they are running now (`advisory::hooks_on`)
-    advisory::mark_hooks_running(store, scope, user_id);
+    let mut rec = match seen {
+        Some(Value::Object(map)) => Value::Object(map),
+        Some(_) => json!({}),
+        None => json!({"ts": now}),
+    };
+    rec["last"] = json!(now);
+    let _ = store.kv_put("hookseen", &hook_key, &rec, now);
 }
 
 /// Whether this person's hooks have ever reported in this repo: their

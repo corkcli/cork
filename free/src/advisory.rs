@@ -335,24 +335,36 @@ pub fn client_runs_hooks(agent: &str) -> bool {
     agent.is_empty() || HOOK_CLIENTS.iter().any(|client| agent.contains(client))
 }
 
-/// How long after a person's last hook call their hooks count as running.
-/// Every prompt's hook calls Cork first, so a session whose hooks run has
-/// called within one turn; two hours covers a long one.
-pub const HOOKS_RUNNING_S: f64 = 2.0 * 3600.0;
+/// How often a hook call rewrites its `hookseen` record's latest call
+/// (`crate::mark_hooks_seen`): hourly, not on every call.
+pub const HOOKS_LAST_EVERY_S: f64 = 3600.0;
 
-/// A hook call from this person in this scope: their hooks are running,
-/// here and on their account (`mcp::ceremony_hidden` reads that one).
-pub fn mark_hooks_running(store: &Store, scope: &str, user_id: &str) {
-    let stamp = json!({"ts": crate::store::now()});
-    let _ = store.eph_set(&format!("hooksrunning:{scope}:{user_id}"), &stamp, Some(HOOKS_RUNNING_S));
-    let _ = store.eph_set(&format!("hooksrunning:{user_id}"), &stamp, Some(HOOKS_RUNNING_S));
+/// How long after their latest hook call in a repo a person's hooks count as
+/// running there. Every prompt's hook calls Cork first, and the record lags
+/// by up to an hour, so three hours covers a long turn.
+pub const HOOKS_RUNNING_S: f64 = 3.0 * 3600.0;
+
+/// The same, anywhere on the account, for the menu (`mcp::ceremony_hidden`):
+/// a client lists its tools as it starts, often before the session's first
+/// hook call, so a day, not to show the ceremony to every morning's session.
+pub const HOOKS_MENU_S: f64 = 24.0 * 3600.0;
+
+/// When this person's hooks last called in `scope`, or anywhere on the
+/// account when `scope` is empty; 0 when never, or not since the record kept
+/// the time.
+pub fn hooks_last(store: &Store, scope: &str, user_id: &str) -> f64 {
+    let last = |rec: &Value| rec.get("last").and_then(Value::as_f64).unwrap_or(0.0);
+    if !scope.is_empty() {
+        return store.kv_get("hookseen", &format!("{scope}:{user_id}")).as_ref().map_or(0.0, last);
+    }
+    let suffix = format!(":{user_id}");
+    store.kv_list("hookseen", "").iter().filter(|(key, _)| key.ends_with(&suffix)).map(|(_, rec)| last(rec)).fold(0.0, f64::max)
 }
 
-/// Whether this person's hooks have called in the last `HOOKS_RUNNING_S`:
-/// in `scope`, or anywhere when `scope` is empty.
+/// Whether this person's hooks are running in `scope`: they called within
+/// `HOOKS_RUNNING_S`.
 pub fn hooks_running(store: &Store, scope: &str, user_id: &str) -> bool {
-    let key = if scope.is_empty() { format!("hooksrunning:{user_id}") } else { format!("hooksrunning:{scope}:{user_id}") };
-    store.eph_get(&key).is_some()
+    crate::store::now() - hooks_last(store, scope, user_id) < HOOKS_RUNNING_S
 }
 
 /// Whether this agent has Cork's hooks: its client is one they run in, its
@@ -361,9 +373,7 @@ pub fn hooks_running(store: &Store, scope: &str, user_id: &str) -> bool {
 /// once (a cloud session, a machine without them) was told hooks were live
 /// and lost `report_edit` from its menu, and its edits went unreported.
 pub fn hooks_on(store: &Store, caller: &Caller, agent: &str) -> bool {
-    client_runs_hooks(agent)
-        && hooks_seen(store, &caller.scope, &caller.user_id)
-        && hooks_running(store, &caller.scope, &caller.user_id)
+    client_runs_hooks(agent) && hooks_running(store, &caller.scope, &caller.user_id)
 }
 
 /// The briefing's counterpart to `hooks_pending`: with hooks live, say so
@@ -640,8 +650,7 @@ mod hooked_client_tests {
         let cfg = Advisory { dashboard_url: "https://corkcli.com/dashboard".into(), public_url: String::new() };
         // the person's machine has reported through its hooks, and a
         // teammate wrote to them
-        store.kv_put("hookseen", &format!("{}:{}", caller.scope, caller.user_id), &json!({"ts": 1.0}), 1.0).unwrap();
-        mark_hooks_running(&store, &caller.scope, &caller.user_id);
+        crate::mark_hooks_seen(&store, &caller.scope, &caller.user_id);
         crate::agenttools::send_agent_message(&store, &caller.scope, "bob", "kevin", "the schema moved to v2", CLAUDE_CODE);
 
         let mut hooked = json!({});
@@ -662,18 +671,27 @@ mod hooked_client_tests {
     fn a_claude_code_session_without_running_hooks_is_told_nothing_they_would_do() {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let caller = caller();
-        // the hooks reported once, long ago, and have not called since
-        store.kv_put("hookseen", &format!("{}:{}", caller.scope, caller.user_id), &json!({"ts": 1.0}), 1.0).unwrap();
+        // the hooks reported once, long ago (a record from before it kept
+        // the latest call), and have not called since
+        let key = format!("{}:{}", caller.scope, caller.user_id);
+        store.kv_put("hookseen", &key, &json!({"ts": 1.0}), 1.0).unwrap();
         let mut quiet = json!({});
         apply_hooks_live(&store, &caller, CLAUDE_CODE, &mut quiet);
         assert!(quiet.get("hooks_live").is_none(), "{quiet}");
-        // a hook call in this repo: they are running again
-        mark_hooks_running(&store, &caller.scope, &caller.user_id);
+        // a hook call in this repo: they are running again, and the first
+        // time is kept
+        crate::mark_hooks_seen(&store, &caller.scope, &caller.user_id);
         assert!(hooks_on(&store, &caller, CLAUDE_CODE));
+        assert_eq!(store.kv_get("hookseen", &key).unwrap()["ts"], json!(1.0));
+        // three hours on, quiet again
+        let stale = crate::store::now() - HOOKS_RUNNING_S - 60.0;
+        store.kv_put("hookseen", &key, &json!({"ts": 1.0, "last": stale}), stale).unwrap();
+        assert!(!hooks_on(&store, &caller, CLAUDE_CODE));
         // running in another repo says nothing about this one
         let elsewhere = Caller { scope: "ws1:github.com/acme/web".into(), ..caller };
-        store.kv_put("hookseen", &format!("{}:{}", elsewhere.scope, elsewhere.user_id), &json!({"ts": 1.0}), 1.0).unwrap();
-        assert!(!hooks_on(&store, &elsewhere, CLAUDE_CODE));
-        assert!(hooks_running(&store, "", &elsewhere.user_id), "the account's hooks are running");
+        crate::mark_hooks_seen(&store, &elsewhere.scope, &elsewhere.user_id);
+        let here = Caller { scope: "ws1:github.com/acme/api".into(), ..elsewhere };
+        assert!(!hooks_on(&store, &here, CLAUDE_CODE));
+        assert!(crate::store::now() - hooks_last(&store, "", &here.user_id) < 60.0, "the account's hooks are running");
     }
 }
