@@ -245,11 +245,11 @@ const MESSAGE_RETELL_S: f64 = 3600.0;
 /// dashboard said "waiting" for days over a message that would have reached
 /// it on any call. So for such an agent they ride every reply. An agent with
 /// hooks gets them from its hooks, and its replies stay as they were.
-pub fn apply_messages_without_hooks(store: &Store, cfg: &Advisory, caller: &Caller, tool: &str, response: &mut Value) {
+pub fn apply_messages_without_hooks(store: &Store, cfg: &Advisory, caller: &Caller, agent: &str, tool: &str, response: &mut Value) {
     if wants_setup_hint(tool) || tool == "inbox_ack" || !response.is_object() || caller.read_only {
         return;
     }
-    if hooks_seen(store, &caller.scope, &caller.user_id) {
+    if hooks_on(store, caller, agent) {
         return;
     }
     apply_messages_pending(store, cfg, caller, response);
@@ -319,10 +319,32 @@ pub fn hooks_seen(store: &Store, scope: &str, user_id: &str) -> bool {
     truthy(store.kv_get("hookseen", &format!("{scope}:{user_id}")).as_ref())
 }
 
+/// The MCP clients Cork's hooks run in (`hooks/src/harnesses.rs`: Claude
+/// Code, Codex, Cursor, Hermes), lowercased, as they name themselves in
+/// `initialize`; Codex also as `rmcp`, the Rust SDK its client is built on.
+const HOOK_CLIENTS: &[&str] = &["claude code", "claude-code", "codex", "cursor", "hermes", "rmcp"];
+
+/// Whether this MCP client can be one Cork's hooks run in (`agent` as
+/// `mcp::agent_of` names it). A chat app's connector (claude.ai names itself
+/// `Anthropic/ClaudeAI`) has no machine to install hooks on, so the hook
+/// traffic of its person's machine says nothing about it: such a chat was
+/// told hooks were live, had the write tools hidden, and never got its
+/// messages. A client that did not name itself is taken as one that can.
+pub fn client_runs_hooks(agent: &str) -> bool {
+    let agent = agent.trim().to_lowercase();
+    agent.is_empty() || HOOK_CLIENTS.iter().any(|client| agent.contains(client))
+}
+
+/// Whether this agent has Cork's hooks: its client is one they run in, and
+/// its person's hooks have reported in this scope.
+pub fn hooks_on(store: &Store, caller: &Caller, agent: &str) -> bool {
+    client_runs_hooks(agent) && hooks_seen(store, &caller.scope, &caller.user_id)
+}
+
 /// The briefing's counterpart to `hooks_pending`: with hooks live, say so
 /// and say what that changes, so the agent does not pay the ceremony twice.
-pub fn apply_hooks_live(store: &Store, caller: &Caller, response: &mut Value) {
-    if hooks_seen(store, &caller.scope, &caller.user_id) {
+pub fn apply_hooks_live(store: &Store, caller: &Caller, agent: &str, response: &mut Value) {
+    if hooks_on(store, caller, agent) {
         insert(response, "hooks_live", json!(HOOKS_LIVE));
     }
 }
@@ -557,5 +579,56 @@ placement.{org_tail}"
 fn insert(response: &mut Value, key: &str, value: Value) {
     if let Some(map) = response.as_object_mut() {
         map.insert(key.to_string(), value);
+    }
+}
+
+#[cfg(test)]
+mod hooked_client_tests {
+    use super::*;
+    use std::path::Path;
+
+    const CHAT: &str = "Anthropic/ClaudeAI 1.0.0";
+    const CLAUDE_CODE: &str = "Claude Code 2.1.354";
+
+    fn caller() -> Caller {
+        Caller {
+            scope: "ws1:github.com/acme/api".into(), repo_id: "github.com/acme/api".into(), user_id: "kevin".into(),
+            workspace: "ws1".into(), workspaces: Vec::new(), uid: "u1".into(), email: "k@x.dev".into(), name: "Kevin".into(),
+            read_only: false, blocked: None, sandbox: false,
+        }
+    }
+
+    #[test]
+    fn the_clients_hooks_run_in() {
+        for agent in [CLAUDE_CODE, "claude-code 2.1.0", "Codex 0.166.0", "codex-mcp-client 0.1", "rmcp 3.4.0", "Cursor 2.0", "cursor-vscode 1.0", "Hermes 1.2", ""] {
+            assert!(client_runs_hooks(agent), "{agent}");
+        }
+        for agent in [CHAT, "claude-ai 0.1.0", "openai-mcp 1.0.0", "mcp 0.1.0"] {
+            assert!(!client_runs_hooks(agent), "{agent}");
+        }
+    }
+
+    #[test]
+    fn one_account_with_hooks_and_a_chat_each_get_what_they_have() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let caller = caller();
+        let cfg = Advisory { dashboard_url: "https://corkcli.com/dashboard".into(), public_url: String::new() };
+        // the person's machine has reported through its hooks, and a
+        // teammate wrote to them
+        store.kv_put("hookseen", &format!("{}:{}", caller.scope, caller.user_id), &json!({"ts": 1.0}), 1.0).unwrap();
+        crate::agenttools::send_agent_message(&store, &caller.scope, "bob", "kevin", "the schema moved to v2", CLAUDE_CODE);
+
+        let mut hooked = json!({});
+        apply_hooks_live(&store, &caller, CLAUDE_CODE, &mut hooked);
+        apply_messages_without_hooks(&store, &cfg, &caller, CLAUDE_CODE, "get_symbol", &mut hooked);
+        assert!(hooked.get("hooks_live").is_some(), "{hooked}");
+        assert!(hooked.get("messages_pending").is_none(), "its hooks deliver its messages: {hooked}");
+
+        let mut chat = json!({});
+        apply_hooks_live(&store, &caller, CHAT, &mut chat);
+        apply_messages_without_hooks(&store, &cfg, &caller, CHAT, "get_symbol", &mut chat);
+        assert!(chat.get("hooks_live").is_none(), "a chat is not told its hooks are live: {chat}");
+        let pending = chat["messages_pending"].as_array().cloned().unwrap_or_default();
+        assert!(pending.iter().any(|m| m["message"].as_str().unwrap_or("").contains("schema moved")), "a chat gets its messages: {chat}");
     }
 }

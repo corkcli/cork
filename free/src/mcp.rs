@@ -48,8 +48,9 @@ const WRITE_TOOLS: [&str; 8] = [
     "report_edit", "declare_intent", "heartbeat", "complete_intent",
     "defer_intent", "remember", "send_agent_message", "claim",
 ];
-/// Hidden once this user has produced hook traffic: the hooks report and
-/// gate every write and `apply` declares and completes. Menu only — every
+/// Hidden once this user has produced hook traffic, from a client hooks run
+/// in (`ceremony_hidden`): the hooks report and gate every write and `apply`
+/// declares and completes. Menu only — every
 /// call still works — but a menu an agent never needs is 5K tokens on every
 /// message. The setup tools are NOT here: hook traffic is per account, setup
 /// is per machine, and the server cannot tell which machine is asking — an
@@ -59,6 +60,16 @@ const CEREMONY_TOOLS: [&str; 6] = [
     "report_edit", "check_collisions", "heartbeat", "declare_intent", "complete_intent",
     "sync_agents_block",
 ];
+
+/// Whether the menu leaves out `CEREMONY_TOOLS` for this person and client:
+/// their hooks have reported, in any repo, and the client is one hooks run in
+/// (`advisory::client_runs_hooks`). A chat on the same account keeps them:
+/// it has no hooks, and a client that calls only listed tools could not
+/// follow the write protocol without them.
+fn ceremony_hidden(store: &crate::store::Store, label: &str, agent: &str) -> bool {
+    let suffix = format!(":{label}");
+    crate::advisory::client_runs_hooks(agent) && store.kv_list("hookseen", "").iter().any(|(key, _)| key.ends_with(&suffix))
+}
 
 /// All an unclaimed anonymous agent may call (`crate::authorize_sandbox`):
 /// the tools that read and write its own sandbox repo and nothing beyond
@@ -789,7 +800,7 @@ impl CorkMcp {
             "send_agent_message" if !text_of(&args, "retract").trim().is_empty() => crate::agenttools::retract_message(
                 store, &caller.scope, &caller.user_id, session, &text_of(&args, "retract"), agent),
             "send_agent_message" if crate::hubs::is_hub_send(&args) => {
-                let sender = self.hub_session(&caller, session);
+                let sender = self.hub_session(&caller, session, agent);
                 crate::hubs::agent_send_live(&self.app, &caller.uid, &sender, agent, &caller.workspace, &args)
             }
             "get_briefing" if caller.read_only => {
@@ -1387,10 +1398,10 @@ impl CorkMcp {
             crate::advisory::apply_setup_hint(store, &self.app.aliases, &advisory, &caller, &repo_id, &mut value);
         }
         if tool == "get_briefing" {
-            crate::advisory::apply_hooks_live(store, &caller, &mut value);
+            crate::advisory::apply_hooks_live(store, &caller, agent, &mut value);
         }
-        crate::advisory::apply_messages_without_hooks(store, &advisory, &caller, tool, &mut value);
-        self.attach_hub_messages(&caller, session, tool, &mut value);
+        crate::advisory::apply_messages_without_hooks(store, &advisory, &caller, agent, tool, &mut value);
+        self.attach_hub_messages(&caller, session, agent, tool, &mut value);
         Ok(respond(value).into())
     }
 }
@@ -1401,11 +1412,11 @@ impl CorkMcp {
     /// numbered; for an agent with hooks, whose number belongs to its hook
     /// session, none — it signs as its person (`@user`), never as a phantom
     /// agent number.
-    fn hub_session(&self, caller: &crate::Caller, session: &str) -> String {
+    fn hub_session(&self, caller: &crate::Caller, session: &str, agent: &str) -> String {
         let store = &self.app.store;
         let seated = store.kv_get("agentno", &caller.uid)
             .is_some_and(|r| r.get("sessions").and_then(|s| s.get(session)).is_some());
-        let hooks = crate::compat::truthy(store.kv_get("hookseen", &format!("{}:{}", caller.scope, caller.user_id)).as_ref());
+        let hooks = crate::advisory::hooks_on(store, caller, agent);
         if seated || !hooks { session.to_string() } else { String::new() }
     }
 
@@ -1414,12 +1425,12 @@ impl CorkMcp {
     /// it to), one that already used the hub tools, or an agent with no
     /// hooks, whose MCP replies are the only way a message reaches it. An
     /// agent with hooks gets them from its hooks, under its own session.
-    fn attach_hub_messages(&self, caller: &crate::Caller, session: &str, tool: &str, value: &mut Value) {
+    fn attach_hub_messages(&self, caller: &crate::Caller, session: &str, agent: &str, tool: &str, value: &mut Value) {
         if crate::local::active() || caller.uid.is_empty() || !value.is_object() {
             return;
         }
         let store = &self.app.store;
-        let session = self.hub_session(caller, session);
+        let session = self.hub_session(caller, session, agent);
         // the briefing names the caller's hubs, in one line, when there are any
         if tool == "get_briefing" {
             if let Some(line) = crate::hubs::brief_line(store, &caller.uid, &session) {
@@ -1516,10 +1527,7 @@ impl ServerHandler for CorkMcp {
                         if let Some(principal) = crate::auth::principal_for_bearer(
                             &self.app.store, Some(token.as_str()), crate::store::now())
                         {
-                            let suffix = format!(":{}", principal.label());
-                            hide_ceremony = self.app.store.kv_list("hookseen", "")
-                                .iter()
-                                .any(|(key, _)| key.ends_with(&suffix));
+                            hide_ceremony = ceremony_hidden(&self.app.store, &principal.label(), &agent_of(&context, &json!({})));
                         }
                         read_only
                     }
@@ -1869,6 +1877,22 @@ mod public_listing_tests {
         assert!(card.get("tools").is_none(), "SEP-2127: a card lists no primitives");
         assert!(card["remotes"][0]["supportedProtocolVersions"].as_array().is_some_and(|v| !v.is_empty()));
         assert!(card["description"].as_str().unwrap().len() <= 100);
+    }
+}
+
+#[cfg(test)]
+mod ceremony_tests {
+    use super::*;
+
+    #[test]
+    fn a_chat_keeps_the_ceremony_tools_when_its_account_has_hooks() {
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (code, chat) = ("Claude Code 2.1.354", "Anthropic/ClaudeAI 1.0.0");
+        assert!(!ceremony_hidden(&store, "kevin", code), "no hook traffic yet");
+        store.kv_put("hookseen", "ws1:github.com/acme/api:kevin", &json!({"ts": 1.0}), 1.0).unwrap();
+        assert!(ceremony_hidden(&store, "kevin", code), "the hooks do the ceremony");
+        assert!(!ceremony_hidden(&store, "kevin", chat), "a chat has no hooks");
+        assert!(!ceremony_hidden(&store, "evin", code), "another person's hooks");
     }
 }
 
