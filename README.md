@@ -22,8 +22,10 @@ npx corkcli
 or, with Homebrew (macOS and Linux):
 
 ```sh
-brew install corkcli/tap/corkcli && cork install
+brew tap corkcli/tap && brew trust corkcli/tap && brew install corkcli && cork install
 ```
+
+(`brew trust` is Homebrew 7's step for a tap's formulas; leave it out on an earlier Homebrew.)
 
 One install covers every repository on the machine. Agents already open pick it up at their next prompt.
 

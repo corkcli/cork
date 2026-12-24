@@ -1,9 +1,11 @@
 # Cork on Homebrew
 
 ```sh
-brew install corkcli/tap/corkcli
-cork install      # set Cork up for Claude Code, Codex and Cursor
-cork login        # see your teammates' agents
+brew tap corkcli/tap
+brew trust corkcli/tap        # Homebrew 7 and later load a tap's formulas once you trust it
+brew install corkcli
+cork install                  # set Cork up for Claude Code, Codex and Cursor
+cork login                    # see your teammates' agents
 ```
 
 The formula installs the same `cork` program as `npx corkcli` and
@@ -25,7 +27,8 @@ itself, so the agents' hooks never wait for `brew upgrade`.
 Homebrew reads formulas only from a tap: a repo named `homebrew-<name>` with
 the formula in `Formula/`. Cork's tap is
 [`corkcli/homebrew-tap`](https://github.com/corkcli/homebrew-tap), so
-`brew install corkcli/tap/corkcli` finds it.
+`brew tap corkcli/tap` finds it. Homebrew 7 and later load a tap's formulas
+only once you trust it (`brew trust corkcli/tap`).
 
 After every release (`.github/workflows/release.yml`, the `homebrew` job):
 
@@ -40,6 +43,7 @@ After every release (`.github/workflows/release.yml`, the `homebrew` job):
 
 ```sh
 brew tap-new --no-git corkcli/local
+brew trust corkcli/local
 cp brew/corkcli.rb "$(brew --repository corkcli/local)/Formula/"
 brew install corkcli/local/corkcli && brew test corkcli/local/corkcli
 brew uninstall corkcli && brew untap corkcli/local
