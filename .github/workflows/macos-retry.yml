@@ -1,0 +1,56 @@
+name: macOS retry
+
+# GitHub sometimes never hands a macOS job a runner (Apple-silicon capacity):
+# the job sits queued, then ends cancelled after 15 minutes with no steps,
+# annotated "The job was not acquired by Runner of type hosted even after
+# multiple attempts". Nothing of the change ran, yet the check reads as
+# failed and a release stops before it publishes. When a run of the
+# workflows below ends that way, this re-runs its failed jobs, at most twice
+# (run attempts 2 and 3). A job that ran and failed is never re-run, nor a
+# pull request's run that a newer one has replaced: the build cancels the
+# older run, and re-running it would cancel the newer one. A release's run
+# is re-run whatever came after it: each run is its own version.
+on:
+  workflow_run:
+    workflows: [build, release, app]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: ${{ github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 3 }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: re-run a run whose macOS job never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          stranded=""
+          for job in $(gh api "repos/$GH_REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate \
+              -q '.jobs[] | select((.name | test("mac"; "i")) and .conclusion != "success" and .conclusion != "skipped" and (.steps | length) == 0) | .id'); do
+            if gh api "repos/$GH_REPO/check-runs/$job/annotations" -q '.[].message' | grep -q "not acquired by Runner"; then
+              stranded="$stranded $job"
+            fi
+          done
+          if [ -z "$stranded" ]; then
+            echo "every macOS job of run $RUN got a runner: nothing to re-run"
+            exit 0
+          fi
+          if [ "$EVENT" = pull_request ]; then
+            newest="$(gh api "repos/$GH_REPO/actions/workflows/$WORKFLOW/runs?branch=$BRANCH&event=pull_request&per_page=1" -q '.workflow_runs[0].id')"
+            if [ "$newest" != "$RUN" ]; then
+              echo "run $RUN on $BRANCH was replaced by run $newest: not re-run"
+              exit 0
+            fi
+          fi
+          echo "macOS job(s)$stranded of run $RUN never got a runner: re-running its failed jobs (attempt $((ATTEMPT + 1)))"
+          gh run rerun "$RUN" --failed
