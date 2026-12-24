@@ -315,3 +315,46 @@ jobs:
           GH_REPO: ${{ github.repository }}
           STAGE: ${{ needs.version.outputs.stage }}
         run: gh release delete "$STAGE" --yes
+
+  # The Homebrew formula (brew/README.md), for a release on main: written from
+  # its SHA256SUMS and committed here, then copied to the tap when a token for
+  # it is set. A formula that could not be written never fails the release.
+  homebrew:
+    name: the Homebrew formula
+    needs: [version, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.version.outputs.prerelease != 'true' }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: the formula for this release
+        run: |
+          gh release download "$TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          python3 brew/formula.py "$VERSION" "$RUNNER_TEMP/SHA256SUMS" > "$RUNNER_TEMP/corkcli.rb"
+          cp "$RUNNER_TEMP/corkcli.rb" brew/corkcli.rb
+          if git diff --quiet -- brew/corkcli.rb; then echo "brew/corkcli.rb is already for $TAG"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qm "Homebrew: corkcli v$VERSION" -- brew/corkcli.rb
+          for i in 1 2 3 4 5; do
+            git pull -q --rebase origin main && git push -q origin HEAD:main && break
+            sleep $((i * 5))
+          done
+      - name: the tap
+        if: ${{ env.TAP_TOKEN != '' }}
+        run: |
+          git clone -q "https://x-access-token:${TAP_TOKEN}@github.com/corkcli/homebrew-tap.git" "$RUNNER_TEMP/tap"
+          mkdir -p "$RUNNER_TEMP/tap/Formula"
+          cp "$RUNNER_TEMP/corkcli.rb" "$RUNNER_TEMP/tap/Formula/corkcli.rb"
+          cd "$RUNNER_TEMP/tap"
+          git add Formula/corkcli.rb
+          if git diff --cached --quiet; then echo "the tap already has $TAG"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "corkcli v$VERSION"
+          git push -q origin HEAD

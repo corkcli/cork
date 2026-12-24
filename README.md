@@ -19,6 +19,14 @@ or, with Node (any terminal, including Windows PowerShell):
 npx corkcli
 ```
 
+or, with Homebrew (macOS and Linux):
+
+```sh
+brew tap corkcli/tap && brew trust corkcli/tap && brew install corkcli && cork install
+```
+
+(`brew trust` is Homebrew 7's step for a tap's formulas; leave it out on an earlier Homebrew.)
+
 One install covers every repository on the machine. Agents already open pick it up at their next prompt.
 
 Or as a plugin. In Claude Code, send these as two separate messages:
@@ -150,6 +158,7 @@ npx skills add corkcli/cork
 | `listings/` | Generated from `plugin/` by `scripts/listing_plugin.py`, for the plugin directories, with skills and the MCP server and no hooks: `claude/` for Claude's, `chatgpt/` for ChatGPT's | MIT |
 | `skills/` | Cork's official agent skills, for any agent that reads skills (`npx skills add corkcli/cork`). `plugin/skills/` holds the plugin's own commands, and `listings/*/skills/` the copies each directory lists | MIT |
 | `npm/` | `npx corkcli`: installs `cork` on a machine and sets it up for your agent tools | MIT |
+| `brew/` | The Homebrew formula (`brew install corkcli/tap/corkcli`) and `formula.py`, which writes it from a release; the release workflow copies it to the tap | MIT |
 | `python/` | `cork-sdk`, Cork's Python SDK for its REST API (`collide_sdk` keeps old imports working) | MIT |
 | `vscode/` | Cork's VS Code extension | MIT |
 | `app/` | Cork, the desktop app | [FSL-1.1-MIT](app/LICENSE.md) |
