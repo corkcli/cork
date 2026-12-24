@@ -4273,11 +4273,21 @@ pub(crate) fn machine_name(env: &Env) -> String {
             return value.to_string();
         }
     }
-    Command::new("hostname")
-        .output()
-        .ok()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        .unwrap_or_default()
+    let said = |program: &str, args: &[&str]| {
+        Command::new(program).args(args).output().ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|name| !name.is_empty())
+    };
+    // a Mac's own name ("Kevin's MacBook Pro"): its `hostname` can be one the
+    // network handed out, another device's from an earlier lease, and the
+    // dashboard then said a stranger's machine had synced
+    if cfg!(target_os = "macos") {
+        if let Some(name) = said("scutil", &["--get", "ComputerName"]).or_else(|| said("scutil", &["--get", "LocalHostName"])) {
+            return name;
+        }
+    }
+    said("hostname", &[]).unwrap_or_default()
 }
 
 fn local_cfg(env: &Env) -> config::Config {
