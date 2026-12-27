@@ -649,6 +649,35 @@ def test_a_command_is_its_sessions_repos_whatever_paths_it_names(tmp_path, fake_
     assert all(r["payload"].get("repo_id") != "github.com/acme/other" for r in reqs), reqs
 
 
+def test_a_command_run_in_another_checkout_is_that_repos(tmp_path, fake_server):
+    """A session started in one repo that worked in another checkout from
+    there (`cd ~/code/cork-worktrees/x && cargo test`) had none of those
+    commands on the other repo's feed: the hook rooted them at the session's
+    repo, then dropped them as leaving it. A command that moves into another
+    checkout (cd, pushd, git -C) is that repo's activity, and the gate holds a
+    write it makes there as that repo's; a path it only names stays its
+    session's (Study 9, above)."""
+    root, home = make_repo(tmp_path, fake_server.url)
+    other = tmp_path / "other"
+    (other / ".collide").mkdir(parents=True)
+    (other / ".collide" / "config.json").write_text(json.dumps({
+        "server_url": fake_server.url, "repo_id": "github.com/acme/other", "workspace": WORKSPACE}))
+    (other / "notes.py").write_text("x = 1\n")
+    env = env_for(home, tmp_path)
+    for command in [f"cd {other} && make check", f"git -C {other} status"]:
+        stdin = json.dumps({"hook_event_name": "PostToolUse", "session_id": "s1", "cwd": str(root),
+                            "tool_name": "Bash", "tool_input": {"command": command}, "tool_response": {"stdout": ""}})
+        _, reqs = report_rust(stdin, root, env, fake_server)
+        ran = [r["payload"] for r in reqs if r["path"] == "/presence" and r["payload"].get("action") == "running"]
+        assert ran and all(p["repo_id"] == "github.com/acme/other" for p in ran), (command, reqs)
+    stdin = json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(root), "tool_name": "Bash",
+                        "tool_input": {"command": f"cd {other} && sed -i '' 's/1/2/' notes.py"}})
+    gate, reqs = gate_rust(stdin, root, env, fake_server)
+    assert gate.returncode == 0
+    gated = [r["payload"] for r in reqs if r["payload"].get("repo_id")]
+    assert gated and all(p["repo_id"] == "github.com/acme/other" for p in gated), reqs
+
+
 def test_session_end_retires_the_agent(tmp_path, fake_server):
     """SessionEnd is fire-and-forget: one /presence {action: "ended"} naming
     the session and no path, nothing on stdout.

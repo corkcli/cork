@@ -371,8 +371,43 @@ const MAX_SHELL_READ_FILES: usize = 4;
 /// inside the repo; a command that also writes is the write path's business.
 /// Capped at four: a `cat` over a glob is an index, not a read. Mirrors
 /// `_shell_read_targets` in report_hook.py.
-/// Where a shell command works, when it says so: the first `cd`/`pushd` or
-/// `git -C` target, else the first absolute path it names that exists (its
+/// Where a shell command moves to before it works: where its `cd`s and
+/// `pushd`s leave it, each from where the last one did (`cd src && cd .. &&
+/// make` stays put), else its first `git -C` target that is a folder. A
+/// path it only names (an argument, a setting's value) is not where it
+/// works. `None` when it stays put, or a move cannot be followed (`cd $X`, a
+/// folder that is not there yet). A session in one repo whose command moves
+/// into another checkout (`cd ~/code/api && cargo test`) works there, in
+/// that repo (report.rs, gate.rs).
+pub fn cd_hint(command: &str, cwd: &Path, home: &str) -> Option<PathBuf> {
+    if command.trim().is_empty() {
+        return None;
+    }
+    let resolve = |target: &str, from: &Path| -> Option<PathBuf> {
+        let target = target.trim().trim_matches(|c| c == '\'' || c == '"');
+        if target.is_empty() || target == "-" || target.contains('$') {
+            return None;
+        }
+        let expanded = expanduser(target, home);
+        let resolved = normpath(&if Path::new(&expanded).is_absolute() { PathBuf::from(&expanded) } else { from.join(&expanded) });
+        resolved.is_dir().then_some(resolved)
+    };
+    let start = normpath(cwd);
+    let mut at = start.clone();
+    let mut moves = 0;
+    for caps in cd_re().captures_iter(command).flatten() {
+        let Some(m) = caps.get(1) else { continue };
+        at = resolve(m.as_str(), &at)?;
+        moves += 1;
+    }
+    if moves > 0 {
+        return (at != start).then_some(at);
+    }
+    git_c_re().captures_iter(command).find_map(|caps| caps.get(1).and_then(|m| resolve(m.as_str(), &start)))
+}
+
+/// Where a shell command works, when it says so: where it moves to
+/// ([`cd_hint`]), else the first absolute path it names that exists (its
 /// folder, for a file). `None` for a command that names no place: it works
 /// in the session's folder. Lets a chat started outside a repo (a project
 /// folder) have its commands in a repo counted as that repo's activity.
@@ -380,28 +415,8 @@ pub fn dir_hint(command: &str, cwd: &Path, home: &str) -> Option<PathBuf> {
     if command.trim().is_empty() {
         return None;
     }
-    let mut named: Vec<String> = Vec::new();
-    for caps in cd_re().captures_iter(command).flatten() {
-        if let Some(m) = caps.get(1) {
-            named.push(m.as_str().to_string());
-        }
-    }
-    for caps in git_c_re().captures_iter(command) {
-        if let Some(m) = caps.get(1) {
-            named.push(m.as_str().to_string());
-        }
-    }
-    for target in named {
-        let target = target.trim().trim_matches(|c| c == '\'' || c == '"');
-        if target.is_empty() || target == "-" || target.contains('$') {
-            continue;
-        }
-        let expanded = expanduser(target, home);
-        let resolved = if Path::new(&expanded).is_absolute() { PathBuf::from(&expanded) } else { cwd.join(&expanded) };
-        let resolved = normpath(&resolved);
-        if resolved.is_dir() {
-            return Some(resolved);
-        }
+    if let Some(moved) = cd_hint(command, cwd, home) {
+        return Some(moved);
     }
     for found in path_token().find_iter(command) {
         // a setting's value (`CORK_HOME=/elsewhere cork land`) is
@@ -941,6 +956,32 @@ EOF"##;
         assert_eq!(dir_hint(&format!("COLLIDE_HOME={} make", home.display()), cwd, "/nowhere"), None);
         assert_eq!(dir_hint(&format!("ls {}", app.display()), cwd, "/nowhere"), Some(app.clone()));
         assert_eq!(dir_hint(&format!("cd {} && make", app.display()), cwd, "/nowhere"), Some(app.clone()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A session in one repo works in another checkout only when its command
+    /// moves there (`cd`, `pushd`, `git -C`); a path it names stays put.
+    #[test]
+    fn a_command_works_where_it_moves_to_never_where_a_path_points() {
+        let base = std::env::temp_dir().join(format!("cork-cd-hint-{}", std::process::id()));
+        let app = base.join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("src").join("lib.rs"), "").unwrap();
+        let cwd = Path::new("/");
+        assert_eq!(cd_hint(&format!("cd {} && cargo test", app.display()), cwd, "/nowhere"), Some(app.clone()));
+        assert_eq!(cd_hint(&format!("git -C {} status", app.display()), cwd, "/nowhere"), Some(app.clone()));
+        assert_eq!(cd_hint(&format!("pushd {}/src && make", app.display()), cwd, "/nowhere"), Some(app.join("src")));
+        assert_eq!(cd_hint(&format!("cd {} && make", base.display()), &app, "/nowhere"), Some(base.clone()));
+        // each move from where the last one left it: there and back is no move
+        assert_eq!(cd_hint("cd src && cd .. && tsx scripts/gen.ts", &app, "/nowhere"), None);
+        assert_eq!(cd_hint(&format!("cd {} && cd src && make", app.display()), cwd, "/nowhere"), Some(app.join("src")));
+        // named, not moved to
+        assert_eq!(cd_hint(&format!("ls {}", app.display()), cwd, "/nowhere"), None);
+        assert_eq!(cd_hint(&format!("cat {}/src/lib.rs", app.display()), cwd, "/nowhere"), None);
+        assert_eq!(cd_hint(&format!("CORK_HOME={} make", app.display()), cwd, "/nowhere"), None);
+        // nowhere that exists, or not known until it runs
+        assert_eq!(cd_hint(&format!("cd {}/gone && ls", base.display()), cwd, "/nowhere"), None);
+        assert_eq!(cd_hint("cd $OTHER && ls", cwd, "/nowhere"), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
