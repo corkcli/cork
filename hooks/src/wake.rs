@@ -509,6 +509,12 @@ pub fn run(env: &Env) -> i32 {
     0
 }
 
+/// Whether a session's prompt is the one Cork wrote to wake it ([`prompt`]),
+/// not one its person typed.
+pub fn is_wake_prompt(said: &str) -> bool {
+    said.trim_start().starts_with("Cork started you:")
+}
+
 /// What the woken agent is told.
 pub fn prompt(message: &Value, collide: &str) -> String {
     let from = text(message, "from");
@@ -988,6 +994,13 @@ mod tests {
         assert!(said.contains("---\nadd retries to fetch()\n---"));
         assert!(said.contains("do not push"));
         assert!(said.contains("`/c message --to bob@x.com \"<what you did, or why not>\" && /c ack m1`"));
+    }
+
+    #[test]
+    fn the_wake_prompt_is_known_as_corks_not_the_persons() {
+        let said = prompt(&json!({"id": "m1", "from": "bob@x.com", "message": "add retries to fetch()"}), "/c");
+        assert!(is_wake_prompt(&said));
+        assert!(!is_wake_prompt("Cork is great, add retries to fetch() in api.ts"));
     }
 
     #[test]

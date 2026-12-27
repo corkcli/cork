@@ -58,6 +58,7 @@ pub mod login;
 pub mod machine;
 pub mod room;
 pub mod score;
+pub mod asks;
 pub mod ways;
 pub mod evals;
 pub mod mapcheck;
