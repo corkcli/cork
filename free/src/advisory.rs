@@ -648,10 +648,12 @@ mod hooked_client_tests {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let caller = caller();
         let cfg = Advisory { dashboard_url: "https://corkcli.com/dashboard".into(), public_url: String::new() };
-        // the person's machine has reported through its hooks, and a
-        // teammate wrote to them
+        // the person's machine has reported through its hooks, and another
+        // of their sessions wrote to them: a message every plan delivers (in
+        // the cloud build this workspace, with no plan, is on Free, which
+        // keeps a teammate's message back until it upgrades)
         crate::mark_hooks_seen(&store, &caller.scope, &caller.user_id);
-        crate::agenttools::send_agent_message(&store, &caller.scope, "bob", "kevin", "the schema moved to v2", CLAUDE_CODE);
+        crate::agenttools::send_agent_message(&store, &caller.scope, "kevin#s2", "kevin", "the schema moved to v2", CLAUDE_CODE);
 
         let mut hooked = json!({});
         apply_hooks_live(&store, &caller, CLAUDE_CODE, &mut hooked);
