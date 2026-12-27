@@ -123,6 +123,15 @@ fn run_inner(stdin_data: &str, env: &Env, notice: &mut String) -> (i32, String) 
             *notice = line;
         }
     }
+    // where a shell command works: another checkout it moves to (`cd
+    // ~/code/api && …`, shell::cd_hint), whose folder its relative paths are
+    // then read from; else the session's folder and repo, as always
+    let project_dir = config::get(env, "CLAUDE_PROJECT_DIR");
+    let project = (!project_dir.is_empty()).then(|| PathBuf::from(&project_dir));
+    let moved = if SHELL_TOOLS.contains(&tool.as_str()) { shell::cd_hint(&text(&tool_input, "command"), &cwd, &config::get(env, "HOME")) } else { None };
+    let own_root = config::find_repo_root(&[Some(cwd.clone()), project.clone()]);
+    let moved_root = moved.as_ref().and_then(|m| config::find_repo_root(&[Some(m.clone())])).filter(|r| Some(r) != own_root.as_ref());
+    let here = if moved_root.is_some() { moved.clone().unwrap_or_else(|| cwd.clone()) } else { cwd.clone() };
     // a shell command that may write: the tree just before it runs, so the
     // report credits it with what it changed and nothing a teammate in this
     // checkout did meanwhile (shellrun.rs)
@@ -130,31 +139,30 @@ fn run_inner(stdin_data: &str, env: &Env, notice: &mut String) -> (i32, String) 
         let command = text(&tool_input, "command");
         let session = text(&hook_input, "session_id");
         if !session.is_empty() && !command.trim().is_empty() && !command.contains("*** ") && !shell::read_only(&command) {
-            if let Some(root) = crate::shellrun::root_for(&cwd, env) {
+            if let Some(root) = crate::shellrun::root_for(&here, env) {
                 let call = crate::shellrun::call_key(&text(&hook_input, "tool_use_id"), &command);
                 let background = tool_input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::shellrun::begin(&root, &session, &call, &command, &cwd, background, env);
+                    crate::shellrun::begin(&root, &session, &call, &command, &here, background, env);
                 }));
             }
         }
     }
-    let mut targets = edit_targets(&tool_input, &cwd, &tool);
+    let mut targets = edit_targets(&tool_input, &here, &tool);
     // what the journal copies first: a shell command's moves and appends too,
     // which the gate itself never holds
     let shell = SHELL_TOOLS.contains(&tool.as_str()) && !text(&tool_input, "command").contains("*** ");
-    let mut touched = if shell { shell::shell_touch_paths(&text(&tool_input, "command"), &cwd) } else { targets.clone() };
+    let mut touched = if shell { shell::shell_touch_paths(&text(&tool_input, "command"), &here) } else { targets.clone() };
     if touched.is_empty() {
         return (0, String::new());
     }
 
-    let project_dir = config::get(env, "CLAUDE_PROJECT_DIR");
-    let project = (!project_dir.is_empty()).then(|| PathBuf::from(&project_dir));
-    // a shell command belongs to the repo the session works in, and a path
-    // it names outside that repo is not that repo's activity, nor another
-    // repo's (Study 9: agents in their own clones were gated against, and
-    // reported into, the checkout their commands' paths pointed into)
-    let session_root = if shell { config::find_repo_root(&[Some(cwd.clone()), project.clone()]) } else { None };
+    // a shell command belongs to the repo it works in: the session's, or the
+    // other checkout it moves to (`moved_root`). A path it only names outside
+    // that repo is not that repo's activity, nor another repo's (Study 9:
+    // agents in their own clones were gated against, and reported into, the
+    // checkout their commands' paths pointed into)
+    let session_root = if shell { moved_root.or(own_root) } else { None };
     if let Some(own) = &session_root {
         touched.retain(|t| config::rel_path(t, own).is_some());
         targets.retain(|t| config::rel_path(t, own).is_some());

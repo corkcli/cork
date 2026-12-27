@@ -2258,9 +2258,18 @@ fn run_event(stdin_data: &str, env: &Env) -> i32 {
             // Study 9: agents in their own clones named paths inside another
             // checkout (Cork's landing command carries CORK_HOME), and
             // were reported into, and heard from, that other repo.
+            //
+            // A session in a repo takes only where its command moves to
+            // (`cd`, `pushd`, `git -C`): run in another checkout, the
+            // command is that repo's work, and its feed shows it. Agents
+            // working in a teammate repo's worktree from here had every
+            // test, commit and scripted edit filed under this one.
             .or_else(|| {
-                (SHELL_TOOLS.contains(&tool.as_str()) && session_root.is_none())
-                    .then(|| shell::dir_hint(&text(&tool_input, "command"), &cwd, &config::get(env, "HOME")))
+                SHELL_TOOLS.contains(&tool.as_str())
+                    .then(|| {
+                        let (command, home) = (text(&tool_input, "command"), config::get(env, "HOME"));
+                        if session_root.is_none() { shell::dir_hint(&command, &cwd, &home) } else { shell::cd_hint(&command, &cwd, &home) }
+                    })
                     .flatten()
             })
     };
@@ -2751,7 +2760,12 @@ fn run_event(stdin_data: &str, env: &Env) -> i32 {
         let sync_note = crate::prompt::join_notes(&[&sync_note, &crate::prompt::grep_companion(&command, &cfg, &root, budget_left(), &session_id, !worker.is_empty(), env)]);
         // what the command DISPLAYED joins the map, the way a Read does:
         // one file as a single observation, several as a batch
-        let shown: Vec<Value> = shell::shell_read_targets(&command, &cwd, &root)
+        // read from where the command works when it moved to another
+        // checkout (`cd ~/code/api && cat src/x.rs`), else the session's folder
+        let worked_in = shell::cd_hint(&command, &cwd, &config::get(env, "HOME"))
+            .filter(|_| session_root.as_ref() != Some(&root))
+            .unwrap_or_else(|| cwd.clone());
+        let shown: Vec<Value> = shell::shell_read_targets(&command, &worked_in, &root)
             .iter()
             .filter_map(|full| {
                 let rel = config::rel_path(full, &root)?;
@@ -3219,7 +3233,10 @@ pub fn spawn_started(cwd: &Path, session: &str, command: &str, transcript: &str,
 /// this command now. Silent, short budget, nothing printed.
 pub fn started_command(args: &[String], env: &Env) -> i32 {
     let (Some(cwd), Some(session), Some(command)) = (args.get(1), args.get(2), args.get(3)) else { return 0 };
-    let Some(root) = config::find_repo_root(&[Some(PathBuf::from(cwd))]) else { return 0 };
+    // where the command moves to first (`cd ~/code/api && …`), as the report
+    // after it is rooted
+    let moved = shell::cd_hint(command, Path::new(cwd), &config::get(env, "HOME"));
+    let Some(root) = config::find_repo_root(&[moved, Some(PathBuf::from(cwd))]) else { return 0 };
     let cfg = config::config(Some(&root), env);
     if !cfg.usable() {
         return 0;
