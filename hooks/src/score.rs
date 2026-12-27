@@ -103,6 +103,10 @@ pub(crate) struct Prompt {
     pub(crate) thanks: bool,
     /// its first words, for the sheet's writer (never sent to Cork)
     pub(crate) text: String,
+    /// the kinds of concrete thing it names, and the engineering words it
+    /// uses (asks.rs)
+    pub(crate) anchors: Vec<&'static str>,
+    pub(crate) terms: Vec<&'static str>,
 }
 
 /// The person turning the agent around or stopping it, and what the agent
@@ -225,13 +229,16 @@ fn action_of(name: &str, input: &Value) -> (String, String) {
     }
 }
 
-fn prompt_of(text: &str, ts: f64, first: bool) -> Prompt {
+pub(crate) fn prompt_of(text: &str, ts: f64, first: bool) -> Prompt {
+    let ask = crate::asks::read(text);
     Prompt {
         ts,
         words: text.split_whitespace().count(),
         redirect: !first && is_redirect(text),
         thanks: is_thanks(text),
         text: text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(PROMPT_CHARS).collect(),
+        anchors: ask.anchors,
+        terms: ask.terms,
     }
 }
 
@@ -367,7 +374,8 @@ fn read_claude(path: &Path) -> Option<Session> {
                 if said.trim_start().starts_with("[Request interrupted") {
                     s.interrupts += 1;
                     s.corrections.push(Correction { ts, after: last_action.0.clone(), path: last_action.1.clone(), said: String::new(), interrupt: true });
-                } else if !not_typed(&said) {
+                // Cork's own wake prompt is no prompt of the person's
+                } else if !not_typed(&said) && !crate::wake::is_wake_prompt(&said) {
                     let first = s.prompts.is_empty();
                     let prompt = prompt_of(&said, ts, first);
                     // a turnaround, or what they said right after stopping it
@@ -422,7 +430,7 @@ fn read_codex(path: &Path) -> Option<Session> {
                     "message" if text(&payload, "role") == "user" => {
                         let said: String = payload.get("content").and_then(Value::as_array).into_iter().flatten()
                             .map(|b| text(b, "text")).collect::<Vec<_>>().join(" ");
-                        if !not_typed(&said) {
+                        if !not_typed(&said) && !crate::wake::is_wake_prompt(&said) {
                             let first = s.prompts.is_empty();
                             let prompt = prompt_of(&said, ts, first);
                             let stopped = s.corrections.last().is_some_and(|c| c.interrupt && c.said.is_empty() && c.ts >= ts - 600.0);
@@ -852,7 +860,7 @@ fn add_my_cards(view: &mut CorkView, undone: &mut (u64, u64), evals: &Value, me_
 /// the inputs). Each is 0 to 100; an axis without its inputs is left out of
 /// the total rather than guessed.
 pub const AXES: [(&str, &str); 5] = [
-    ("Steering", "first prompts with enough to go on (12+ words), and few mid-task turnarounds or interruptions"),
+    ("Steering", "first prompts with enough to go on (12+ words, or the exact file, function, status or error), asks that name the exact thing, and few mid-task turnarounds or interruptions"),
     ("Execution", "sessions that end with their tests passing after the last change, and tool calls that work"),
     ("Engineering", "sessions that change code and then run the tests, and changes no one had to undo"),
     ("Planning", "plan mode, and to-do lists on the longer sessions"),
@@ -863,15 +871,57 @@ fn share(n: u64, of: u64) -> Option<f64> {
     (of > 0).then(|| n as f64 / of as f64)
 }
 
+/// The asks in these sessions (prompts of `asks::ASK_WORDS` or more), and
+/// how many of them named something exact.
+fn exact_asks(main: &[&Session]) -> (u64, u64) {
+    let asks: Vec<&Prompt> = main.iter().flat_map(|s| s.prompts.iter()).filter(|p| p.words >= crate::asks::ASK_WORDS).collect();
+    (asks.len() as u64, asks.iter().filter(|p| !p.anchors.is_empty()).count() as u64)
+}
+
+/// How you ask, for the report: the asks, those that named something
+/// exact, each kind of thing named (prompts that named it), and the
+/// engineering words used, most used first. Read here and shown here (and
+/// to the sheet's writer); the week sent to Cork carries only Steering's
+/// counts.
+fn how_you_ask(main: &[&Session]) -> Value {
+    let (asks, exact) = exact_asks(main);
+    let prompts: Vec<&Prompt> = main.iter().flat_map(|s| s.prompts.iter()).collect();
+    let mut named: Vec<(&str, usize)> = crate::asks::KINDS.iter()
+        .map(|(kind, label)| (*label, prompts.iter().filter(|p| p.anchors.contains(kind)).count()))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    named.sort_by(|a, b| b.1.cmp(&a.1));
+    let named: Vec<Value> = named.iter().map(|(label, n)| json!({"what": label, "prompts": n})).collect();
+    let mut terms: BTreeMap<&str, u64> = BTreeMap::new();
+    for term in prompts.iter().flat_map(|p| p.terms.iter()) {
+        *terms.entry(term).or_default() += 1;
+    }
+    let mut terms: Vec<(&str, u64)> = terms.into_iter().collect();
+    terms.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    json!({
+        "asks": asks, "exact": exact, "named": named, "terms_in_all": terms.len(),
+        "terms": terms.iter().take(12).map(|(term, n)| json!({"term": term, "prompts": n})).collect::<Vec<_>>(),
+    })
+}
+
 /// The five axes, each with its score and the counts behind it.
 fn axes(main: &[&Session], git: &Shipping, cork: &CorkView) -> Vec<(String, Option<f64>, String)> {
     let first_prompts: Vec<&Prompt> = main.iter().filter_map(|s| s.prompts.first()).collect();
     let all_prompts: u64 = main.iter().map(|s| s.prompts.len() as u64).sum();
     let later: u64 = all_prompts.saturating_sub(first_prompts.len() as u64);
     let turnarounds: u64 = main.iter().map(|s| s.prompts.iter().filter(|p| p.redirect).count() as u64 + s.interrupts).sum();
-    let specific = first_prompts.iter().filter(|p| p.words >= 12).count() as u64;
+    // a short first prompt that names the exact thing has enough to go on
+    let specific = first_prompts.iter().filter(|p| p.words >= 12 || !p.anchors.is_empty()).count() as u64;
+    // asks (not "yes, go on") that name a file, a function, a status, an
+    // error or a command: half of them is full marks, as an engineer's asks
+    // run (asks.rs)
+    let (asks, exact) = exact_asks(main);
+    let named = share(exact, asks);
     let steering = match (share(specific, first_prompts.len() as u64), share(turnarounds, later.max(turnarounds))) {
-        (Some(spec), turn) => Some(100.0 * (0.4 * spec + 0.6 * (1.0 - turn.unwrap_or(0.0)))),
+        (Some(spec), turn) => Some(100.0 * match named {
+            Some(n) => 0.3 * spec + 0.2 * (n / 0.5).min(1.0) + 0.5 * (1.0 - turn.unwrap_or(0.0)),
+            None => 0.4 * spec + 0.6 * (1.0 - turn.unwrap_or(0.0)),
+        }),
         _ => None,
     };
 
@@ -917,8 +967,8 @@ fn axes(main: &[&Session], git: &Shipping, cork: &CorkView) -> Vec<(String, Opti
     let pct = |v: Option<f64>| v.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "n/a".into());
     vec![
         ("Steering".into(), steering, format!(
-            "{} of first prompts had 12+ words; {} turnarounds or interruptions in {} later prompts",
-            pct(share(specific, first_prompts.len() as u64)), turnarounds, later)),
+            "{} of first prompts had 12+ words or named the exact thing; {} of {asks} asks named a file, function, status, error or command; {} turnarounds or interruptions in {} later prompts",
+            pct(share(specific, first_prompts.len() as u64)), pct(named), turnarounds, later)),
         ("Execution".into(), execution, format!(
             "{green} of {} sessions that changed code and tested it ended green; {} of tool calls worked",
             tested.len(), pct(tool_ok))),
@@ -944,7 +994,7 @@ fn axes(main: &[&Session], git: &Shipping, cork: &CorkView) -> Vec<(String, Opti
 /// The tip for an axis that came out low.
 fn tip(axis: &str) -> &'static str {
     match axis {
-        "Steering" => "Put what done looks like in the first prompt (the files, the behaviour, how to check it): fewer turnarounds later.",
+        "Steering" => "Put what done looks like in the first prompt, and name the exact thing: the file and function, the status code or error you saw, the command that fails. Fewer turnarounds later.",
         "Execution" => "End each task with the tests green: ask the agent to run them after its last change, or set the repo's check (verify) so Cork runs it after every write.",
         "Engineering" => "Have the agent run the tests before it calls a change done, and look at what got undone under Your record.",
         "Planning" => "Start the bigger tasks in plan mode (shift+tab in Claude Code) and let the agent keep a to-do list.",
@@ -2055,6 +2105,7 @@ pub fn run(args: &[String], env: &Env) -> i32 {
 
     let axes = axes(&main, &git, &cork);
     let (total, edges) = total_and_edge(&axes);
+    let asking = how_you_ask(&main);
     let cork_type = cork.habits.get("type").cloned().unwrap_or(Value::Null);
     let kept = kept_weeks(env);
     let weeks: Vec<(String, Value)> = kept.get("weeks").and_then(Value::as_object).into_iter().flatten()
@@ -2070,6 +2121,7 @@ pub fn run(args: &[String], env: &Env) -> i32 {
         "type": cork_type,
         "axes": axes.iter().map(|(a, s, why)| json!({"axis": a, "score": s.map(f64::round), "from": why})).collect::<Vec<_>>(),
         "growth_edge": edges.iter().map(|(a, t)| json!({"axis": a, "tip": t})).collect::<Vec<_>>(),
+        "asks": asking,
         "agents": {
             "sessions": main.len(), "subagents": subagents, "tools": tools, "agent_hours": active / 3600.0, "longest_s": longest,
             "most_at_once": at_once, "models": models, "prompts": prompts.len(), "short_prompts": short,
@@ -2180,6 +2232,26 @@ pub fn run(args: &[String], env: &Env) -> i32 {
                 let moved: Vec<String> = moved.iter().map(|m| if m.contains(" up ") { paint.green(&format!("▲ {m}")) } else { paint.red(&format!("▼ {m}")) }).collect();
                 page.row("Last week", &moved.join(", "), 15);
             }
+        }
+    }
+
+    // what your asks name, and the words you use: Steering counts the first
+    let asks = asking["asks"].as_u64().unwrap_or(0);
+    if asks > 0 {
+        page.heading("How you ask", "what your prompts name, read on this machine");
+        let exact = asking["exact"].as_u64().unwrap_or(0);
+        page.row("Exact", &format!("{:.0}% of {asks} asks named the thing to look at: a file, a function, a status, an error, a command", 100.0 * exact as f64 / asks as f64), 15);
+        let named: Vec<String> = asking["named"].as_array().into_iter().flatten()
+            .map(|n| format!("{} {}", text(n, "what"), n["prompts"].as_u64().unwrap_or(0))).collect();
+        if !named.is_empty() {
+            page.row("Named", &named.join(" · "), 15);
+        }
+        let terms: Vec<String> = asking["terms"].as_array().into_iter().flatten().take(8)
+            .map(|t| format!("{} {}", text(t, "term"), t["prompts"].as_u64().unwrap_or(0))).collect();
+        if !terms.is_empty() {
+            let all = asking["terms_in_all"].as_u64().unwrap_or(0);
+            let more = if all as usize > terms.len() { format!(" · {all} in all") } else { String::new() };
+            page.row("Code words", &format!("{}{more}", terms.join(" · ")), 15);
         }
     }
 
@@ -2434,6 +2506,36 @@ mod tests {
         // 9 of 10 blocks adapted to; 3 of 4 merges without a conflict fix
         assert!((by("Coordination") - 100.0 * (0.6 * 0.9 + 0.4 * 0.75)).abs() < 0.01);
         assert!(scored.iter().all(|(_, _, why)| !why.is_empty()), "every axis says what it came from");
+    }
+
+    #[test]
+    fn steering_credits_asks_that_name_the_exact_thing() {
+        let session = |first: &str, later: &str| {
+            let mut s = Session { prompts: vec![prompt_of(first, 1.0, true), prompt_of(later, 2.0, false)], tool_calls: 4, ..Default::default() };
+            s.start = 1.0;
+            s.end = 9.0;
+            s
+        };
+        let steering = |s: &Session| {
+            let scored = axes(&[s], &Shipping::default(), &CorkView::default());
+            scored.into_iter().find(|(a, _, _)| a == "Steering").and_then(|(_, score, why)| score.map(|v| (v, why))).unwrap()
+        };
+        // the same length and no turnarounds: only what the asks name differs
+        let exact = session("the 409 from POST /api/claim", "now make claim_lease() retry with backoff when it sees one");
+        let vague = session("the claim thing is broken", "now make it try again a bit later when that happens again");
+        let (exact_score, why) = steering(&exact);
+        let (vague_score, _) = steering(&vague);
+        // a short first prompt that names a route and a status has enough to go on
+        assert!((exact_score - 100.0).abs() < 0.01, "{exact_score}");
+        assert!((vague_score - 100.0 * (0.3 * 0.0 + 0.2 * 0.0 + 0.5)).abs() < 0.01, "{vague_score}");
+        assert!(why.contains("100% of 1 asks named"), "{why}");
+
+        let asking = how_you_ask(&[&exact, &vague]);
+        assert_eq!((asking["asks"].as_u64(), asking["exact"].as_u64()), (Some(2), Some(1)));
+        assert_eq!(asking["terms"], json!([{"term": "backoff", "prompts": 1}, {"term": "retry", "prompts": 1}]));
+        // the week sent to Cork says how many, never what was named or said
+        let week = week_numbers(&[&exact], &Shipping::default(), &CorkView::default());
+        assert!(!week.to_string().contains("backoff") && !week.to_string().contains("claim"), "{week}");
     }
 
     fn home(name: &str) -> (PathBuf, Env) {
