@@ -15,7 +15,7 @@ how they work, what works, where sessions slip, and three things to try.
 Run this in a shell, with a 10-minute timeout (it takes a few minutes):
 
 ```sh
-cork eval --write
+cork evaluate --write
 ```
 
 It runs the user's own agent on their own plan, with no tools and no hooks,
@@ -24,7 +24,7 @@ and prints the sheet. Show the sheet to the user as it is.
 ## Keep it in Cork
 
 - When the user asked to keep, store or save it in Cork, run
-  `cork eval --write --save` instead: it writes the eval and keeps it for
+  `cork evaluate --write --save` instead: it writes the eval and keeps it for
   the Cork server this machine signs in to, where everyone in the server can
   read it (a repo eval: those with access to the repo).
 - Where and what about: add `--server NAME` for another server;
@@ -34,21 +34,21 @@ and prints the sheet. Show the sheet to the user as it is.
 - Saved, its rules go to their own agents' sessions in that server or repo;
   shared, to their teammates' agents there too, and those agents coach each
   person to ask the way the rules say.
-- After a plain `--write`, offer that once. On a yes, run `cork eval --save`
+- After a plain `--write`, offer that once. On a yes, run `cork evaluate --save`
   to keep the sheet just written.
-- `cork eval --share` (with the same `--server` / `--repo`) has their
-  teammates' agents there work by its rules; `cork eval --unshare` takes
+- `cork evaluate --share` (with the same `--server` / `--repo`) has their
+  teammates' agents there work by its rules; `cork evaluate --unshare` takes
   that back. Share only when they ask.
 - Without a Cork account the sheet stays on the machine; `cork login` adds
   one.
 
 ## See it, or change it
 
-- To see the whole eval kept on Cork (both parts), run `cork eval --show` and show it as it is. Add `--server NAME` or `--repo REPO` for one kept elsewhere; it lists the others.
-- To change it, run `cork eval --edit`: it writes the eval's two parts as Markdown text files and prints their paths. Edit them as the user asked with your edit tools: part one says how they work with agents; part two is the rules, one numbered rule a line with its evidence in brackets. Show them what changed, then run `cork eval --save` to upload the edited text in place of the copy on Cork.
+- To see the whole eval kept on Cork (both parts), run `cork evaluate --show` and show it as it is. Add `--server NAME` or `--repo REPO` for one kept elsewhere; it lists the others.
+- To change it, run `cork evaluate --edit`: it writes the eval's two parts as Markdown text files and prints their paths. Edit them as the user asked with your edit tools: part one says how they work with agents; part two is the rules, one numbered rule a line with its evidence in brackets. Show them what changed, then run `cork evaluate --save` to upload the edited text in place of the copy on Cork.
 
 For the numbers alone (the score, its weeks, their agents' record in each
-repo), run `cork eval` and summarize it in a few lines.
+repo), run `cork evaluate` and summarize it in a few lines.
 
 The program is Cork's machine install, `~/.cork/bin/cork` (`cork` on the
 PATH in a shell opened after the install). If it is not there, Cork is not

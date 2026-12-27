@@ -866,6 +866,20 @@ def test_the_binary_starts_fast(tmp_path, fake_server, capsys):
     assert rust < 100
 
 
+# ----------------------------------------------------------- cork evaluate
+
+def test_cork_evaluate_is_cork_eval(tmp_path):
+    # the plugin's skills run `cork evaluate`: the Claude plugin directory
+    # reads a command that starts `eval` as the shell's eval
+    home = tmp_path / "home"
+    home.mkdir()
+    env = env_for(home, tmp_path)
+    answers = {name: run_rust(name, "", tmp_path, env, "--show") for name in ("eval", "evaluate", "score")}
+    assert "no eval yet" in answers["eval"].stdout, answers["eval"].stdout
+    for name, answer in answers.items():
+        assert (answer.returncode, answer.stdout) == (answers["eval"].returncode, answers["eval"].stdout), name
+
+
 # ---------------------------------------------------- the pre-commit gate
 
 def git_repo(root: Path) -> None:

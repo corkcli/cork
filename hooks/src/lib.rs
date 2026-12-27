@@ -250,8 +250,10 @@ pub fn run(args: Vec<String>) -> ! {
         "room" => room::run(&args[1..], &env),
         "comms" => room::comms(&args[1..], &env),
         "evals" => evals::run(&args[1..], &env),
-        // the report was `cork score` (and its record `cork evals`) until it became `cork eval`
-        "eval" | "score" => score::run(&args[1..], &env),
+        // the report was `cork score` (and its record `cork evals`) until it became `cork eval`;
+        // the plugin's skills say `cork evaluate`, because the Claude plugin directory's
+        // scan reads a command that starts `eval` as the shell's eval
+        "eval" | "evaluate" | "score" => score::run(&args[1..], &env),
         "eval-weeks" => score::weeks_command(&env),
         "scip" => scip::command(&args[1..], &env),
         "merge-file" => mergefile::driver(&args[1..], &env),
