@@ -45,7 +45,7 @@ and prints the sheet. Show the sheet to the user as it is.
 ## See it, or change it
 
 - To see the whole eval kept on Cork (both parts), run `cork eval --show` and show it as it is. Add `--server NAME` or `--repo REPO` for one kept elsewhere; it lists the others.
-- To change it, run `cork eval --edit`: it puts the copy kept on Cork into two files on this machine and prints their paths. Make the change the user asked for there with your edit tools: part one says how they work with agents; part two is the rules, one numbered rule a line with its evidence in brackets. Show them what changed, then run `cork eval --save` to replace the copy on Cork.
+- To change it, run `cork eval --edit`: it writes the eval's two parts as Markdown text files and prints their paths. Edit them as the user asked with your edit tools: part one says how they work with agents; part two is the rules, one numbered rule a line with its evidence in brackets. Show them what changed, then run `cork eval --save` to upload the edited text in place of the copy on Cork.
 
 For the numbers alone (the score, its weeks, their agents' record in each
 repo), run `cork eval` and summarize it in a few lines.
