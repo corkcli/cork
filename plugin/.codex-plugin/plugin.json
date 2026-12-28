@@ -11,12 +11,16 @@
   "license": "MIT",
   "keywords": [
     "multi-agent",
+    "agent-coordination",
     "coordination",
     "coding-agents",
+    "parallel-agents",
+    "multiplayer",
     "hooks",
     "mcp",
     "claude-code",
     "codex",
+    "cursor",
     "merge-conflicts"
   ],
   "skills": "./skills/",

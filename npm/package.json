@@ -1,7 +1,7 @@
 {
   "name": "corkcli",
-  "version": "2.0.5",
-  "description": "Cork: your coding agents (Claude Code, Codex, Cursor) working as a team. One command installs it for every repo on your machine.",
+  "version": "2.0.6",
+  "description": "Cork: run multiple AI coding agents (Claude Code, Codex, Cursor) on one repo without conflicts. Agent coordination on one machine or across a team. One command installs it for every repo on your machine.",
   "bin": {
     "corkcli": "bin/cork.js",
     "cork": "bin/cork.js",
@@ -22,8 +22,15 @@
     "codex",
     "cursor",
     "mcp",
+    "mcp-server",
     "ai-agents",
+    "coding-agents",
     "multi-agent",
+    "parallel-agents",
+    "agent-coordination",
+    "merge-conflicts",
+    "git-worktree",
+    "multiplayer",
     "collaboration"
   ],
   "homepage": "https://corkcli.com",
