@@ -2,7 +2,7 @@
   "name": "cork",
   "displayName": "Cork — Live Agent Awareness",
   "description": "See where your teammates' AI agents (and humans) are editing, right in your gutter — with conflicts flagged before you write into them.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "corkcli",
   "license": "MIT",
   "repository": {
@@ -12,7 +12,7 @@
   },
   "engines": { "vscode": "^1.85.0" },
   "categories": ["Other", "SCM Providers"],
-  "keywords": ["collaboration", "ai agents", "merge conflicts", "mcp", "cork", "corkcli", "collide"],
+  "keywords": ["claude code", "codex", "cursor", "ai agents", "coding agents", "multi-agent", "agent coordination", "parallel agents", "merge conflicts", "mcp", "collaboration", "cork", "corkcli", "collide"],
   "activationEvents": ["onStartupFinished"],
   "main": "./out/extension.js",
   "contributes": {
