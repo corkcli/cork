@@ -35,6 +35,8 @@ const AGENT_TOKENS_TTL_S: f64 = 7.0 * 86400.0;
 const LIMIT_TTL_S: f64 = 6.0 * 3600.0;
 const MAX_PATH: usize = 300;
 const MAX_NOTE: usize = 200;
+/// The longest model or provider name kept from what a caller says it is.
+const MAX_NAME: usize = 80;
 /// A closing message keeps its first two sentences (`first_sentences`), up
 /// to this many characters for a run-on one.
 pub const MAX_DONE: usize = 600;
@@ -731,6 +733,16 @@ pub fn reach_of(store: &Store, workspace: &str, user: &str) -> Value {
 /// agent appears on the dashboard the moment it does anything. Never clobbers
 /// a richer, fresher read or edit marker from the hooks.
 pub fn touch_presence(store: &Store, scope: &str, user: &str, session: &str, agent: &str, via: &str) {
+    touch_presence_as(store, scope, user, session, agent, "", "", via);
+}
+
+/// `touch_presence` from a caller that said which model it is and who makes
+/// it (an MCP agent's `model` and `provider`): the dashboard draws an agent
+/// as its maker's character from these, and with neither it is a stranger.
+#[allow(clippy::too_many_arguments)]
+pub fn touch_presence_as(
+    store: &Store, scope: &str, user: &str, session: &str, agent: &str, model: &str, provider: &str, via: &str,
+) {
     let key = focus_key(scope, user, session);
     let stamp = now();
     if let Some(existing) = store.eph_get(&key) {
@@ -738,17 +750,42 @@ pub fn touch_presence(store: &Store, scope: &str, user: &str, session: &str, age
             return;
         }
     }
+    let model = clip(model.trim(), MAX_NAME);
+    let provider = clip(provider.trim(), MAX_NAME);
     let mut marker = identity(scope, user, session);
     marker.insert("path".into(), json!(""));
     marker.insert("action".into(), json!("working"));
     marker.insert("agent".into(), json!(agent));
+    if !model.is_empty() {
+        marker.insert("model".into(), json!(model));
+    }
+    if !provider.is_empty() {
+        marker.insert("provider".into(), json!(provider));
+    }
     marker.insert("ts".into(), json!(stamp));
     let _ = store.eph_set(&key, &Value::Object(marker), Some(FOCUS_TTL_S));
     // the week-long row too: an
     // agent that only ever called the protocol still has a last action, and
     // without this it vanished from the Now panel after three minutes
-    note_last_action(store, scope, user, session, "working", "", agent, "", &Effort::default(), "", "", via, "");
+    note_last_action(store, scope, user, session, "working", "", agent, &model, &Effort::default(), "", "", via, "");
+    note_provider(store, scope, user, session, &provider);
     nudge_workspace(store, scope);
+}
+
+/// Who makes an agent's model, put on its last action: the week-long row, so
+/// the agent is drawn as its maker's character after its marker is gone. A
+/// step written after replaces the row and drops it until the next call that
+/// says it again.
+pub fn note_provider(store: &Store, scope: &str, user: &str, session: &str, provider: &str) {
+    let provider = clip(provider.trim(), MAX_NAME);
+    if provider.is_empty() {
+        return;
+    }
+    let key = last_action_key(scope, user, session);
+    if let Some(Value::Object(mut record)) = store.eph_get(&key) {
+        record.insert("provider".into(), json!(provider));
+        let _ = store.eph_set(&key, &Value::Object(record), Some(LAST_ACTION_TTL_S));
+    }
 }
 
 pub struct PresenceInput<'a> {

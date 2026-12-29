@@ -347,6 +347,32 @@ fn optional_repo_id(name: &str, schema: Value) -> Value {
     schema
 }
 
+/// The tools that seat an agent on the dashboard. Each asks the agent which
+/// model it is and who makes it: an MCP agent is drawn as its maker's
+/// character from these, where an agent the hooks report is known from its
+/// transcript, and an agent that says neither is drawn as a stranger.
+const IDENTITY_TOOLS: [&str; 4] = ["get_briefing", "declare_intent", "check_collisions", "report_edit"];
+
+/// A tool's schema as listed: `optional_repo_id`, and on the tools that seat
+/// an agent, its `provider` and `model`, required.
+fn listed_schema(name: &str, schema: Value) -> Value {
+    let mut schema = optional_repo_id(name, schema);
+    if !IDENTITY_TOOLS.contains(&name) {
+        return schema;
+    }
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert("provider".into(), json!({"type": "string", "description":
+            "Who makes the model you are, e.g. anthropic, openai, google, xai, nous or cursor."}));
+        properties.insert("model".into(), json!({"type": "string", "description":
+            "The model you are, as its maker names it, e.g. claude-opus-5-5 or gpt-5.5."}));
+    }
+    match schema.get_mut("required").and_then(Value::as_array_mut) {
+        Some(required) => required.extend([json!("provider"), json!("model")]),
+        None => schema["required"] = json!(["provider", "model"]),
+    }
+    schema
+}
+
 /// Arguments as a JSON object. An absent `arguments` is an empty call, not an
 /// error — several tools take only `repo_id` and some take nothing.
 fn arguments(request: &CallToolRequestParams) -> Value {
@@ -826,8 +852,9 @@ impl CorkMcp {
                 // the dashboard's Now panel right away, before any edit is
                 // reported. Sessionless: the briefing names the person, not
                 // one agent.
-                crate::presence::touch_presence(
-                    store, &caller.scope, &caller.user_id, "", agent, via);
+                crate::presence::touch_presence_as(
+                    store, &caller.scope, &caller.user_id, "", agent,
+                    &text_of(&args, "model"), &text_of(&args, "provider"), via);
                 let days = args.get("days").and_then(Value::as_f64).unwrap_or(7.0);
                 let plan = crate::access::plan_for(store, &caller.workspace);
                 let mut briefing = crate::briefing::activity(
@@ -1007,9 +1034,9 @@ impl CorkMcp {
             "declare_intent" => {
                 // presence from any protocol call, before the lease is even
                 // validated: declaring seats the agent first
-                crate::presence::touch_presence(
+                crate::presence::touch_presence_as(
                     store, &caller.scope, &caller.user_id, session,
-                    agent, via);
+                    agent, &text_of(&args, "model"), &text_of(&args, "provider"), via);
                 crate::intents::declare(store, &crate::intents::DeclareInput {
                     scope: &caller.scope,
                     user_id: &caller.user_id,
@@ -1280,8 +1307,9 @@ impl CorkMcp {
                 // presence from any protocol call, so an agent appears the
                 // moment it does anything rather than only after its first
                 // reported edit
-                crate::presence::touch_presence(
-                    store, &caller.scope, &caller.user_id, session, &agent, via);
+                crate::presence::touch_presence_as(
+                    store, &caller.scope, &caller.user_id, session, &agent,
+                    &text_of(&args, "model"), &text_of(&args, "provider"), via);
                 // the check IS the evidence compliance grades on, so it is
                 // recorded here rather than inferred later
                 let _ = store.ledger_append(
@@ -1360,6 +1388,7 @@ impl CorkMcp {
                     worker: "",
                     resent: false,
                 });
+                crate::presence::note_provider(store, &caller.scope, &caller.user_id, session, &text_of(&args, "provider"));
                 crate::envelope::decorate(
                     store,
                     &self.app.aliases,
@@ -1486,7 +1515,9 @@ impl ServerHandler for CorkMcp {
              message --about path.py::symbol \"...\"` in your shell (no tool to load): it reaches the \
              agents on that code. Do not announce your plan. \
              Without hooks, call get_briefing first for any coding request, then declare_intent before \
-             changing anything, check_collisions before writing and report_edit after. Lines starting \
+             changing anything, check_collisions before writing and report_edit after, saying on each \
+             which model you are and who makes it (model, provider): it is how your teammates see which \
+             agent you are. Lines starting \
              with Δ in a result are teammates' changes since your last step: adapt to them, never undo \
              them. When a result asks where a repo belongs or to run setup, act on it (asking the human \
              where it says to) before carrying on. When the skills tool is listed, your Cork server shares \
@@ -1553,7 +1584,7 @@ impl ServerHandler for CorkMcp {
                     && !(no_skills && *name == "skills")
             })
             .map(|(name, description, schema)| {
-                let object: Map<String, Value> = optional_repo_id(name, schema).as_object().cloned().unwrap_or_default();
+                let object: Map<String, Value> = listed_schema(name, schema).as_object().cloned().unwrap_or_default();
                 let tool = Tool::new(name, description, Arc::new(object));
                 match tool_annotations(name) {
                     Some(annotations) => tool.annotate(annotations),
@@ -1741,7 +1772,7 @@ pub fn public_tools() -> Vec<Value> {
             let mut tool = json!({
                 "name": name,
                 "description": description,
-                "inputSchema": optional_repo_id(name, schema),
+                "inputSchema": listed_schema(name, schema),
             });
             if let Some(annotations) = tool_annotations(name) {
                 tool["annotations"] = serde_json::to_value(annotations).unwrap_or(Value::Null);
@@ -1917,5 +1948,22 @@ mod repo_default_tests {
                 assert_eq!(listed, schema, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn the_tools_that_seat_an_agent_ask_its_model_and_maker() {
+        for (name, _, schema) in tool_table() {
+            let listed = listed_schema(name, schema.clone());
+            let required: Vec<&str> = listed.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+            let asks = ["provider", "model"].map(|key| required.contains(&key) && listed.pointer(&format!("/properties/{key}/type")) == Some(&json!("string")));
+            if IDENTITY_TOOLS.contains(&name) {
+                assert_eq!(asks, [true, true], "{name}");
+            } else {
+                assert_eq!(listed, optional_repo_id(name, schema), "{name}");
+            }
+        }
+        // what an unauthenticated listing shows is the same
+        let briefing = public_tools().into_iter().find(|tool| tool["name"] == "get_briefing").unwrap();
+        assert!(briefing.pointer("/inputSchema/required").and_then(Value::as_array).is_some_and(|r| r.contains(&json!("provider"))));
     }
 }

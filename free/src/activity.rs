@@ -326,6 +326,8 @@ fn row(input: &RowInput, stamp: f64) -> Value {
         "current_path": current_path,
         "agent": agent,
         "model": model,
+        // who makes it, when the agent said so (an MCP agent's `provider`)
+        "provider": newest_with("provider"),
         "effort": effort.effort,
         "ultracode": effort.ultracode,
         "branch": newest_with("branch"),
@@ -946,6 +948,24 @@ mod tests {
         post(&store, "reading", "pkg/b.py", "");
         let row = roster_row(&store);
         assert_eq!((row["model"].clone(), row["effort"].clone(), row["ultracode"].clone()), (json!("opus"), json!(""), json!(false)));
+    }
+
+    #[test]
+    fn an_mcp_agent_that_says_its_model_and_maker_is_drawn_as_them() {
+        let store = Store::open(std::path::Path::new(":memory:")).expect("store");
+        crate::presence::touch_presence_as(&store, SCOPE, USER, SESSION, "my-client 1.0", " mystery-1 ", "anthropic", "");
+        let row = roster_row(&store);
+        assert_eq!((row["agent"].clone(), row["model"].clone(), row["provider"].clone()),
+                   (json!("my-client 1.0"), json!("mystery-1"), json!("anthropic")), "{row}");
+        // past its three-minute marker, the week-long row still says who it is
+        store.eph_delete(&crate::presence::focus_key(SCOPE, USER, SESSION));
+        let row = roster_row(&store);
+        assert_eq!((row["model"].clone(), row["provider"].clone()), (json!("mystery-1"), json!("anthropic")), "{row}");
+        // one that says neither is the stranger it was
+        let other = Store::open(std::path::Path::new(":memory:")).expect("store");
+        crate::presence::touch_presence(&other, SCOPE, USER, SESSION, "my-client 1.0", "");
+        let row = roster_row(&other);
+        assert_eq!((row["model"].clone(), row["provider"].clone()), (json!(""), json!("")), "{row}");
     }
 
     #[test]
