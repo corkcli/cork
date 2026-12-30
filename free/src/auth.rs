@@ -4,9 +4,11 @@
 //! a Firebase ID token, and those resolve with one KV read: tokens are stored
 //! hashed, so a database leak never leaks a usable credential.
 //!
-//! `principal_for_bearer` below only ever resolves the `cat_…` shape. The
-//! dashboard's identity (Firebase ID tokens, and `test:` tokens when test
-//! auth is on) is `DashboardAuth`, further down.
+//! `principal_for_bearer` below resolves any credential the token bucket
+//! holds: the cloud's `cat_…` tokens, and on a local server the machine's
+//! key and its room members' keys. The dashboard's identity (those, Firebase
+//! ID tokens, and `test:` tokens when test auth is on) is `DashboardAuth`,
+//! further down.
 
 use std::collections::BTreeMap;
 
@@ -206,6 +208,15 @@ pub fn settings_link(dashboard: &str, workspace: &str, section: &str) -> String 
     format!("{}/dashboard/settings?{}", dashboard.trim_end_matches('/'), query.finish())
 }
 
+/// A machine's own key by its shape: 64 hex characters, as `local::bootstrap`
+/// mints the local server's and a room's host mints each member's
+/// (room.rs). Never a Firebase ID token (a JWT has dots) nor a `cat_` one, so
+/// it is looked up like a `cat_` token and never decoded.
+pub fn is_machine_key(token: &str) -> bool {
+    let token = token.trim();
+    token.len() == 64 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// An agent's credential by its shape: every token this server mints for an
 /// agent or a machine (`cat_` access, `crt_` refresh, `csb_` sandbox) and
 /// any other `<letters>_` token it may mint later. A person's dashboard
@@ -286,9 +297,10 @@ pub fn is_read_only(member: Option<&Value>) -> bool {
 // ------------------------------------------------- the dashboard's identity
 
 /// Who is asking, resolved in this order: a
-/// workspace-bound `cat_` token, then a `test:` token when test auth is on,
-/// then a Firebase ID token. The order is load-bearing — a `cat_` token is
-/// looked up, never decoded, and must never fall through to the JWT path.
+/// workspace-bound `cat_` token or a machine's key (`is_machine_key`), then a
+/// `test:` token when test auth is on, then a Firebase ID token. The order is
+/// load-bearing — a `cat_` token or a machine's key is looked up, never
+/// decoded, and must never fall through to the JWT path.
 #[derive(Clone, Debug)]
 pub struct DashboardAuth {
     pub test_mode: bool,
@@ -313,7 +325,10 @@ impl DashboardAuth {
         if token.is_empty() {
             return None;
         }
-        if token.starts_with(ACCESS_TOKEN_PREFIX) {
+        // a machine's key is the dashboard's sign-in on a local server: its
+        // own person (Corkboard on the machine), or a room's member reading
+        // the host's server through the room's tunnel
+        if token.starts_with(ACCESS_TOKEN_PREFIX) || is_machine_key(token) {
             return principal_for_bearer(store, Some(&format!("Bearer {token}")), now);
         }
         if self.test_mode && token.starts_with("test:") {
@@ -573,6 +588,25 @@ mod firebase_tests {
         assert!(auth(true).verify_firebase(&claims("other", "https://securetoken.google.com/demo-project", now + 60.0), now).is_none());
         assert!(auth(true).verify_firebase(&claims("demo-project", "https://securetoken.google.com/other", now + 60.0), now).is_none());
         assert!(auth(true).verify_firebase(&claims("demo-project", "https://securetoken.google.com/demo-project", now - 1.0), now).is_none());
+    }
+
+    /// A local server's key (and a room member's) signs a person in to the
+    /// dashboard's routes: looked up, never decoded, and only while the
+    /// token bucket holds it unexpired.
+    #[test]
+    fn a_machine_key_is_looked_up_and_never_decoded() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let now = crate::store::now();
+        let key = "0123456789abcdef".repeat(4);
+        assert!(is_machine_key(&key) && !is_machine_key("cat_abc") && !is_machine_key(&key.to_uppercase()));
+        assert!(!is_agent_token(&key), "a person's key, not an agent's credential");
+        assert!(auth(false).principal_for(&store, &key, now).is_none(), "not minted here");
+        store.kv_put(TOKEN_BUCKET, &token_key(&key), &serde_json::json!({
+            "kind": "access", "uid": "local", "email": "me@x.dev", "workspace": "w1", "workspaces": ["w1"], "expires": now + 60.0,
+        }), now).unwrap();
+        let principal = auth(false).principal_for(&store, &key, now).expect("the machine's key signs in");
+        assert_eq!((principal.uid.as_str(), principal.workspace.as_str()), ("local", "w1"));
+        assert!(auth(false).principal_for(&store, &key, now + 120.0).is_none(), "an expired key is refused");
     }
 }
 

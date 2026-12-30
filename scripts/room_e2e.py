@@ -1,7 +1,7 @@
 """Rooms end to end with the real `cork` program: a host and a member, each
 its own throwaway home and local server, on this machine's loopback (no
 firewall prompt). usage: room_e2e.py <path to cork>"""
-import json, os, re, shutil, subprocess, sys, tempfile, time, urllib.request
+import json, os, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 
 CORK = os.path.abspath(sys.argv[1])
 root = tempfile.mkdtemp(prefix="cork-room-e2e-")
@@ -134,6 +134,33 @@ try:
         time.sleep(0.5)
     seen_ok = any(user == "joe@office.test" and path == "billing.py" for _, user, path in seen)
     check("host: the member's write is on the host's server, as the member", seen_ok, json.dumps(seen)[:400])
+
+    # the member's Corkboard: the host's dashboard API through the member's
+    # tunnel, with the key the host gave it (the room file keeps both)
+    member_room = json.load(open(os.path.join(M, ".cork", "local", "room.json")))
+    def board_api(method, path, body=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{member_room['port']}{path}", method=method,
+                                     data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Authorization": f"Bearer {member_room['token']}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"null")
+    status, me = board_api("GET", "/api/me")
+    check("member: Corkboard signs in to the host's server as the member", status == 200 and me.get("email") == "joe@office.test", me)
+    ws = me.get("workspace", "")
+    status, members = board_api("GET", f"/api/workspaces/{ws}/members")
+    people = sorted((m.get("email"), m.get("role")) for m in members.get("members", []))
+    check("member: the room's people are the workspace's members", ("joe@office.test", "member") in people and ("kevin@office.test", "owner") in people, members)
+    status, activity = board_api("GET", f"/api/activity/{urllib.parse.quote('github.com/acme/office-demo', safe='')}?workspace={ws}")
+    check("member: the repo's live view reads through the tunnel", status == 200 and activity.get("repo_id") == "github.com/acme/office-demo", activity)
+    status, put = board_api("PUT", f"/api/workspaces/{ws}/board/joe-note",
+                            {"kind": "note", "x": 10, "y": 20, "text": "on billing", "origin": {"repo": "github.com/acme/office-demo", "branch": "main"}})
+    host_port, host_token = local_server(H)
+    req = urllib.request.Request(f"http://127.0.0.1:{host_port}/api/workspaces/{ws}/board", headers={"Authorization": f"Bearer {host_token}"})
+    on_host = [i.get("id") for i in json.load(urllib.request.urlopen(req, timeout=5)).get("items", [])]
+    check("member: a note put on the Board is on the host's Board", status == 200 and "joe-note" in on_host, (put, on_host))
 
     # a member away from the network: through the relay, never the LAN
     code, out = cork(R, "room", "join", room_code, "--via", "relay")

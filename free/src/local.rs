@@ -212,16 +212,7 @@ pub fn bootstrap(store: &Store) -> String {
         token = crate::blocks::random_bytes(32).iter().map(|b| format!("{b:02x}")).collect();
         write_private(&token_path, &format!("{token}\n"));
     }
-    let _ = store.kv_put(
-        crate::auth::TOKEN_BUCKET,
-        &crate::auth::token_key(&token),
-        &json!({
-            "kind": "access", "uid": LOCAL_UID, "email": email, "name": principal.name,
-            "workspace": workspace, "workspaces": [workspace], "client_id": "collide-local",
-            "created": stamp, "expires": stamp + 3650.0 * 86_400.0,
-        }),
-        stamp,
-    );
+    keep_key(store, &token, &workspace, &email, &principal.name, stamp);
     if let Some(map) = meta.as_object_mut() {
         map.insert("workspace".into(), json!(workspace));
         map.insert("email".into(), json!(email));
@@ -229,6 +220,22 @@ pub fn bootstrap(store: &Store) -> String {
     }
     write_private(&meta_path, &format!("{}\n", serde_json::to_string_pretty(&meta).unwrap_or_default()));
     workspace
+}
+
+/// The machine's key in the token bucket: the local person's credential in
+/// their one workspace, for ten years. The hooks present it, and so does
+/// Corkboard (the dashboard's routes take it as the person's sign-in).
+pub(crate) fn keep_key(store: &Store, token: &str, workspace: &str, email: &str, name: &str, stamp: f64) {
+    let _ = store.kv_put(
+        crate::auth::TOKEN_BUCKET,
+        &crate::auth::token_key(token),
+        &json!({
+            "kind": "access", "uid": LOCAL_UID, "email": email, "name": name,
+            "workspace": workspace, "workspaces": [workspace], "client_id": "collide-local",
+            "created": stamp, "expires": stamp + 3650.0 * 86_400.0,
+        }),
+        stamp,
+    );
 }
 
 // ------------------------------------------------------------ agent messages

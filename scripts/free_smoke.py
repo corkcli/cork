@@ -7,8 +7,9 @@ server it started. Checks that agents in one repo hear each other's renames
 (a delta and a lint finding), that a message naming one's code arrives
 once at that agent, that the other repo hears nothing, that the machine
 hooks stand down in a repo still on the retired per-repo setup and take
-over once `collide migrate` retires it, and that status and the daily
-summary report the savings.
+over once `collide migrate` retires it, that Corkboard reads the dashboard's
+API off the local server with the machine's key (and its message reaches an
+agent), and that status and the daily summary report the savings.
 
 usage: python scripts/free_smoke.py <cork binary>   (cargo build --release in free/)
 """
@@ -280,6 +281,53 @@ for _ in range(50):
     time.sleep(0.2)
 print("\n[already-open session, its next prompt]\n", lp[:200])
 assert "def later" in lp, "the first prompt maps a repo the session start never did"
+
+# Corkboard on this machine: the dashboard's API on the local server, in the
+# cloud's paths and shapes, signed in with the machine's key
+import urllib.error, urllib.parse, urllib.request
+LOCAL = home / ".cork" / "local"
+def board_api(method, path, body=None, key=None):
+    key = (LOCAL / "token").read_text().strip() if key is None else key
+    req = urllib.request.Request(f"http://127.0.0.1:{(LOCAL / 'port').read_text().strip()}{path}", method=method,
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"null")
+status, me = board_api("GET", "/api/me")
+print("\n[Corkboard /api/me]", status, me)
+assert status == 200 and me["uid"] == "local", me
+ws = me["workspace"]
+status, listed = board_api("GET", "/api/workspaces")
+assert status == 200 and [w["id"] for w in listed["workspaces"]] == [ws], listed
+assert board_api("GET", "/api/me", key="")[0] == 401 and board_api("GET", "/api/me", key="f" * 64)[0] == 401
+API = urllib.parse.quote("github.com/acme/api", safe="")
+status, act = board_api("GET", f"/api/activity/{API}?workspace={ws}")
+agents = {r["session"]: r["user"] for r in act.get("workspaces", [])}
+print("[Corkboard activity]", status, agents)
+assert status == 200 and "agent-A" in agents and "agent-B" in agents, act
+for view in ("compliance", "costs", "graph-grid", "today", "ledger", "journal"):
+    status, body = board_api("GET", f"/api/{view}/{API}?workspace={ws}")
+    assert status == 200 and isinstance(body, dict), (view, status, str(body)[:300])
+status, grid = board_api("GET", f"/api/graph-grid/{API}?workspace={ws}")
+assert grid["files"] >= 2, grid.get("files")
+for path in (f"/api/workspaces/{ws}/members?repo={API}", f"/api/unread?workspace={ws}", "/api/notifications"):
+    status, body = board_api("GET", path)
+    assert status == 200, (path, status, body)
+status, put = board_api("PUT", f"/api/workspaces/{ws}/board/n1",
+                        {"kind": "note", "x": 10, "y": 20, "text": "Billing stays in cents.", "origin": {"repo": "github.com/acme/api", "branch": "main"}})
+status, board = board_api("GET", f"/api/workspaces/{ws}/board")
+assert [i["id"] for i in board["items"]] == ["n1"], board
+# a message from Corkboard to agent B reaches B on its next call
+status, sent = board_api("POST", f"/api/workspaces/{ws}/messages",
+                         {"repo": "github.com/acme/api", "text": "Corkboard here: keep charge pure", "to": agents["agent-B"], "session": "agent-B"})
+assert status == 200 and sent["ok"], sent
+heard = ctx(fire("PostToolUse", api, "agent-B", tool="Read", tool_name="Read",
+                 tool_input={"file_path": str(api / "checkout.py")}, tool_response={}))
+print("[B hears Corkboard]", heard[:300])
+assert "keep charge pure" in heard, heard[:800]
 
 # the sessions end: savings settle
 for agent in ("agent-A", "agent-B"):

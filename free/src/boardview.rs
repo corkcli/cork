@@ -1,9 +1,11 @@
 //! The Board, as agents read it: `recall` with source="board", and a
 //! session's briefing.
 //!
-//! The Board is the workspace's, put together on the dashboard and kept by
-//! the cloud's routes (cork-cloud `routes_workspaces.rs`) in the kv bucket
-//! `board`, one item a key, `{workspace}/{id}`. What an item is:
+//! The Board is the workspace's, put together on the dashboard (or on
+//! Corkboard, the app) and kept by the dashboard's routes in the kv bucket
+//! `board`, one item a key, `{workspace}/{id}`: the cloud's
+//! (cork-cloud `routes_workspaces.rs`), and on one machine's own server the
+//! free version's (`free/routes_workspaces.rs`). What an item is:
 //!
 //! - a **note**, a **handoff**, a **shape** (words in an outline), a
 //!   **chart** or the **messages** box: it belongs to a repo, every branch
@@ -19,14 +21,14 @@
 //!   is drawn, and again when its words change); a feed linked to a chart
 //!   is what the chart measures.
 //!
-//! Read only. The free build keeps no board, so everything here is empty
-//! there.
+//! Read only: the routes write.
 
 use serde_json::{json, Value};
 
 use crate::store::Store;
 
-/// The cloud's bucket (cork-cloud `routes_workspaces.rs` `BOARD_BUCKET`).
+/// The routes' bucket (`routes_workspaces.rs` `BOARD_BUCKET`, the cloud's
+/// and the free version's).
 pub const BUCKET: &str = "board";
 
 /// How much of one instruction a briefing carries, and of all of them.

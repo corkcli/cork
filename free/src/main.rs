@@ -162,10 +162,8 @@ mod prchecks;
 mod pushes;
 mod agenttools;
 mod headsup;
-#[cfg(feature = "cloud")]
-mod dashmsg;
-#[cfg(not(feature = "cloud"))]
-#[path = "free/dashmsg.rs"]
+// the dashboard's messages to agents: the cloud's dashboard and Corkboard,
+// the app, which reads a local server too
 mod dashmsg;
 #[cfg(feature = "cloud")]
 #[path = "../cloud/hubs.rs"]
@@ -325,6 +323,10 @@ mod intents;
 mod knows;
 mod lint;
 mod local;
+// the dashboard's API on one machine's own server (the free version's
+// routes_account, routes_workspaces and routes_observe), through the router
+#[cfg(all(test, not(feature = "cloud")))]
+mod local_dashboard_tests;
 #[cfg(feature = "cloud")]
 #[path = "../cloud/machines.rs"]
 mod machines;
