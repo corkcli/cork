@@ -332,6 +332,9 @@ mod machines;
 #[cfg(feature = "cloud")]
 #[path = "../cloud/downloads.rs"]
 mod downloads;
+#[cfg(feature = "cloud")]
+#[path = "../cloud/prices.rs"]
+mod prices;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/downloads.rs"]
 mod downloads;
@@ -4130,6 +4133,10 @@ async fn serve_main() {
     // workspaces their owners deleted go for good after their 30 days
     #[cfg(feature = "cloud")]
     crate::workspaces::start_purger(app.store.clone());
+    // what models cost, learned past this build: a public price list read
+    // once a day, and the prices an admin approved (prices.rs)
+    #[cfg(feature = "cloud")]
+    crate::prices::start(app.store.clone());
     // notification email: a sweep every five minutes (notify.rs; silent
     // without RESEND_API_KEY or CORK_EMAIL_DRY_RUN, off with CORK_EMAILS=0)
     crate::notify::start(Arc::clone(&app));

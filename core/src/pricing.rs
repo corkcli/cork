@@ -22,6 +22,12 @@
 //! table id it extends at a `-` boundary, so `claude-haiku-4-5-20251001`
 //! is Haiku 4.5 and `gpt-5.6-luna` is never `gpt-5`. An id that matches
 //! nothing is priced at [`DEFAULT`] and reported as unpriced, never free.
+//!
+//! Cork's server also learns prices after a build ([`set_learned`]): a model
+//! this table does not list, read off a public price list, and a listed
+//! model whose new price a person approved. They are matched with the table
+//! by the same rule, a learned price winning a tie. The `cork` program on a
+//! machine learns none: it prices with this table alone.
 
 /// One model's list prices, $/Mtok.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,6 +46,14 @@ pub struct Price {
     pub long_x: (f64, f64),
     /// fast mode's multiplier on every counter
     pub fast_x: f64,
+}
+
+impl Price {
+    /// A price as a price list gives it: its five rates, no long-context
+    /// tier, fast mode at the usual 2x.
+    pub const fn listed(input: f64, output: f64, cache_read: f64, write_5m: f64, write_1h: f64) -> Price {
+        Price { input, output, cache_read, write_5m, write_1h, long_over: 0, long_x: (1.0, 1.0), fast_x: FAST_X }
+    }
 }
 
 const fn anthropic(input: f64, output: f64, cache_read: f64) -> Price {
@@ -134,6 +148,44 @@ const TABLE: &[(&str, Price)] = &[
     ("codex-mini-latest", openai(1.50, 6.0, 0.375)),
 ];
 
+/// The ids in `TABLE` that stand for a whole family, newer versions included
+/// ("claude-opus"): a price that is a guess for any id it is the best match for.
+pub const FAMILIES: &[&str] = &["claude-fable", "claude-mythos", "claude-opus", "claude-sonnet", "claude-haiku"];
+
+/// Prices learned after this build (`set_learned`), by normalised id.
+static LEARNED: std::sync::RwLock<Vec<(String, Price)>> = std::sync::RwLock::new(Vec::new());
+
+/// Replace the learned prices: the server's price feed calls this when it
+/// reads its list or a person approves or reverts a price.
+pub fn set_learned(prices: Vec<(String, Price)>) {
+    if let Ok(mut learned) = LEARNED.write() {
+        *learned = prices.into_iter().map(|(id, price)| (normalize(&id), price)).collect();
+    }
+}
+
+/// The learned prices, as set.
+pub fn learned() -> Vec<(String, Price)> {
+    LEARNED.read().map(|learned| learned.clone()).unwrap_or_default()
+}
+
+/// The table's entry an id matches, by the same rule as `lookup` and with
+/// nothing learned: the id it matched and its price. None for an id only
+/// the default prices.
+pub fn listed(model: &str) -> Option<(&'static str, Price)> {
+    let id = normalize(model);
+    let mut best: Option<(&'static str, Price)> = None;
+    for (key, price) in TABLE {
+        if fits(&id, key) && best.is_none_or(|(b, _)| key.len() > b.len()) {
+            best = Some((key, *price));
+        }
+    }
+    best
+}
+
+fn fits(id: &str, key: &str) -> bool {
+    id == key || (id.starts_with(key) && id.as_bytes().get(key.len()) == Some(&b'-'))
+}
+
 /// An id nothing above matches: a mid-tier model's shape ($3 in / $15 out,
 /// cache reads a tenth of input), deliberate and documented rather than
 /// silently free. Costs that use it say so (`unpriced_models`).
@@ -192,14 +244,17 @@ pub fn normalize(model: &str) -> String {
     id
 }
 
-/// The list price for a model id, and whether the table knew it.
+/// The list price for a model id, and whether it is known: the table's
+/// best match or a learned price's, the longer id winning and a learned one
+/// a tie.
 pub fn lookup(model: &str) -> (Price, bool) {
     let id = normalize(model);
-    let mut best: Option<(&str, Price)> = None;
-    for (key, price) in TABLE {
-        let fits = id == *key || (id.starts_with(key) && id.as_bytes().get(key.len()) == Some(&b'-'));
-        if fits && best.is_none_or(|(b, _)| key.len() > b.len()) {
-            best = Some((key, *price));
+    let mut best: Option<(usize, Price)> = listed(&id).map(|(key, price)| (key.len(), price));
+    if let Ok(learned) = LEARNED.read() {
+        for (key, price) in learned.iter() {
+            if fits(&id, key) && best.is_none_or(|(len, _)| key.len() >= len) {
+                best = Some((key.len(), *price));
+            }
         }
     }
     match best {
@@ -333,6 +388,22 @@ mod tests {
         assert_eq!(lookup("gpt-reserve"), (DEFAULT, false));
         assert_eq!(lookup("gpt-5.7-luna"), (DEFAULT, false), "a dot is not a boundary: never gpt-5");
         assert_eq!(lookup("<synthetic>"), (DEFAULT, false));
+    }
+
+    #[test]
+    fn a_learned_price_prices_what_the_table_does_not_list_and_wins_a_tie() {
+        // one test owns the shared learned list: nothing else here sets it
+        assert_eq!(listed("gemini-9-pro"), None);
+        assert_eq!(lookup("gemini-9-pro"), (DEFAULT, false));
+        let gemini = Price::listed(1.5, 12.0, 0.15, 1.5, 1.5);
+        let opus = Price { input: 3.5, output: 17.5, cache_read: 0.175, ..price("claude-opus-5-5") };
+        set_learned(vec![("google/gemini-9-pro".into(), gemini), ("claude-opus-5-5".into(), opus)]);
+        assert_eq!(lookup("gemini-9-pro-preview"), (gemini, true));
+        assert_eq!(lookup("claude-opus-5-5[1m]"), (opus, true), "a learned price wins the tie");
+        assert_eq!(listed("claude-opus-5-5").map(|(key, _)| key), Some("claude-opus-5-5"), "the table is as built");
+        assert_eq!(rates("claude-opus-5"), (5.0, 25.0, 0.50, 6.25, 10.0), "a longer listed id still wins");
+        set_learned(Vec::new());
+        assert_eq!(lookup("gemini-9-pro"), (DEFAULT, false));
     }
 
     #[test]

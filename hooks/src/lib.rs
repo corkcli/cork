@@ -103,6 +103,14 @@ fn read_stdin() -> String {
     buffer
 }
 
+/// The commands people run themselves (and agents, in a shell): the ones
+/// that say an update failed. Never a hook's entry point.
+const PEOPLE: &[&str] = &[
+    "status", "login", "install", "harnesses", "upgrade", "add", "message", "handoff", "ack", "badge", "today",
+    "history", "skills", "audit", "agents-md", "commit", "sync", "room", "comms", "evals", "eval", "evaluate",
+    "score", "merge", "prs", "uninstall", "trunk", "branches", "rollback",
+];
+
 /// The whole command line, after the program name. Exits the process.
 pub fn run(args: Vec<String>) -> ! {
     // before anything is started in the background (see machine.rs)
@@ -124,6 +132,15 @@ pub fn run(args: Vec<String>) -> ! {
         }
     }
     let stdin_data = stdin_data.unwrap_or_default();
+
+    // a command a person runs (or an agent, in its shell) says in one line,
+    // on stderr, that an update failed and how to finish it; hook entry
+    // points never do, their output is the harness's to parse
+    if PEOPLE.contains(&command) {
+        if let Some(why) = selfupdate::failure(&env) {
+            eprintln!("{}", selfupdate::failure_line(&why));
+        }
+    }
 
     // Fail open is the whole contract, so a panic anywhere must still exit 0
     // (or 2 only where the gate deliberately blocks). This is the Rust
