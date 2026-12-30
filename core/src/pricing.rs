@@ -1,19 +1,20 @@
 //! What a model's tokens cost: the providers' own list prices, per counter.
 //!
-//! Every rate here was read off the provider's pricing page on 2026-10-17
-//! (Standard tier, USD per million tokens):
+//! Every rate here was read off the provider's pricing page on 2026-12-29
+//! (Standard tier, USD per million tokens; first read 2026-10-17):
 //! - Anthropic: https://platform.claude.com/docs/en/about-claude/pricing
 //!   (5-minute cache writes 1.25x input, 1-hour writes 2x, cache hits 0.1x
-//!   except Opus 5.5 / Sonnet 5.5 at 0.05x and Fable 5.1 / Mythos 5.1 at
-//!   0.025x; fast mode is 2x on Opus 5.5 / 5 / 4.8; US-only inference
+//!   except Opus 5.6 / 5.5 and Sonnet 5.6 / 5.5 at 0.05x and Fable 5.2 /
+//!   5.1 and Mythos 5.2 / 5.1 at 0.025x; fast mode is 2x; US-only inference
 //!   (`inference_geo: us`) is 1.1x on 4.6 and later; Haiku 5.5 prompts over
 //!   100K tokens are priced at 5x).
 //! - OpenAI: https://developers.openai.com/api/docs/pricing and the model
 //!   pages under https://developers.openai.com/api/docs/models/ (cached
-//!   input as listed; cache writes 1.25x input on GPT-5.6 and later, none
-//!   before; prompts over 272K input tokens 2x input and cache, 1.5x output
-//!   where the page lists a long-context price; Fast mode 2x; reasoning
-//!   tokens are output tokens and are already inside `output_tokens`).
+//!   input as listed; on GPT-5.6 and later a 30-minute cache write is 1.25x
+//!   input and a 12-hour one 2.5x, none before; prompts over 272K input
+//!   tokens 2x input and cache, 1.5x output where the page lists a
+//!   long-context price; Fast mode 2x, GPT-5.5's 2.5x; reasoning tokens are
+//!   output tokens and are already inside `output_tokens`).
 //!
 //! A model id is matched after normalising away what providers add around
 //! it (a date, a Bedrock/Vertex wrapper, an OpenRouter-style `vendor/`
@@ -37,21 +38,25 @@ pub struct Price {
     pub long_over: i64,
     /// (input and cache, output) multipliers past `long_over`
     pub long_x: (f64, f64),
+    /// fast mode's multiplier on every counter
+    pub fast_x: f64,
 }
 
 const fn anthropic(input: f64, output: f64, cache_read: f64) -> Price {
-    Price { input, output, cache_read, write_5m: input * 1.25, write_1h: input * 2.0, long_over: 0, long_x: (1.0, 1.0) }
+    Price { input, output, cache_read, write_5m: input * 1.25, write_1h: input * 2.0, long_over: 0, long_x: (1.0, 1.0), fast_x: FAST_X }
 }
 
 /// An OpenAI model with no cache-write charge (GPT-5.5 and earlier): a
 /// written token is billed as the input it is.
 const fn openai(input: f64, output: f64, cache_read: f64) -> Price {
-    Price { input, output, cache_read, write_5m: input, write_1h: input, long_over: 0, long_x: (1.0, 1.0) }
+    Price { input, output, cache_read, write_5m: input, write_1h: input, long_over: 0, long_x: (1.0, 1.0), fast_x: FAST_X }
 }
 
-/// GPT-5.6 and later: writes at 1.25x input, and the 272K long-context tier.
+/// GPT-5.6 and later: a 30-minute write at 1.25x input (`write_5m`, the
+/// short kind) and a 12-hour one at 2.5x (`write_1h`, the long kind), and
+/// the 272K long-context tier.
 const fn openai_56(input: f64, output: f64, cache_read: f64) -> Price {
-    Price { input, output, cache_read, write_5m: input * 1.25, write_1h: input * 1.25, long_over: 272_000, long_x: (2.0, 1.5) }
+    Price { input, output, cache_read, write_5m: input * 1.25, write_1h: input * 2.5, long_over: 272_000, long_x: (2.0, 1.5), fast_x: FAST_X }
 }
 
 /// A pre-5.6 OpenAI model whose page lists a 272K long-context price.
@@ -65,10 +70,13 @@ const HAIKU_5_5: Price = Price { long_over: 100_000, long_x: (5.0, 5.0), ..anthr
 /// matching id wins.
 const TABLE: &[(&str, Price)] = &[
     // Anthropic
+    ("claude-fable-5-2", anthropic(8.0, 40.0, 0.20)),
+    ("claude-mythos-5-2", anthropic(8.0, 40.0, 0.20)),
     ("claude-fable-5-1", anthropic(10.0, 50.0, 0.25)),
     ("claude-mythos-5-1", anthropic(10.0, 50.0, 0.25)),
     ("claude-fable-5", anthropic(10.0, 50.0, 1.0)),
     ("claude-mythos-5", anthropic(10.0, 50.0, 1.0)),
+    ("claude-opus-5-6", anthropic(4.0, 20.0, 0.20)),
     ("claude-opus-5-5", anthropic(4.0, 20.0, 0.20)),
     ("claude-opus-5", anthropic(5.0, 25.0, 0.50)),
     ("claude-opus-4-8", anthropic(5.0, 25.0, 0.50)),
@@ -77,6 +85,7 @@ const TABLE: &[(&str, Price)] = &[
     ("claude-opus-4-5", anthropic(5.0, 25.0, 0.50)),
     ("claude-opus-4-1", anthropic(15.0, 75.0, 1.50)),
     ("claude-opus-4", anthropic(15.0, 75.0, 1.50)),
+    ("claude-sonnet-5-6", anthropic(2.0, 10.0, 0.10)),
     ("claude-sonnet-5-5", anthropic(2.0, 10.0, 0.10)),
     ("claude-sonnet-5", anthropic(2.0, 10.0, 0.20)),
     ("claude-sonnet-4-6", anthropic(3.0, 15.0, 0.30)),
@@ -86,20 +95,24 @@ const TABLE: &[(&str, Price)] = &[
     ("claude-haiku-4-5", anthropic(1.0, 5.0, 0.10)),
     ("claude-3-5-haiku", anthropic(0.80, 4.0, 0.08)),
     // a Claude id newer than this table: its family's newest listed price
-    ("claude-fable", anthropic(10.0, 50.0, 0.25)),
-    ("claude-mythos", anthropic(10.0, 50.0, 0.25)),
+    ("claude-fable", anthropic(8.0, 40.0, 0.20)),
+    ("claude-mythos", anthropic(8.0, 40.0, 0.20)),
     ("claude-opus", anthropic(4.0, 20.0, 0.20)),
     ("claude-sonnet", anthropic(2.0, 10.0, 0.10)),
     ("claude-haiku", HAIKU_5_5),
     // OpenAI
+    ("gpt-6.3-astra", openai_56(8.0, 40.0, 0.40)),
+    ("gpt-6.2-astra", openai_56(8.0, 40.0, 0.40)),
     ("gpt-6-astra", openai_56(10.0, 50.0, 1.0)),
+    ("gpt-6.2-sol", openai_56(2.0, 10.0, 0.10)),
     ("gpt-6.1-sol", openai_56(2.0, 10.0, 0.10)),
     ("gpt-6-sol", openai_56(2.0, 10.0, 0.20)),
+    ("gpt-6.1-terra", openai_56(1.0, 5.0, 0.05)),
     ("gpt-6-luna", openai_56(0.10, 0.50, 0.01)),
-    ("gpt-5.6-sol", openai_56(4.0, 20.0, 0.40)),
+    ("gpt-5.6-sol", openai_56(5.0, 30.0, 0.50)),
     ("gpt-5.6-terra", openai_56(2.0, 12.0, 0.20)),
     ("gpt-5.6-luna", openai_56(0.20, 1.20, 0.02)),
-    ("gpt-5.5", openai_long(5.0, 30.0, 0.50)),
+    ("gpt-5.5", Price { fast_x: 2.5, ..openai_long(5.0, 30.0, 0.50) }),
     ("gpt-5.5-pro", openai_long(30.0, 180.0, 30.0)),
     ("gpt-5.4", openai_long(2.5, 15.0, 0.25)),
     ("gpt-5.4-pro", openai_long(30.0, 180.0, 30.0)),
@@ -243,7 +256,7 @@ pub fn usd(model: &str, counts: &Counts, serving: &Serving) -> f64 {
     }
     let mut x = 1.0;
     if serving.fast {
-        x *= FAST_X;
+        x *= p.fast_x;
     }
     if serving.us {
         x *= US_X;
@@ -299,13 +312,23 @@ mod tests {
         assert_eq!(rates("claude-haiku-4-5-20251001"), (1.0, 5.0, 0.10, 1.25, 2.0));
         assert_eq!(rates("claude-fable-5-1"), (10.0, 50.0, 0.25, 12.5, 20.0));
         assert_eq!(rates("claude-fable-5"), (10.0, 50.0, 1.0, 12.5, 20.0));
-        assert_eq!(rates("gpt-6-luna"), (0.10, 0.50, 0.01, 0.125, 0.125));
-        assert_eq!(rates("gpt-5.6-luna"), (0.20, 1.20, 0.02, 0.25, 0.25));
+        assert_eq!(rates("gpt-6-luna"), (0.10, 0.50, 0.01, 0.125, 0.25));
+        assert_eq!(rates("gpt-5.6-luna"), (0.20, 1.20, 0.02, 0.25, 0.50));
         assert_eq!(rates("gpt-5-codex"), (1.25, 10.0, 0.125, 1.25, 1.25));
         assert_eq!(rates("gpt-5.1-codex-mini"), (0.25, 2.0, 0.025, 0.25, 0.25));
         assert!(lookup("gpt-6-luna").1 && lookup("claude-haiku-4-5-20251001").1);
+        // read off the pages on 2026-12-29
+        assert_eq!(rates("claude-fable-5-2"), (8.0, 40.0, 0.20, 10.0, 16.0));
+        assert_eq!(rates("claude-opus-5-6"), (4.0, 20.0, 0.20, 5.0, 8.0));
+        assert_eq!(rates("claude-sonnet-5-6"), (2.0, 10.0, 0.10, 2.5, 4.0));
+        assert_eq!(rates("gpt-5.6-sol"), (5.0, 30.0, 0.50, 6.25, 12.5));
+        assert_eq!(rates("gpt-6.3-astra"), (8.0, 40.0, 0.40, 10.0, 20.0));
+        assert_eq!(rates("gpt-6.2-sol"), (2.0, 10.0, 0.10, 2.5, 5.0));
+        assert_eq!(rates("gpt-6.1-terra"), (1.0, 5.0, 0.05, 1.25, 2.5));
+        assert!(lookup("gpt-6.2-astra").1 && lookup("gpt-6.1-terra").1);
         // a newer Claude than the table: its family, still known
         assert_eq!(rates("claude-opus-6"), rates("claude-opus-5-5"));
+        assert_eq!(rates("claude-fable-6"), rates("claude-fable-5-2"));
         // nothing like it: the default, and said to be unpriced
         assert_eq!(lookup("gpt-reserve"), (DEFAULT, false));
         assert_eq!(lookup("gpt-5.7-luna"), (DEFAULT, false), "a dot is not a boundary: never gpt-5");
@@ -325,6 +348,9 @@ mod tests {
         let plain = usd("claude-opus-5-5", &counts, &Serving::default());
         let fast_us = usd("claude-opus-5-5", &counts, &Serving { fast: true, us: true, prompt_over: 0 });
         assert!((fast_us - plain * 2.2).abs() < 1e-12);
+        // GPT-5.5's Fast is 2.5x, the rest 2x
+        let gpt = usd("gpt-5.5", &counts, &Serving::default());
+        assert!((usd("gpt-5.5", &counts, &Serving { fast: true, ..Serving::default() }) - gpt * 2.5).abs() < 1e-12);
         // Haiku 5.5 past 100K is 5x; gpt-6-luna past 272K is 2x in, 1.5x out; a 100K bucket is not 272K
         let one = Counts { input: 1_000_000, output: 1_000_000, ..Counts::default() };
         assert!((usd("claude-haiku-5-5", &one, &Serving { prompt_over: 100_000, ..Serving::default() }) - 3.0).abs() < 1e-9);
