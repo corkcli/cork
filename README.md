@@ -4,10 +4,13 @@
 [![npm](https://img.shields.io/npm/v/corkcli.svg?label=npx%20corkcli)](https://www.npmjs.com/package/corkcli)
 [![MCP](https://img.shields.io/badge/MCP-server-34d399.svg)](https://corkcli.com/docs)
 [![Works with](https://img.shields.io/badge/works%20with-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Cursor-111.svg)](https://corkcli.com)
+[![Written in Rust](https://img.shields.io/badge/written%20in-Rust-dea584.svg)](#build-from-source)
 
 **Cork is the coordination layer for multiplayer coding agents: it keeps Claude Code, Codex and Cursor agents, on one machine or across a team's machines, from overwriting each other on one codebase, and hands each agent what the others already learned.**
 
 This repository is **Cork**: run as many coding agents as you like on one machine, in as many repositories as you like, without them tripping over each other. Free, no account, and nothing of yours leaves your machine.
+
+**Written in Rust. One ~60 MB binary. No Node required.**
 
 ```sh
 curl -fsSL https://corkcli.com/install.sh | sh
