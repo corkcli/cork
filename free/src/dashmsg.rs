@@ -600,6 +600,8 @@ mod tests {
         assert_eq!(thread(&db, scope, "ws3", "kim@x.dev", 0.0)["messages"].as_array().unwrap().len(), 1);
     }
 
+    // the cloud's Free plan (its billing.rs): a local server has no plans
+    #[cfg(feature = "cloud")]
     #[test]
     fn on_free_a_message_reaches_only_the_senders_own_agents() {
         let db = store();

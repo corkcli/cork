@@ -1232,6 +1232,14 @@ impl RoomStore for StoreKeys {
     }
 }
 
+/// The members of a room hosted in front of this store's server, kept as
+/// `cork room host` keeps them: each admitted into `workspace` with a key
+/// for the server (the routes' tests host a room this way).
+#[cfg(test)]
+pub(crate) fn store_keys(store: Arc<Store>, workspace: &str, host_label: &str) -> Box<dyn RoomStore> {
+    Box::new(StoreKeys { store, workspace: workspace.to_string(), host_label: host_label.to_string() })
+}
+
 struct Joined {
     membership: Arc<Mutex<Membership>>,
     open: Arc<AtomicU32>,

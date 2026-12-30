@@ -162,10 +162,8 @@ mod prchecks;
 mod pushes;
 mod agenttools;
 mod headsup;
-#[cfg(feature = "cloud")]
-mod dashmsg;
-#[cfg(not(feature = "cloud"))]
-#[path = "free/dashmsg.rs"]
+// the dashboard's messages to agents: the cloud's dashboard and Corkboard,
+// the app, which reads a local server too
 mod dashmsg;
 #[cfg(feature = "cloud")]
 #[path = "../cloud/hubs.rs"]
@@ -325,6 +323,10 @@ mod intents;
 mod knows;
 mod lint;
 mod local;
+// the dashboard's API on one machine's own server (the free version's
+// routes_account, routes_workspaces and routes_observe), through the router
+#[cfg(all(test, not(feature = "cloud")))]
+mod local_dashboard_tests;
 #[cfg(feature = "cloud")]
 #[path = "../cloud/machines.rs"]
 mod machines;
@@ -3558,11 +3560,13 @@ async fn inbox_wait_endpoint(
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
-    if local::active() {
-        // one machine: its agents hear each other on every hook call
+    let taker = push::Taker::parse(&text(&body, "role"));
+    if local::active() && taker == push::Taker::Session {
+        // one machine: its agents hear each other on every hook call. Its
+        // wake watcher waits here all the same (`cork wake`): a message for
+        // the person that none of their agents is here to take
         return Json(json!({"ok": false, "reason": "local", "messages": []}));
     }
-    let taker = push::Taker::parse(&text(&body, "role"));
     let session = text(&body, "session");
     let scope = if taker == push::Taker::Session && !caller.repo_id.trim().is_empty() {
         caller.scope.clone()
@@ -3591,6 +3595,7 @@ async fn inbox_wait_endpoint(
         let ask = push::Ask {
             taker, workspace: &caller.workspace, user_id: &caller.user_id, scope: &scope,
             session: &session, visible: &visible, checkouts: &checkouts,
+            local_person: local::active() && !crate::room::is_member_uid(&caller.uid),
         };
         let mut taken = if taker == push::Taker::Session {
             push::take_for_session(&app.store, &scope, &caller.user_id, &session)

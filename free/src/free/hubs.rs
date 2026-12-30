@@ -11,8 +11,27 @@ use crate::store::Store;
 
 pub const NEED_ACCOUNT: &str = "hubs need a Cork account";
 
+/// The person's hubs and contacts, as the dashboard lists them: none, for
+/// whoever is signed in (Corkboard asks on a local server too).
 pub fn router() -> axum::Router<Arc<crate::App>> {
-    axum::Router::new()
+    axum::Router::new().route("/api/hubs", axum::routing::get(no_hubs)).route("/api/contacts", axum::routing::get(no_contacts))
+}
+
+type Asked = (axum::extract::State<Arc<crate::App>>, axum::http::HeaderMap);
+
+async fn no_hubs(app: axum::extract::State<Arc<crate::App>>, headers: axum::http::HeaderMap) -> crate::routes_account::Answer {
+    none((app, headers), "hubs")
+}
+
+async fn no_contacts(app: axum::extract::State<Arc<crate::App>>, headers: axum::http::HeaderMap) -> crate::routes_account::Answer {
+    none((app, headers), "contacts")
+}
+
+fn none((app, headers): Asked, list: &str) -> crate::routes_account::Answer {
+    match crate::routes_account::person(&app, &headers) {
+        Ok(_) => crate::routes_account::ok(json!({list: [], "note": NEED_ACCOUNT})),
+        Err(refused) => refused,
+    }
 }
 
 pub fn is_hub_send(args: &Value) -> bool {

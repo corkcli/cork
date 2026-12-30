@@ -71,6 +71,10 @@ pub struct Ask<'a> {
     pub visible: &'a BTreeSet<String>,
     /// the wake watcher's checkouts: scope -> the repo id as the machine spells it
     pub checkouts: &'a [(String, String)],
+    /// the machine's own person on its local server, whose agents each
+    /// report as an identity of their own (`local::agent_identity`,
+    /// `agent-…`), never as the person; a room's member reports as themself
+    pub local_person: bool,
 }
 
 fn text(value: &Value, key: &str) -> String {
@@ -79,13 +83,19 @@ fn text(value: &Value, key: &str) -> String {
 
 /// Some agent of this person is working in the repo right now (a hook or a
 /// tool call in the last three minutes): the hooks will hand it the message.
-fn someone_live(store: &Store, workspace: &str, user_id: &str, scope: &str) -> bool {
+/// On a local server the person's agents are the `agent-…` identities.
+fn someone_live(store: &Store, ask: &Ask, scope: &str) -> bool {
     let repo = split_scope(scope).1;
+    let agents = if ask.local_person { LOCAL_AGENT.to_string() } else { format!("{}#", ask.user_id) };
     store
-        .eph_scan(&format!("focus:{workspace}:{user_id}#"))
+        .eph_scan(&format!("focus:{}:{agents}", ask.workspace))
         .iter()
         .any(|(_, marker)| text(marker, "repo_id") == repo)
 }
+
+/// How every agent session of a local server's own person is named
+/// (`local::agent_identity`).
+const LOCAL_AGENT: &str = "agent-";
 
 /// The messages this caller takes now, each claimed so no one else does.
 /// `filter` applies the plan's messaging rule to the candidates.
@@ -163,7 +173,13 @@ pub fn take(store: &Store, ask: &Ask, filter: impl Fn(Vec<Value>) -> Vec<Value>)
                 if crate::agenttools::is_handoff_ask(&message) {
                     continue;
                 }
-                if age < WAKE_GRACE_S || someone_live(store, ask.workspace, ask.user_id, &scope) {
+                // on a local server, what the person's own agents tell them is
+                // for the person to read (on Corkboard), not a task to start
+                // another agent on: a woken agent's answer among it
+                if ask.local_person && text(&message, "from").starts_with(LOCAL_AGENT) {
+                    continue;
+                }
+                if age < WAKE_GRACE_S || someone_live(store, ask, &scope) {
                     continue;
                 }
                 match ask.checkouts.iter().find(|(s, _)| *s == scope) {
@@ -311,7 +327,32 @@ mod tests {
     }
 
     fn ask<'a>(taker: Taker, scope: &'a str, session: &'a str, visible: &'a BTreeSet<String>, checkouts: &'a [(String, String)]) -> Ask<'a> {
-        Ask { taker, workspace: "ws", user_id: "kevin@x.com", scope, session, visible, checkouts }
+        Ask { taker, workspace: "ws", user_id: "kevin@x.com", scope, session, visible, checkouts, local_person: false }
+    }
+
+    /// On a local server the person's agents are `agent-…` identities: one
+    /// at work in the repo takes the message there, so nothing is woken; with
+    /// none, the watcher starts one; and what the person's own agents told
+    /// them never starts another.
+    #[test]
+    fn on_a_local_server_the_wake_watcher_reads_the_persons_agents_by_their_own_names() {
+        let store = store();
+        let visible = BTreeSet::from(["ws:app".to_string()]);
+        let checkouts = vec![("ws:app".to_string(), "github.com/acme/app".to_string())];
+        let local = |store: &Store| {
+            let ask = Ask { local_person: true, ..ask(Taker::Wake, "", "", &visible, &checkouts) };
+            take(store, &ask, |m| m)
+        };
+        file(&store, "ws:app", "kevin@x.com", "task", WAKE_GRACE_S + 5.0);
+        let report = json!({"id": "r1", "to": "kevin@x.com", "from": "agent-3f2a91c0", "message": "done", "ts": now() - WAKE_GRACE_S - 5.0});
+        store.kv_put("inbox", "ws:app:kevin@x.com:r1", &report, now()).unwrap();
+        // a marker carries the repo as its scope holds it
+        store.eph_set("focus:ws:agent-3f2a91c0#s1", &json!({"repo_id": "app"}), Some(60.0)).unwrap();
+        assert!(local(&store).is_empty(), "an agent of the person's is at work in the repo");
+        store.eph_set("focus:ws:agent-3f2a91c0#s1", &json!({"repo_id": "web"}), Some(60.0)).unwrap();
+        let got = local(&store);
+        let ids: Vec<String> = got.iter().map(|m| text(m, "id")).collect();
+        assert_eq!(ids, vec!["task".to_string()], "the person's own agent's report wakes no one");
     }
 
     #[test]

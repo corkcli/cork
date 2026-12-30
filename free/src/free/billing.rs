@@ -78,8 +78,21 @@ pub fn workspace_limit_for(_store: &Store, _owned: &[Value]) -> Option<i64> {
     None
 }
 
+/// The plan, as the dashboard reads it (`GET /api/billing/plan`): the local
+/// workspace's record, unlimited, and no hours to count.
 pub fn router() -> axum::Router<Arc<crate::App>> {
-    axum::Router::new()
+    axum::Router::new().route("/api/billing/plan", axum::routing::get(api_plan))
+}
+
+async fn api_plan(
+    axum::extract::State(app): axum::extract::State<Arc<crate::App>>, headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<Value>,
+) -> crate::routes_account::Answer {
+    let workspace = crate::routes_account::text(&query, "workspace");
+    match crate::routes_account::member_of(&app, &headers, &workspace) {
+        Ok(auth) => crate::routes_account::ok(json!({"plan": plan_of(&app.store, &auth.workspace), "hours": Value::Null})),
+        Err(refused) => refused,
+    }
 }
 
 // agent hours (the cloud's meter): on one machine nothing is metered

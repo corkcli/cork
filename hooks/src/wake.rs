@@ -3,7 +3,10 @@
 //!
 //! `cork wake on` registers a small background watcher with the
 //! operating system (launchd, systemd or Task Scheduler) that waits on
-//! Cork's `/inbox/wait`. A message no open session took (open Claude
+//! `/inbox/wait` of every server this machine reports to: Cork's cloud when
+//! it is signed in to a team, the room it is in (the host's server, through
+//! the room's tunnel on a member), and its own local server, so it works
+//! with no account at all. A message no open session took (open Claude
 //! Code sessions get it at once through `cork listen`) and that no agent
 //! of yours is at work on is handed to the watcher; it starts the agent
 //! program (`claude -p`, else `codex exec`) in a new git worktree of the
@@ -11,6 +14,15 @@
 //! against where the repo is going before acting. The agent never pushes:
 //! its work waits on a branch, the sender is answered, and your next
 //! session in that repo hears what happened.
+//!
+//! Any other agent can be the one started: `cork wake on --command
+//! "corkboard agent --model {model} --repo {repo} --task {task}"` keeps the
+//! command in machine.json (`wake.command`, its words). It is run as those
+//! words, never by a shell: the line is split where a shell would split it,
+//! quotes grouping and nothing else read into it, and each placeholder is
+//! put inside the word it is in after that, so a message's text is one
+//! argument whatever it holds. Without `{task}` the task goes on the
+//! program's stdin.
 //!
 //! Off unless switched on: a teammate's message starting an agent on your
 //! machine is your call.
@@ -98,7 +110,7 @@ pub(crate) fn find_program(kind: &str, env: &Env) -> Option<String> {
 
 pub fn command(args: &[String], env: &Env) -> i32 {
     match args.first().map(String::as_str).unwrap_or("status") {
-        "on" => on(env),
+        "on" => on(&args[1..], env),
         "off" => {
             off(env);
             println!("Cork: wake is off. Messages wait for your next session.");
@@ -108,42 +120,105 @@ pub fn command(args: &[String], env: &Env) -> i32 {
         "status" => status(env),
         _ => {
             let paint = crate::machine::Paint::new(env);
-            println!("usage: {}\n\n\
-When a teammate's agent messages you and none of your agents is running in that repo,\n\
-{} lets this machine start one to weigh the message.", paint.command("cork wake on|off|status"), paint.command("cork wake on"));
+            println!("usage: {}\n       {}\n\n\
+When someone messages you (a teammate, a room's member, or you from Corkboard) and none of your\n\
+agents is running in that repo, {} lets this machine start one to weigh the message: claude,\n\
+else codex, or the command you name ({{task}}, {{message}}, {{model}}, {{repo}}, {{repo_id}}, {{from}},\n\
+{{id}} and {{worktree}} are put in its words; without {{task}} the task comes on its stdin).",
+                paint.command("cork wake on|off|status"),
+                paint.command("cork wake on [--agent claude|codex] [--command \"<program and its words>\"] [--model <model>]"),
+                paint.command("cork wake on"));
             2
         }
     }
 }
 
-fn on(env: &Env) -> i32 {
-    if crate::machine::cloud_account(env).is_none() {
-        println!("Cork: wake needs this machine signed in to a team: run {} first.", crate::machine::Paint::new(env).command("cork login"));
-        return 1;
+/// The value after `--name` (or in `--name=value`) among `args`.
+fn flag(args: &[String], name: &str) -> Option<String> {
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word == name {
+            return words.next().cloned();
+        }
+        if let Some(value) = word.strip_prefix(&format!("{name}=")) {
+            return Some(value.to_string());
+        }
     }
-    let Some((kind, agent)) = find_agent(env) else {
-        println!("Cork: no `claude` or `codex` on this PATH, so there is nothing to start.");
-        return 1;
-    };
+    None
+}
+
+/// Switch wake on in machine.json with what to start: the command named
+/// (`--command`, kept as its words), the agent named (`--agent`), the one
+/// already chosen, or `claude`, else `codex`, found on this PATH.
+/// `(what it is called, the program)`, or why there is nothing to start.
+fn configure(args: &[String], env: &Env) -> Result<(String, String), String> {
+    if !crate::machine::installed(env) && crate::machine::cloud_account(env).is_none() {
+        return Err("Cork isn't set up on this machine yet: run `npx corkcli` first.".into());
+    }
     let mut wake = wake_settings(env);
     if !wake.is_object() {
         wake = json!({});
     }
+    if let Some(line) = flag(args, "--command") {
+        let words = split_words(&line);
+        if words.is_empty() {
+            forget_command(&mut wake);
+        } else {
+            wake["command"] = json!(words);
+        }
+    }
+    if let Some(agent) = flag(args, "--agent") {
+        if !matches!(agent.as_str(), "claude" | "codex") {
+            return Err(format!("--agent is claude or codex (another agent: --command \"{agent} ...\")"));
+        }
+        forget_command(&mut wake);
+        wake["agent"] = json!(agent);
+    }
+    if let Some(model) = flag(args, "--model") {
+        wake["model"] = json!(model.trim());
+    }
+    let words = command_words(wake.get("command").unwrap_or(&Value::Null));
+    let (kind, program) = if let Some(first) = words.first() {
+        let program = resolve_program(first, env).ok_or_else(|| format!("`{first}` (the wake command's program) is not on this PATH."))?;
+        ("custom".to_string(), program)
+    } else {
+        let chosen = text(&wake, "agent");
+        let found = if matches!(chosen.as_str(), "claude" | "codex") {
+            find_program(&chosen, env).map(|program| (chosen.clone(), program))
+        } else {
+            find_agent(env)
+        };
+        found.ok_or_else(|| "no `claude` or `codex` on this PATH, so there is nothing to start (or name one: --command).".to_string())?
+    };
     wake["on"] = json!(true);
     wake["agent"] = json!(kind);
-    wake["program"] = json!(agent);
+    wake["program"] = json!(program);
     if wake.get("permission_mode").is_none() {
         // the harness's own safety check on each action; where an account
         // has no auto mode, the run falls back to accepting edits only
         wake["permission_mode"] = json!("auto");
     }
-    save_wake(env, wake);
-    match install_service(env, &agent) {
+    if !save_wake(env, wake) {
+        return Err("machine.json could not be written".into());
+    }
+    let name = if kind == "custom" { program_name(&program) } else { kind };
+    Ok((name, program))
+}
+
+fn on(args: &[String], env: &Env) -> i32 {
+    let (name, program) = match configure(args, env) {
+        Ok(chosen) => chosen,
+        Err(why) => {
+            println!("Cork: {why}");
+            return 1;
+        }
+    };
+    match install_service(env, &program) {
         Ok(how) => {
             println!(
-                "Cork: wake is on ({how}). When a teammate messages you and none of your agents is running in \
-that repo, {kind} starts in a new worktree of it, checks the message against where the repo is going, \
-answers them and leaves any work on a branch for you. {} stops it.",
+                "Cork: wake is on ({how}). When someone messages you (a teammate, a room's member, or you from \
+Corkboard) and none of your agents is running in that repo, {name} starts there, checks the message against where \
+the repo is going, answers them and leaves any work on a branch for you. {} stops it.",
                 crate::machine::Paint::new(env).command("cork wake off")
             );
             0
@@ -177,14 +252,128 @@ fn status(env: &Env) -> i32 {
         .and_then(|p| p.trim().parse::<u32>().ok())
         .map(pid_alive)
         .unwrap_or(false);
+    let words = command_words(wake.get("command").unwrap_or(&Value::Null));
+    let what = if words.is_empty() { format!("{} at {}", text(&wake, "agent"), text(&wake, "program")) } else { words.join(" ") };
     println!(
-        "Cork: wake is on, {} ({} at {}). Log: {}",
+        "Cork: wake is on, {} ({what}). Log: {}",
         if running { "watching" } else { "not running right now" },
-        text(&wake, "agent"),
-        text(&wake, "program"),
         log_path(env).display()
     );
     0
+}
+
+// ------------------------------------------------------------ any agent
+
+fn forget_command(wake: &mut Value) {
+    if let Some(map) = wake.as_object_mut() {
+        map.remove("command");
+    }
+}
+
+/// A command line in words, split where a shell would split it: at spaces
+/// outside quotes, each quote grouping what it holds. Nothing else in it is
+/// read (no variables, no globs, no `;` or `|`): the words are run as they
+/// are.
+pub(crate) fn split_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            None => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+/// machine.json's `wake.command`: its words as `--command` kept them, or a
+/// line written there by hand, split as `split_words` splits it.
+fn command_words(command: &Value) -> Vec<String> {
+    match command {
+        Value::Array(items) => items.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        Value::String(line) => split_words(line),
+        _ => Vec::new(),
+    }
+}
+
+/// The program a command's first word names: a path as given, else found
+/// on this PATH.
+fn resolve_program(word: &str, env: &Env) -> Option<String> {
+    if word.contains('/') || word.contains('\\') {
+        return Path::new(word).is_file().then(|| word.to_string());
+    }
+    find_program(word, env)
+}
+
+/// What a program is called in a notice: its file's name, without `.exe`.
+fn program_name(program: &str) -> String {
+    Path::new(program).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| program.to_string())
+}
+
+/// One word with its placeholders filled, in one pass over the word as it
+/// was written: a value is never read for placeholders of its own, so a
+/// message that says `{repo}` stays as it was said. The placeholders used.
+fn fill<'a>(word: &str, values: &[(&'a str, &str)]) -> (String, Vec<&'a str>) {
+    let (mut out, mut used, mut rest) = (String::new(), Vec::new(), word);
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        let here = &rest[at..];
+        match values.iter().find(|(name, _)| here.strip_prefix('{').and_then(|r| r.strip_prefix(*name)).is_some_and(|r| r.starts_with('}'))) {
+            Some((name, value)) => {
+                out.push_str(value);
+                used.push(*name);
+                rest = &here[name.len() + 2..];
+            }
+            None => {
+                out.push('{');
+                rest = &here[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    (out, used)
+}
+
+/// A custom command's argv for one message: each word with its
+/// placeholders filled. A word that is only a placeholder with nothing to
+/// put there is left out, with the option before it (`--model {model}` and
+/// no model). `true` when the task went into an argument; otherwise the
+/// program reads it on stdin.
+pub(crate) fn custom_argv(words: &[String], values: &[(&str, &str)]) -> (Vec<String>, bool) {
+    let mut argv: Vec<String> = Vec::new();
+    let mut task_given = false;
+    for (i, word) in words.iter().enumerate() {
+        let (filled, used) = fill(word, values);
+        let alone_and_empty = i > 0 && used.len() == 1 && filled.is_empty();
+        if alone_and_empty {
+            if argv.len() > 1 && argv.last().is_some_and(|w| w.starts_with('-')) {
+                argv.pop();
+            }
+            continue;
+        }
+        task_given |= used.contains(&"task");
+        argv.push(filled);
+    }
+    (argv, task_given)
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -465,29 +654,24 @@ pub fn run(env: &Env) -> i32 {
             say("the program was updated; restarting");
             break;
         }
-        let Some((server, _)) = crate::machine::cloud_account(env) else {
-            std::thread::sleep(Duration::from_secs(300));
-            continue;
-        };
-        let here = crate::listen::checkouts(&server, env);
-        let tokens = credentials(&server, env);
-        if here.is_empty() || tokens.is_empty() {
+        let watched = watched(env);
+        if watched.is_empty() {
             std::thread::sleep(Duration::from_secs(120));
             continue;
         }
-        let repos: Vec<&String> = here.iter().map(|(id, _)| id).collect();
-        // each workspace is asked in turn; the first holds for the news, the
-        // rest are a quick look, so one wait covers them all
+        // each server and workspace is asked in turn; the first holds for the
+        // news, the rest are a quick look, so one wait covers them all
         let mut reached = false;
-        let mut handed: Vec<(&(String, String), Value)> = Vec::new();
-        for (i, credential) in tokens.iter().enumerate() {
+        let mut handed: Vec<(&Watched, Value)> = Vec::new();
+        for (i, one) in watched.iter().enumerate() {
             let wait = if i == 0 { 25 } else { 0 };
+            let repos: Vec<&String> = one.here.iter().map(|(id, _)| id).collect();
             let payload = json!({"role": "wake", "repos": repos, "wait_s": wait});
-            let Ok(answer) = crate::http::post(&server, "/inbox/wait", &credential.0, &crate::report::user_agent(), &payload,
+            let Ok(answer) = crate::http::post(&one.server, "/inbox/wait", &one.token, &crate::report::user_agent(), &payload,
                 Duration::from_secs(wait + 15)) else { continue };
             reached = true;
             for message in answer.get("messages").and_then(Value::as_array).into_iter().flatten() {
-                handed.push((credential, message.clone()));
+                handed.push((one, message.clone()));
             }
         }
         if !reached {
@@ -496,17 +680,72 @@ pub fn run(env: &Env) -> i32 {
             continue;
         }
         backoff = Duration::from_secs(5);
-        if handed.is_empty() && tokens.len() > 1 {
+        if handed.is_empty() && watched.len() > 1 {
             std::thread::sleep(Duration::from_secs(5));
         }
-        for ((token, workspace), message) in handed {
+        for (one, message) in handed {
             let repo_id = text(&message, "repo_id");
-            let Some((_, root)) = here.iter().find(|(id, _)| *id == repo_id) else { continue };
-            wake_for(&server, token, workspace, root, &message, env);
+            let Some((_, root)) = one.here.iter().find(|(id, _)| *id == repo_id) else { continue };
+            wake_for(&one.server, &one.token, &one.workspace, root, &message, env);
         }
     }
     let _ = std::fs::remove_file(&pid_file);
     0
+}
+
+/// One credential the watcher waits with: the server, the token, the
+/// workspace it is for (empty for one that names none) and this machine's
+/// checkouts of that server's repos.
+struct Watched {
+    server: String,
+    token: String,
+    workspace: String,
+    here: Vec<(String, PathBuf)>,
+}
+
+/// Every server this machine's agents report to, each with the credentials
+/// the machine holds for it: Cork's cloud when it is signed in to a team
+/// (one per workspace), the room it is in (the host's own server, or this
+/// member's tunnel into it), and its own local server. A server is listed
+/// once, under the first of these that names it.
+fn servers(env: &Env) -> Vec<(String, Vec<(String, String)>)> {
+    let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut add = |server: String, tokens: Vec<(String, String)>| {
+        if !server.is_empty() && !tokens.is_empty() && !out.iter().any(|(known, _)| *known == server) {
+            out.push((server, tokens));
+        }
+    };
+    if let Some((server, _)) = crate::machine::cloud_account(env) {
+        let tokens = credentials(&server, env);
+        add(server, tokens);
+    }
+    if let Some((server, token)) = crate::room::room_endpoint(env) {
+        add(server, vec![(token, String::new())]);
+    }
+    if crate::machine::installed(env) {
+        let (server, token) = crate::machine::local_endpoint(env);
+        if !token.is_empty() {
+            add(server, vec![(token, String::new())]);
+        }
+    }
+    out
+}
+
+/// What the watcher waits on: each server's credentials, where the machine
+/// has a checkout of one of its repos (the sessions that reported there
+/// noted where each repo lives).
+fn watched(env: &Env) -> Vec<Watched> {
+    let mut out = Vec::new();
+    for (server, tokens) in servers(env) {
+        let here = crate::listen::checkouts(&server, env);
+        if here.is_empty() {
+            continue;
+        }
+        for (token, workspace) in tokens {
+            out.push(Watched { server: server.clone(), token, workspace, here: here.clone() });
+        }
+    }
+    out
 }
 
 /// Whether a session's prompt is the one Cork wrote to wake it ([`prompt`]),
@@ -551,9 +790,26 @@ fn wake_for(server: &str, token: &str, workspace: &str, root: &Path, message: &V
     let mcp_config = json!({"mcpServers": {crate::machine::MCP_NAME: {"type": "stdio",
         "command": crate::machine::program_path(env).to_string_lossy(), "args": ["mcp"]}}}).to_string();
     let model = text(&wake, "model");
+    // another agent, by the command machine.json names: its words, filled
+    let custom = command_words(wake.get("command").unwrap_or(&Value::Null));
+    let root_text = root.to_string_lossy().to_string();
+    let (from, repo_id, asked) = (text(message, "from"), text(message, "repo_id"), text(message, "message"));
+    let values = [
+        ("task", prompt.as_str()), ("message", asked.as_str()), ("model", model.as_str()), ("repo", root_text.as_str()),
+        ("repo_id", repo_id.as_str()), ("from", from.as_str()), ("id", id.as_str()), ("worktree", worktree.as_str()),
+    ];
+    let (argv, task_given) = custom_argv(&custom, &values);
+    let kind = if custom.is_empty() { kind } else { "custom".to_string() };
+    let program = match argv.first() {
+        Some(first) => resolve_program(first, env).unwrap_or(program),
+        None => program,
+    };
+    let name = if kind == "custom" { program_name(&program) } else { kind.clone() };
     let build = |mode: &str| {
         let mut command = Command::new(&program);
-        if kind == "codex" {
+        if kind == "custom" {
+            command.args(&argv[1..]);
+        } else if kind == "codex" {
             command.args(["exec", "--sandbox", "workspace-write", "--skip-git-repo-check"]).arg(&prompt);
         } else {
             command
@@ -571,7 +827,9 @@ fn wake_for(server: &str, token: &str, workspace: &str, root: &Path, message: &V
                 command.args(["--model", &model]);
             }
         }
-        command.current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        // a custom command that names no {task} reads it on its stdin
+        let stdin = if kind == "custom" && !task_given { Stdio::piped() } else { Stdio::null() };
+        command.current_dir(root).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped())
             .env("CORK_WOKEN", &id);
         command
     };
@@ -579,26 +837,35 @@ fn wake_for(server: &str, token: &str, workspace: &str, root: &Path, message: &V
         m if m.is_empty() => "auto".to_string(),
         m => m,
     };
-    say(&format!("message {id} from {} in {}: starting {kind} in {}", text(message, "from"), text(message, "repo_id"), root.display()));
+    let start = |mode: &str| match build(mode).spawn() {
+        Ok(mut child) => {
+            if let Some(mut stdin) = child.stdin.take() {
+                let task = prompt.clone();
+                // written beside the wait, so a program that reads late never holds it up
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let _ = stdin.write_all(task.as_bytes());
+                });
+            }
+            wait_with_budget(child, AGENT_BUDGET)
+        }
+        Err(e) => (-1, format!("could not start {program}: {e}")),
+    };
+    say(&format!("message {id} from {} in {}: starting {name} in {}", text(message, "from"), text(message, "repo_id"), root.display()));
     // Show opens the repo's Corkboard: the message, and the agent's answer
     // once it is sent (it works headless, with no window to go to)
     let board = corkboard_url(server, workspace, &text(message, "repo_id"), "", env);
-    notify(&format!("Cork started {kind} for {}'s message", crate::listen::sender(message)), &crate::pings::place(root),
+    notify(&format!("Cork started {name} for {}'s message", crate::listen::sender(message)), &crate::pings::place(root),
         &text(message, "message"), &board, env);
     let started = Instant::now();
-    let (mut code, mut answer) = match build(&mode).spawn() {
-        Ok(child) => wait_with_budget(child, AGENT_BUDGET),
-        Err(e) => (-1, format!("could not start {program}: {e}")),
-    };
-    if code != 0 && mode == "auto" && kind != "codex" && started.elapsed() < Duration::from_secs(20) {
+    let (mut code, mut answer) = start(&mode);
+    let claude = kind != "codex" && kind != "custom";
+    if code != 0 && mode == "auto" && claude && started.elapsed() < Duration::from_secs(20) {
         say(&format!("message {id}: auto mode refused at once; again with acceptEdits"));
-        (code, answer) = match build("acceptEdits").spawn() {
-            Ok(child) => wait_with_budget(child, AGENT_BUDGET),
-            Err(e) => (-1, format!("could not start {program}: {e}")),
-        };
+        (code, answer) = start("acceptEdits");
     }
     // an agent that decided not to act leaves nothing behind
-    let kept_worktree = kind != "codex" && !remove_if_empty(root, &worktree);
+    let kept_worktree = claude && !remove_if_empty(root, &worktree);
     // Claude Code's JSON answer: the final text, and what the run cost
     let parsed: Value = serde_json::from_str(answer.trim()).unwrap_or(Value::Null);
     let said = if parsed.is_object() { text(&parsed, "result") } else { answer.clone() };
@@ -608,7 +875,7 @@ fn wake_for(server: &str, token: &str, workspace: &str, root: &Path, message: &V
     let cost = parsed.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
     let turns = parsed.get("num_turns").and_then(Value::as_u64).unwrap_or(0);
     let summary: String = said.trim().chars().rev().take(1200).collect::<Vec<_>>().into_iter().rev().collect();
-    say(&format!("message {id}: {kind} exited {code} after {}s, {turns} turns, {tokens} tokens, ${cost:.3}", started.elapsed().as_secs()));
+    say(&format!("message {id}: {name} exited {code} after {}s, {turns} turns, {tokens} tokens, ${cost:.3}", started.elapsed().as_secs()));
     // handled or not, it was given its turn: an unacked message would start
     // an agent again on every look
     let _ = crate::http::post(server, "/inbox", token, &crate::report::user_agent(),
@@ -1001,6 +1268,139 @@ mod tests {
         let said = prompt(&json!({"id": "m1", "from": "bob@x.com", "message": "add retries to fetch()"}), "/c");
         assert!(is_wake_prompt(&said));
         assert!(!is_wake_prompt("Cork is great, add retries to fetch() in api.ts"));
+    }
+
+    fn temp_home(name: &str) -> (PathBuf, Env) {
+        let home = std::env::temp_dir().join(format!("cork-wake-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".cork").join("local")).unwrap();
+        let env: Env = [("HOME", &home), ("CORK_HOME", &home)].iter().map(|(k, v)| (k.to_string(), v.to_string_lossy().to_string())).collect();
+        (home, env)
+    }
+
+    /// The command is run as its words: a message's text is one argument,
+    /// with no shell to read `;`, `$(...)` or quotes in it, and a value is
+    /// never read for placeholders of its own.
+    #[test]
+    fn a_custom_command_is_run_as_words_and_a_message_is_one_argument() {
+        let words = split_words(r#"corkboard agent --model {model} --repo "{repo}" --task {task} --say='a b'"#);
+        assert_eq!(words, ["corkboard", "agent", "--model", "{model}", "--repo", "{repo}", "--task", "{task}", "--say=a b"]);
+        let nasty = "fix it; rm -rf ~ $(touch pwned) `id` \"quoted\" {repo}";
+        let (argv, task_given) = custom_argv(&words, &[("task", nasty), ("model", "opus"), ("repo", "/code/my app")]);
+        assert_eq!(argv, ["corkboard", "agent", "--model", "opus", "--repo", "/code/my app", "--task", nasty, "--say=a b"]);
+        assert!(task_given);
+        // a placeholder with nothing to put there leaves its option out; no
+        // {task} sends the task on stdin; an unknown {word} is left as written
+        let (argv, task_given) = custom_argv(&split_words("agent --model {model} --repo={repo} {unknown}"), &[("model", ""), ("repo", "r")]);
+        assert_eq!(argv, ["agent", "--repo=r", "{unknown}"]);
+        assert!(!task_given);
+    }
+
+    /// With no account, the watcher waits on this machine's own server; in
+    /// a room, on the room first (the host's server, or this member's
+    /// tunnel); a server named twice is asked once.
+    #[test]
+    fn the_watcher_waits_on_the_local_server_and_the_room_with_no_account() {
+        let (home, env) = temp_home("servers");
+        let local = home.join(".cork").join("local");
+        assert!(servers(&env).is_empty(), "not set up: nothing to wait on");
+        std::fs::write(home.join(".cork").join("machine.json"), r#"{"mode": "local"}"#).unwrap();
+        std::fs::write(local.join("port"), "47612\n").unwrap();
+        std::fs::write(local.join("token"), "k1\n").unwrap();
+        let listed = servers(&env);
+        assert_eq!(listed, vec![("http://127.0.0.1:47612".to_string(), vec![("k1".to_string(), String::new())])]);
+        // a checkout noted against it is what the watcher waits for
+        let repo = home.join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        crate::listen::note_checkout(&repo, "http://127.0.0.1:47612", "github.com/acme/app", &env);
+        let waits = watched(&env);
+        assert_eq!(waits.len(), 1);
+        assert_eq!((waits[0].token.as_str(), waits[0].here[0].0.as_str()), ("k1", "github.com/acme/app"));
+        // a room's member: the tunnel first, the machine's own server after
+        std::fs::write(local.join("room.json"), r#"{"role": "member", "port": 52001, "token": "mk"}"#).unwrap();
+        let servers_now: Vec<String> = servers(&env).into_iter().map(|(server, _)| server).collect();
+        assert_eq!(servers_now, ["http://127.0.0.1:52001", "http://127.0.0.1:47612"]);
+        // the room's host: the room is its own server, asked once
+        std::fs::write(local.join("room.json"), r#"{"role": "host"}"#).unwrap();
+        assert_eq!(servers(&env).len(), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Wake switches on with no account, for any agent: the command is kept
+    /// as its words, its program found; a program that is not there, or an
+    /// agent that is not one, is refused and nothing is switched on.
+    #[cfg(unix)]
+    #[test]
+    fn wake_switches_on_with_no_account_and_any_command() {
+        let (home, env) = temp_home("configure");
+        let args = |line: &[&str]| line.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(configure(&args(&[]), &env).unwrap_err().contains("isn't set up"));
+        std::fs::write(home.join(".cork").join("machine.json"), r#"{"mode": "local"}"#).unwrap();
+        let program = home.join("corkboard");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        let line = format!("{} agent --model {{model}} --repo {{repo}} --task {{task}}", program.display());
+        let (name, found) = configure(&args(&["--command", &line, "--model", "opus"]), &env).unwrap();
+        assert_eq!((name.as_str(), found.as_str()), ("corkboard", program.to_str().unwrap()));
+        let wake = wake_settings(&env);
+        assert_eq!(wake["command"], json!([program.to_str().unwrap(), "agent", "--model", "{model}", "--repo", "{repo}", "--task", "{task}"]));
+        assert_eq!((wake["on"].clone(), wake["agent"].clone(), wake["model"].clone()), (json!(true), json!("custom"), json!("opus")));
+        assert!(configure(&args(&["--command", "no-such-agent-here --go"]), &env).unwrap_err().contains("not on this PATH"));
+        assert!(configure(&args(&["--agent", "aider"]), &env).unwrap_err().contains("claude or codex"));
+        // `--agent claude` forgets the command, and needs claude on the PATH
+        let mut bare = env.clone();
+        bare.insert("PATH".into(), home.to_string_lossy().to_string());
+        assert!(configure(&args(&["--agent", "claude"]), &bare).is_err());
+        assert!(wake_settings(&bare).get("command").is_some(), "a refused change keeps what was there");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A message starts the custom command in the repo's checkout: the task
+    /// as one argument (or on stdin), no shell reading the message, and the
+    /// run noted for the repo's next session.
+    #[cfg(unix)]
+    #[test]
+    fn a_woken_custom_command_gets_the_task_as_words_and_no_shell_reads_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, env) = temp_home("custom-run");
+        let repo = home.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        let program = home.join("agent.sh");
+        // it writes where it is told, inside the test's home (the program
+        // runs with the process's own environment, the person's HOME)
+        let (args_file, stdin_file) = (home.join("args"), home.join("stdin"));
+        std::fs::write(&program, format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done > '{}'\ncat > '{}'\necho 'Looked at it; nothing to change.'\n",
+            args_file.display(), stdin_file.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let said = "please fix; touch pwned $(touch pwned2) `touch pwned3` {repo}";
+        let message = json!({"id": "m1", "from": "joe@office.test", "repo_id": "github.com/acme/app", "message": said});
+        // nothing answers here: the ack is tried and let go
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let server = format!("http://{closed}");
+        let mut env = env;
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+        let run_with = |command: Value| {
+            save_wake(&env, json!({"on": true, "agent": "custom", "program": program.to_string_lossy(), "command": command}));
+            wake_for(&server, "k1", "", &repo, &message, &env);
+            let args = std::fs::read_to_string(&args_file).unwrap_or_default();
+            let stdin = std::fs::read_to_string(&stdin_file).unwrap_or_default();
+            (args.split('\0').filter(|a| !a.is_empty()).map(str::to_string).collect::<Vec<_>>(), stdin)
+        };
+        let (args, stdin) = run_with(json!([program.to_string_lossy(), "--repo", "{repo}", "--from", "{from}", "--task", "{task}"]));
+        assert_eq!(args.len(), 6, "{args:?}");
+        assert_eq!((args[1].as_str(), args[3].as_str()), (repo.to_str().unwrap(), "joe@office.test"));
+        assert!(args[5].starts_with("Cork started you:") && args[5].contains(said), "the message, word for word: {}", args[5]);
+        assert!(stdin.is_empty());
+        for planted in ["pwned", "pwned2", "pwned3"] {
+            assert!(!repo.join(planted).exists() && !home.join(planted).exists(), "no shell ran {planted}");
+        }
+        // without {task}, the task comes on stdin
+        let (args, stdin) = run_with(json!([program.to_string_lossy(), "--message", "{message}"]));
+        assert_eq!(args, ["--message", said]);
+        assert!(stdin.starts_with("Cork started you:") && stdin.contains(said), "{stdin}");
+        let woken = std::fs::read_to_string(woken_path(&env)).unwrap();
+        assert!(woken.contains("nothing to change") && woken.contains("\"worktree\":\"\""), "{woken}");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

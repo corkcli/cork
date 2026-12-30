@@ -1792,8 +1792,7 @@ mod tests {
         let (mut b, _) = s.client("cat_bob", "sb").unwrap();
         let scope = s.scope();
         let hub = Arc::clone(&s.app.protocol);
-        // the dashboard's sender (dashmsg) is the cloud's
-        #[cfg(feature = "cloud")]
+        // the dashboard's sender (dashmsg): the cloud's dashboard and Corkboard
         {
             let live = |to: &str, session: &str, text: &str| hub.deliver_to_session(&scope, session, to, "alice@x.dev", text);
             let sent = crate::dashmsg::send_with(&s.app.store, &scope, WS, REPO, "alice@x.dev",
@@ -1810,14 +1809,11 @@ mod tests {
         assert!(!hub.deliver_to_session(&scope, "sb", "alice@x.dev", "carol", "x"));
         // and a session's own message frame reaches Cork's inboxes too
         let (mut a, _) = s.client("cat_alice", "sa").unwrap();
-        #[cfg(feature = "cloud")]
         let threaded = |s: &Server| crate::dashmsg::thread(&s.app.store, &scope, WS, "alice@x.dev", 0.0)["messages"].as_array().unwrap().len();
-        #[cfg(feature = "cloud")]
         let before = threaded(&s);
         a.send(&ClientFrame::Message(cork_protocol::SendMessage { req: None, to: Some("sb".into()), anchor: None, text: "ping".into() })).unwrap();
         wait_for(&mut b, |f| matches!(f, ServerFrame::Message(m) if m.text == "ping").then_some(()));
         // heard live: in the thread, not queued again in bob's inbox
-        #[cfg(feature = "cloud")]
         eventually(|| threaded(&s) == before + 1);
         assert!(s.app.store.kv_list("inbox", &format!("{scope}:bob@x.dev:")).is_empty());
         // nobody of bob's connected: the inbox carries it
