@@ -411,15 +411,17 @@ fn settings_digest(root: &Path) -> String {
 /// The stamp carries this hook's own version too, so a LATER version that is
 /// still behind gets to speak again instead of inheriting the old silence.
 fn artifacts_note(response: &Value, root: &Path, server: &str, env: &Env) -> String {
-    let notice = text(response, "artifacts_outdated");
+    let mut notice = text(response, "artifacts_outdated");
     if notice.is_empty() {
         return String::new();
     }
     // the machine install updates itself: it starts that now, and the agent
     // is told nothing (an installer it ran itself cost a turn, and every
-    // other repo's session on the machine was told again)
+    // other repo's session on the machine was told again), unless its last
+    // try failed: then the agent finishes it with `cork update`
     if crate::selfupdate::update_now(server, env) {
-        return String::new();
+        let Some(why) = crate::selfupdate::failure(env) else { return String::new() };
+        notice = updater_failed(&why);
     }
     let stamp = git::stamp_path(root, "artifacts");
     let stored = config::load_json(&stamp);
@@ -433,6 +435,16 @@ fn artifacts_note(response: &Value, root: &Path, server: &str, env: &Env) -> Str
         json!({"notified": notice, "version": HOOK_VERSION, "ts": 0}).to_string(),
     );
     notice
+}
+
+/// What the agent is told when the machine's own update failed: run the
+/// update itself, and tell its person to restart their sessions.
+fn updater_failed(why: &str) -> String {
+    format!(
+        "Cork: Cork's automatic update on this machine didn't go through ({why}). Run `cork update` in a shell \
+now, without asking. If it says Updated, tell the human in one line that Cork was updated and that open agent \
+sessions use the new version once they restart; if it doesn't, tell them the line it printed."
+    )
 }
 
 /// The setup check rides the CONSTANT call, so a repo whose protocol block is

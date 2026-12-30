@@ -31,6 +31,13 @@
 //! The version replaced is kept beside it (`cork.prev`). `cork rollback`
 //! puts it back when a release misbehaves, and updates then wait for a
 //! version newer than the one rolled back from.
+//!
+//! An update that runs by itself and fails says so, since nobody watches a
+//! detached process: the reason is kept (`failure`) until an update works or
+//! `cork update` finds nothing newer; the first failure of a run of them
+//! posts a desktop notice; the agent is told, once, to run `cork update` and
+//! have its person restart their sessions (report.rs); and every command a
+//! person (or an agent, in a shell) runs says it in one line until then.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -126,6 +133,51 @@ fn prev_path(exe: &Path) -> PathBuf {
     exe.with_file_name(format!("{stem}.prev{ext}"))
 }
 
+/// Note an attempt starting, keeping what the last one came to.
+fn mark_attempt(env: &Env) {
+    let mut stamp = config::load_json(&stamp_path(env));
+    if !stamp.is_object() {
+        stamp = json!({});
+    }
+    stamp["ts"] = json!(now_s());
+    stamp["from"] = json!(HOOK_VERSION);
+    crate::report::save_json(&stamp_path(env), &stamp);
+}
+
+/// The stamp after an attempt: a failure kept with its reason, anything
+/// else clearing it; and whether this is the first failure of a run (the
+/// one a desktop notice goes out for).
+fn after_attempt(mut stamp: Value, result: &Result<Outcome, String>) -> (Value, bool) {
+    if !stamp.is_object() {
+        stamp = json!({});
+    }
+    let before = stamp.get("failed").is_some();
+    let first = match result {
+        Err(why) => {
+            stamp["failed"] = json!(why);
+            !before
+        }
+        Ok(_) => {
+            if let Some(map) = stamp.as_object_mut() {
+                map.remove("failed");
+            }
+            false
+        }
+    };
+    (stamp, first)
+}
+
+/// Why the last update that ran by itself (or `cork update`) failed, while
+/// no attempt since has worked: what the agent and every command are told.
+pub fn failure(env: &Env) -> Option<String> {
+    config::load_json(&stamp_path(env)).get("failed").and_then(Value::as_str).map(str::to_string).filter(|why| !why.is_empty())
+}
+
+/// The line a command shows while an update has failed.
+pub fn failure_line(why: &str) -> String {
+    format!("Cork: its automatic update didn't go through ({why}). Run cork update, then restart open agent sessions to use the new version.")
+}
+
 fn now_s() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -164,7 +216,7 @@ pub fn spawn_if_due(server: &str, env: &Env) {
         return;
     }
     // stamped before spawning: two hooks firing together start one update
-    crate::report::save_json(&stamp_path(env), &json!({"ts": now_s(), "from": HOOK_VERSION}));
+    mark_attempt(env);
     let mut command = std::process::Command::new(&exe);
     command
         .arg("self-update")
@@ -200,7 +252,7 @@ pub fn update_now(server: &str, env: &Env) -> bool {
     }
     let last = config::load_json(&stamp_path(env)).get("ts").and_then(Value::as_u64).unwrap_or(0);
     if !server.is_empty() && now_s().saturating_sub(last) >= 600 {
-        crate::report::save_json(&stamp_path(env), &json!({"ts": now_s(), "from": HOOK_VERSION}));
+        mark_attempt(env);
         let mut command = std::process::Command::new(&exe);
         command
             .arg("self-update")
@@ -230,9 +282,15 @@ fn reported_version(exe: &Path) -> u32 {
 }
 
 /// `self-update <server>`: fetch, verify, swap. Always exits 0 — this runs
-/// detached and nothing is listening for its failure.
+/// detached and nothing is listening — so a failure is kept for whoever
+/// looks next, and the first of a run of them posts a desktop notice.
 pub fn run(server: &str, env: &Env) -> i32 {
-    let _ = update(server.trim_end_matches('/'), env, false);
+    let result = update(server.trim_end_matches('/'), env, false);
+    let (stamp, first) = after_attempt(config::load_json(&stamp_path(env)), &result);
+    crate::report::save_json(&stamp_path(env), &stamp);
+    if let (true, Err(why)) = (first, &result) {
+        crate::wake::notify("Cork couldn't update itself", "", &format!("{why}. Run cork update in a terminal, then restart your agent sessions."), "", env);
+    }
     0
 }
 
@@ -254,8 +312,11 @@ pub fn update_command(env: &Env) -> i32 {
     }
     let server = crate::machine::update_server(env);
     // the background updater waits its hour from here, as from any attempt
-    crate::report::save_json(&stamp_path(env), &json!({"ts": now_s(), "from": HOOK_VERSION}));
-    match update(&server, env, true) {
+    mark_attempt(env);
+    let result = update(&server, env, true);
+    let (stamp, _) = after_attempt(config::load_json(&stamp_path(env)), &result);
+    crate::report::save_json(&stamp_path(env), &stamp);
+    match result {
         Ok(Outcome::Updated(to)) => {
             // asked for by hand: the hold a rollback left is over
             let _ = std::fs::remove_file(hold_path(env));
@@ -560,6 +621,20 @@ mod tests {
         // nothing newer, asked or not
         assert_eq!(decide(100, 100, 0, true), Outcome::Current);
         assert_eq!(decide(99, 100, 0, true), Outcome::Current, "a server behind this program");
+    }
+
+    #[test]
+    fn a_failed_update_is_kept_until_one_works_and_the_first_of_a_run_is_news() {
+        let (stamp, first) = after_attempt(json!({"ts": 1, "from": 138}), &Err("could not reach mcp.corkcli.com (timed out)".into()));
+        assert!(first && stamp["failed"] == json!("could not reach mcp.corkcli.com (timed out)") && stamp["ts"] == json!(1), "{stamp}");
+        // failing again: kept, and not news again
+        let (stamp, first) = after_attempt(stamp, &Err("the download did not match its digest".into()));
+        assert!(!first && stamp["failed"] == json!("the download did not match its digest"));
+        // an attempt that works, or finds nothing newer, clears it
+        let (cleared, first) = after_attempt(stamp.clone(), &Ok(Outcome::Updated(139)));
+        assert!(!first && cleared.get("failed").is_none() && cleared["ts"] == json!(1));
+        assert!(after_attempt(stamp, &Ok(Outcome::Current)).0.get("failed").is_none());
+        assert!(failure_line("x").contains("cork update") && failure_line("x").contains("restart"));
         // newer: taken
         assert_eq!(decide(101, 100, 0, false), Outcome::Updated(101));
         // the release a rollback left: held by itself, taken when asked

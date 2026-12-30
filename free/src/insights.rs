@@ -470,7 +470,10 @@ pub fn costs(store: &Store, scope: &str, days: f64) -> Value {
 }
 
 /// [`costs`] over several repos at once (a workspace's, as the dashboard
-/// shows them), with `by_repo` and `repos` when there is more than one. One
+/// shows them), with `by_repo`, `usd_by_repo` (each repo's own rows at
+/// their own rates: a cache read costs a twentieth of a fresh token on some
+/// models, so a share of the tokens is not a share of the dollars) and
+/// `repos` when there is more than one. One
 /// scope reads exactly as `costs` always did. Each model's tokens and
 /// dollars are also split by the effort it ran at (`by_model_effort`,
 /// `usd_by_model_effort`: model -> effort -> count, "" for a turn that named
@@ -491,6 +494,7 @@ pub fn costs_across(store: &Store, scopes: &[String], days: f64) -> Value {
         rows.sort_by(|(_, a), (_, b)| b.ts.partial_cmp(&a.ts).unwrap_or(std::cmp::Ordering::Equal).then(b.seq.cmp(&a.seq)));
     }
     let mut by_repo = Tally::default();
+    let mut usd_by_repo: BTreeMap<String, f64> = BTreeMap::new();
 
     let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
     let mut by_model = Tally::default();
@@ -539,6 +543,7 @@ pub fn costs_across(store: &Store, scopes: &[String], days: f64) -> Value {
         // each row at its own model's rates, its write TTLs and its serving
         let usd = row_usd(payload);
         est += usd;
+        *usd_by_repo.entry(repo.clone()).or_insert(0.0) += usd;
         *usd_by_model.entry(model.clone()).or_insert(0.0) += usd;
         let effort = crate::presence::Effort::of(payload);
         by_model_effort.entry(model.clone()).or_default().add(&effort.effort, tokens);
@@ -587,6 +592,7 @@ pub fn costs_across(store: &Store, scopes: &[String], days: f64) -> Value {
     });
     if scopes.len() > 1 {
         out["by_repo"] = tally_object(&by_repo, None);
+        out["usd_by_repo"] = json!(usd_by_repo.iter().map(|(r, usd)| (r.clone(), json!(python_round(*usd, 2)))).collect::<serde_json::Map<_, _>>());
         out["repos"] = json!(scopes.len());
     }
     out
@@ -851,6 +857,23 @@ mod tests {
         let old = rows.iter().find(|r| r.payload["turn_id"] == "bill:old").expect("row").payload.clone();
         assert_eq!((old.get("active_s"), old["before_hooks_s"].as_f64()), (None, Some(600.0)));
         assert!(rows.iter().find(|r| r.payload["turn_id"] == "bill:after").unwrap().payload.get("before_hooks_s").is_none());
+    }
+
+    #[test]
+    fn a_repos_dollars_are_its_own_rows_priced_not_its_share_of_the_tokens() {
+        let store = Store::open(std::path::Path::new(":memory:")).expect("store");
+        let (a, b) = ("w:github.com/acme/a", "w:github.com/acme/b");
+        let stamp = now();
+        // a: a million cache reads (cheap); b: a hundred thousand output tokens (dear)
+        crate::report::bill_usage(&store, a, "u1", "s1", "hook", "",
+            &[json!({"turn_id": "t:a", "model": "claude-opus-5-5", "cache_read_tokens": 1_000_000})], stamp);
+        crate::report::bill_usage(&store, b, "u1", "s2", "hook", "",
+            &[json!({"turn_id": "t:b", "model": "claude-opus-5-5", "output_tokens": 100_000})], stamp);
+        let window = costs_across(&store, &[a.to_string(), b.to_string()], 1.0);
+        assert_eq!(window["by_repo"], json!({"github.com/acme/a": 1_000_000, "github.com/acme/b": 100_000}));
+        // $0.20 and $2.00: by tokens, a would have taken ten elevenths of $2.20
+        assert_eq!(window["usd_by_repo"], json!({"github.com/acme/a": 0.2, "github.com/acme/b": 2.0}));
+        assert_eq!(window["est_usd"], json!(2.2));
     }
 
     #[test]

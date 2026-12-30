@@ -1,19 +1,20 @@
 //! What a model's tokens cost: the providers' own list prices, per counter.
 //!
-//! Every rate here was read off the provider's pricing page on 2026-10-17
-//! (Standard tier, USD per million tokens):
+//! Every rate here was read off the provider's pricing page on 2026-12-29
+//! (Standard tier, USD per million tokens; first read 2026-10-17):
 //! - Anthropic: https://platform.claude.com/docs/en/about-claude/pricing
 //!   (5-minute cache writes 1.25x input, 1-hour writes 2x, cache hits 0.1x
-//!   except Opus 5.5 / Sonnet 5.5 at 0.05x and Fable 5.1 / Mythos 5.1 at
-//!   0.025x; fast mode is 2x on Opus 5.5 / 5 / 4.8; US-only inference
+//!   except Opus 5.6 / 5.5 and Sonnet 5.6 / 5.5 at 0.05x and Fable 5.2 /
+//!   5.1 and Mythos 5.2 / 5.1 at 0.025x; fast mode is 2x; US-only inference
 //!   (`inference_geo: us`) is 1.1x on 4.6 and later; Haiku 5.5 prompts over
 //!   100K tokens are priced at 5x).
 //! - OpenAI: https://developers.openai.com/api/docs/pricing and the model
 //!   pages under https://developers.openai.com/api/docs/models/ (cached
-//!   input as listed; cache writes 1.25x input on GPT-5.6 and later, none
-//!   before; prompts over 272K input tokens 2x input and cache, 1.5x output
-//!   where the page lists a long-context price; Fast mode 2x; reasoning
-//!   tokens are output tokens and are already inside `output_tokens`).
+//!   input as listed; on GPT-5.6 and later a 30-minute cache write is 1.25x
+//!   input and a 12-hour one 2.5x, none before; prompts over 272K input
+//!   tokens 2x input and cache, 1.5x output where the page lists a
+//!   long-context price; Fast mode 2x, GPT-5.5's 2.5x; reasoning tokens are
+//!   output tokens and are already inside `output_tokens`).
 //!
 //! A model id is matched after normalising away what providers add around
 //! it (a date, a Bedrock/Vertex wrapper, an OpenRouter-style `vendor/`
@@ -21,6 +22,12 @@
 //! table id it extends at a `-` boundary, so `claude-haiku-4-5-20251001`
 //! is Haiku 4.5 and `gpt-5.6-luna` is never `gpt-5`. An id that matches
 //! nothing is priced at [`DEFAULT`] and reported as unpriced, never free.
+//!
+//! Cork's server also learns prices after a build ([`set_learned`]): a model
+//! this table does not list, read off a public price list, and a listed
+//! model whose new price a person approved. They are matched with the table
+//! by the same rule, a learned price winning a tie. The `cork` program on a
+//! machine learns none: it prices with this table alone.
 
 /// One model's list prices, $/Mtok.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,21 +44,33 @@ pub struct Price {
     pub long_over: i64,
     /// (input and cache, output) multipliers past `long_over`
     pub long_x: (f64, f64),
+    /// fast mode's multiplier on every counter
+    pub fast_x: f64,
+}
+
+impl Price {
+    /// A price as a price list gives it: its five rates, no long-context
+    /// tier, fast mode at the usual 2x.
+    pub const fn listed(input: f64, output: f64, cache_read: f64, write_5m: f64, write_1h: f64) -> Price {
+        Price { input, output, cache_read, write_5m, write_1h, long_over: 0, long_x: (1.0, 1.0), fast_x: FAST_X }
+    }
 }
 
 const fn anthropic(input: f64, output: f64, cache_read: f64) -> Price {
-    Price { input, output, cache_read, write_5m: input * 1.25, write_1h: input * 2.0, long_over: 0, long_x: (1.0, 1.0) }
+    Price { input, output, cache_read, write_5m: input * 1.25, write_1h: input * 2.0, long_over: 0, long_x: (1.0, 1.0), fast_x: FAST_X }
 }
 
 /// An OpenAI model with no cache-write charge (GPT-5.5 and earlier): a
 /// written token is billed as the input it is.
 const fn openai(input: f64, output: f64, cache_read: f64) -> Price {
-    Price { input, output, cache_read, write_5m: input, write_1h: input, long_over: 0, long_x: (1.0, 1.0) }
+    Price { input, output, cache_read, write_5m: input, write_1h: input, long_over: 0, long_x: (1.0, 1.0), fast_x: FAST_X }
 }
 
-/// GPT-5.6 and later: writes at 1.25x input, and the 272K long-context tier.
+/// GPT-5.6 and later: a 30-minute write at 1.25x input (`write_5m`, the
+/// short kind) and a 12-hour one at 2.5x (`write_1h`, the long kind), and
+/// the 272K long-context tier.
 const fn openai_56(input: f64, output: f64, cache_read: f64) -> Price {
-    Price { input, output, cache_read, write_5m: input * 1.25, write_1h: input * 1.25, long_over: 272_000, long_x: (2.0, 1.5) }
+    Price { input, output, cache_read, write_5m: input * 1.25, write_1h: input * 2.5, long_over: 272_000, long_x: (2.0, 1.5), fast_x: FAST_X }
 }
 
 /// A pre-5.6 OpenAI model whose page lists a 272K long-context price.
@@ -65,10 +84,13 @@ const HAIKU_5_5: Price = Price { long_over: 100_000, long_x: (5.0, 5.0), ..anthr
 /// matching id wins.
 const TABLE: &[(&str, Price)] = &[
     // Anthropic
+    ("claude-fable-5-2", anthropic(8.0, 40.0, 0.20)),
+    ("claude-mythos-5-2", anthropic(8.0, 40.0, 0.20)),
     ("claude-fable-5-1", anthropic(10.0, 50.0, 0.25)),
     ("claude-mythos-5-1", anthropic(10.0, 50.0, 0.25)),
     ("claude-fable-5", anthropic(10.0, 50.0, 1.0)),
     ("claude-mythos-5", anthropic(10.0, 50.0, 1.0)),
+    ("claude-opus-5-6", anthropic(4.0, 20.0, 0.20)),
     ("claude-opus-5-5", anthropic(4.0, 20.0, 0.20)),
     ("claude-opus-5", anthropic(5.0, 25.0, 0.50)),
     ("claude-opus-4-8", anthropic(5.0, 25.0, 0.50)),
@@ -77,6 +99,7 @@ const TABLE: &[(&str, Price)] = &[
     ("claude-opus-4-5", anthropic(5.0, 25.0, 0.50)),
     ("claude-opus-4-1", anthropic(15.0, 75.0, 1.50)),
     ("claude-opus-4", anthropic(15.0, 75.0, 1.50)),
+    ("claude-sonnet-5-6", anthropic(2.0, 10.0, 0.10)),
     ("claude-sonnet-5-5", anthropic(2.0, 10.0, 0.10)),
     ("claude-sonnet-5", anthropic(2.0, 10.0, 0.20)),
     ("claude-sonnet-4-6", anthropic(3.0, 15.0, 0.30)),
@@ -86,20 +109,24 @@ const TABLE: &[(&str, Price)] = &[
     ("claude-haiku-4-5", anthropic(1.0, 5.0, 0.10)),
     ("claude-3-5-haiku", anthropic(0.80, 4.0, 0.08)),
     // a Claude id newer than this table: its family's newest listed price
-    ("claude-fable", anthropic(10.0, 50.0, 0.25)),
-    ("claude-mythos", anthropic(10.0, 50.0, 0.25)),
+    ("claude-fable", anthropic(8.0, 40.0, 0.20)),
+    ("claude-mythos", anthropic(8.0, 40.0, 0.20)),
     ("claude-opus", anthropic(4.0, 20.0, 0.20)),
     ("claude-sonnet", anthropic(2.0, 10.0, 0.10)),
     ("claude-haiku", HAIKU_5_5),
     // OpenAI
+    ("gpt-6.3-astra", openai_56(8.0, 40.0, 0.40)),
+    ("gpt-6.2-astra", openai_56(8.0, 40.0, 0.40)),
     ("gpt-6-astra", openai_56(10.0, 50.0, 1.0)),
+    ("gpt-6.2-sol", openai_56(2.0, 10.0, 0.10)),
     ("gpt-6.1-sol", openai_56(2.0, 10.0, 0.10)),
     ("gpt-6-sol", openai_56(2.0, 10.0, 0.20)),
+    ("gpt-6.1-terra", openai_56(1.0, 5.0, 0.05)),
     ("gpt-6-luna", openai_56(0.10, 0.50, 0.01)),
-    ("gpt-5.6-sol", openai_56(4.0, 20.0, 0.40)),
+    ("gpt-5.6-sol", openai_56(5.0, 30.0, 0.50)),
     ("gpt-5.6-terra", openai_56(2.0, 12.0, 0.20)),
     ("gpt-5.6-luna", openai_56(0.20, 1.20, 0.02)),
-    ("gpt-5.5", openai_long(5.0, 30.0, 0.50)),
+    ("gpt-5.5", Price { fast_x: 2.5, ..openai_long(5.0, 30.0, 0.50) }),
     ("gpt-5.5-pro", openai_long(30.0, 180.0, 30.0)),
     ("gpt-5.4", openai_long(2.5, 15.0, 0.25)),
     ("gpt-5.4-pro", openai_long(30.0, 180.0, 30.0)),
@@ -120,6 +147,44 @@ const TABLE: &[(&str, Price)] = &[
     ("gpt-5-pro", openai(15.0, 120.0, 15.0)),
     ("codex-mini-latest", openai(1.50, 6.0, 0.375)),
 ];
+
+/// The ids in `TABLE` that stand for a whole family, newer versions included
+/// ("claude-opus"): a price that is a guess for any id it is the best match for.
+pub const FAMILIES: &[&str] = &["claude-fable", "claude-mythos", "claude-opus", "claude-sonnet", "claude-haiku"];
+
+/// Prices learned after this build (`set_learned`), by normalised id.
+static LEARNED: std::sync::RwLock<Vec<(String, Price)>> = std::sync::RwLock::new(Vec::new());
+
+/// Replace the learned prices: the server's price feed calls this when it
+/// reads its list or a person approves or reverts a price.
+pub fn set_learned(prices: Vec<(String, Price)>) {
+    if let Ok(mut learned) = LEARNED.write() {
+        *learned = prices.into_iter().map(|(id, price)| (normalize(&id), price)).collect();
+    }
+}
+
+/// The learned prices, as set.
+pub fn learned() -> Vec<(String, Price)> {
+    LEARNED.read().map(|learned| learned.clone()).unwrap_or_default()
+}
+
+/// The table's entry an id matches, by the same rule as `lookup` and with
+/// nothing learned: the id it matched and its price. None for an id only
+/// the default prices.
+pub fn listed(model: &str) -> Option<(&'static str, Price)> {
+    let id = normalize(model);
+    let mut best: Option<(&'static str, Price)> = None;
+    for (key, price) in TABLE {
+        if fits(&id, key) && best.is_none_or(|(b, _)| key.len() > b.len()) {
+            best = Some((key, *price));
+        }
+    }
+    best
+}
+
+fn fits(id: &str, key: &str) -> bool {
+    id == key || (id.starts_with(key) && id.as_bytes().get(key.len()) == Some(&b'-'))
+}
 
 /// An id nothing above matches: a mid-tier model's shape ($3 in / $15 out,
 /// cache reads a tenth of input), deliberate and documented rather than
@@ -179,14 +244,17 @@ pub fn normalize(model: &str) -> String {
     id
 }
 
-/// The list price for a model id, and whether the table knew it.
+/// The list price for a model id, and whether it is known: the table's
+/// best match or a learned price's, the longer id winning and a learned one
+/// a tie.
 pub fn lookup(model: &str) -> (Price, bool) {
     let id = normalize(model);
-    let mut best: Option<(&str, Price)> = None;
-    for (key, price) in TABLE {
-        let fits = id == *key || (id.starts_with(key) && id.as_bytes().get(key.len()) == Some(&b'-'));
-        if fits && best.is_none_or(|(b, _)| key.len() > b.len()) {
-            best = Some((key, *price));
+    let mut best: Option<(usize, Price)> = listed(&id).map(|(key, price)| (key.len(), price));
+    if let Ok(learned) = LEARNED.read() {
+        for (key, price) in learned.iter() {
+            if fits(&id, key) && best.is_none_or(|(len, _)| key.len() >= len) {
+                best = Some((key.len(), *price));
+            }
         }
     }
     match best {
@@ -243,7 +311,7 @@ pub fn usd(model: &str, counts: &Counts, serving: &Serving) -> f64 {
     }
     let mut x = 1.0;
     if serving.fast {
-        x *= FAST_X;
+        x *= p.fast_x;
     }
     if serving.us {
         x *= US_X;
@@ -299,17 +367,43 @@ mod tests {
         assert_eq!(rates("claude-haiku-4-5-20251001"), (1.0, 5.0, 0.10, 1.25, 2.0));
         assert_eq!(rates("claude-fable-5-1"), (10.0, 50.0, 0.25, 12.5, 20.0));
         assert_eq!(rates("claude-fable-5"), (10.0, 50.0, 1.0, 12.5, 20.0));
-        assert_eq!(rates("gpt-6-luna"), (0.10, 0.50, 0.01, 0.125, 0.125));
-        assert_eq!(rates("gpt-5.6-luna"), (0.20, 1.20, 0.02, 0.25, 0.25));
+        assert_eq!(rates("gpt-6-luna"), (0.10, 0.50, 0.01, 0.125, 0.25));
+        assert_eq!(rates("gpt-5.6-luna"), (0.20, 1.20, 0.02, 0.25, 0.50));
         assert_eq!(rates("gpt-5-codex"), (1.25, 10.0, 0.125, 1.25, 1.25));
         assert_eq!(rates("gpt-5.1-codex-mini"), (0.25, 2.0, 0.025, 0.25, 0.25));
         assert!(lookup("gpt-6-luna").1 && lookup("claude-haiku-4-5-20251001").1);
+        // read off the pages on 2026-12-29
+        assert_eq!(rates("claude-fable-5-2"), (8.0, 40.0, 0.20, 10.0, 16.0));
+        assert_eq!(rates("claude-opus-5-6"), (4.0, 20.0, 0.20, 5.0, 8.0));
+        assert_eq!(rates("claude-sonnet-5-6"), (2.0, 10.0, 0.10, 2.5, 4.0));
+        assert_eq!(rates("gpt-5.6-sol"), (5.0, 30.0, 0.50, 6.25, 12.5));
+        assert_eq!(rates("gpt-6.3-astra"), (8.0, 40.0, 0.40, 10.0, 20.0));
+        assert_eq!(rates("gpt-6.2-sol"), (2.0, 10.0, 0.10, 2.5, 5.0));
+        assert_eq!(rates("gpt-6.1-terra"), (1.0, 5.0, 0.05, 1.25, 2.5));
+        assert!(lookup("gpt-6.2-astra").1 && lookup("gpt-6.1-terra").1);
         // a newer Claude than the table: its family, still known
         assert_eq!(rates("claude-opus-6"), rates("claude-opus-5-5"));
+        assert_eq!(rates("claude-fable-6"), rates("claude-fable-5-2"));
         // nothing like it: the default, and said to be unpriced
         assert_eq!(lookup("gpt-reserve"), (DEFAULT, false));
         assert_eq!(lookup("gpt-5.7-luna"), (DEFAULT, false), "a dot is not a boundary: never gpt-5");
         assert_eq!(lookup("<synthetic>"), (DEFAULT, false));
+    }
+
+    #[test]
+    fn a_learned_price_prices_what_the_table_does_not_list_and_wins_a_tie() {
+        // one test owns the shared learned list: nothing else here sets it
+        assert_eq!(listed("gemini-9-pro"), None);
+        assert_eq!(lookup("gemini-9-pro"), (DEFAULT, false));
+        let gemini = Price::listed(1.5, 12.0, 0.15, 1.5, 1.5);
+        let opus = Price { input: 3.5, output: 17.5, cache_read: 0.175, ..price("claude-opus-5-5") };
+        set_learned(vec![("google/gemini-9-pro".into(), gemini), ("claude-opus-5-5".into(), opus)]);
+        assert_eq!(lookup("gemini-9-pro-preview"), (gemini, true));
+        assert_eq!(lookup("claude-opus-5-5[1m]"), (opus, true), "a learned price wins the tie");
+        assert_eq!(listed("claude-opus-5-5").map(|(key, _)| key), Some("claude-opus-5-5"), "the table is as built");
+        assert_eq!(rates("claude-opus-5"), (5.0, 25.0, 0.50, 6.25, 10.0), "a longer listed id still wins");
+        set_learned(Vec::new());
+        assert_eq!(lookup("gemini-9-pro"), (DEFAULT, false));
     }
 
     #[test]
@@ -325,6 +419,9 @@ mod tests {
         let plain = usd("claude-opus-5-5", &counts, &Serving::default());
         let fast_us = usd("claude-opus-5-5", &counts, &Serving { fast: true, us: true, prompt_over: 0 });
         assert!((fast_us - plain * 2.2).abs() < 1e-12);
+        // GPT-5.5's Fast is 2.5x, the rest 2x
+        let gpt = usd("gpt-5.5", &counts, &Serving::default());
+        assert!((usd("gpt-5.5", &counts, &Serving { fast: true, ..Serving::default() }) - gpt * 2.5).abs() < 1e-12);
         // Haiku 5.5 past 100K is 5x; gpt-6-luna past 272K is 2x in, 1.5x out; a 100K bucket is not 272K
         let one = Counts { input: 1_000_000, output: 1_000_000, ..Counts::default() };
         assert!((usd("claude-haiku-5-5", &one, &Serving { prompt_over: 100_000, ..Serving::default() }) - 3.0).abs() < 1e-9);
