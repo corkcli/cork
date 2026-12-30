@@ -120,6 +120,8 @@ Without Node, this package installs Cork on your machine the same way `npx corkc
 pipx run cork-sdk install     # or: pip install cork-sdk && cork-sdk install
 ```
 
+Written in Rust. One ~60 MB binary. No Node required.
+
 It downloads this platform's build from Cork's releases and checks it against its SHA-256 and the Ed25519 signature made with Cork's release key. Nothing is installed if either check fails. It then puts the program in `~/.cork/bin` and runs `cork install`, which connects Claude Code, Codex and Cursor. After that, `cork-sdk <command>` and `cork <command>` both forward to the native program.
 
 On a machine set up before the rename, `~/.collide/bin` stays where it is: the program is written there as both `cork` and `collide`. The `collide-sdk` and `collide` commands this package used to install are still installed and do the same as `cork-sdk` and `cork`.

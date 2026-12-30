@@ -10,6 +10,8 @@ npx corkcli
 
 Free, no account, and nothing leaves your machine. Works on macOS, Linux and Windows (PowerShell, cmd or Git Bash).
 
+Written in Rust. One ~60 MB binary. No Node required: npx is one way in, and `curl -fsSL https://corkcli.com/install.sh | sh` installs the same program with nothing but curl.
+
 It downloads the `cork` program for your platform, checks it against its SHA-256 and Cork's release signature before running it, installs it into `~/.cork/bin`, connects your agent tools, and adds `cork` to your PATH.
 
 ## Commands
