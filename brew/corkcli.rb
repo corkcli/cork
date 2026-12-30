@@ -1,30 +1,30 @@
 # Cork for every repo on this machine, from Homebrew. Written by
-# brew/formula.py from hooks-v138's SHA256SUMS; the release workflow writes
+# brew/formula.py from hooks-v139's SHA256SUMS; the release workflow writes
 # it again on every release. Edit formula.py, not this file.
 class Corkcli < Formula
   desc "Coordination for several AI coding agents, and the people running them"
   homepage "https://corkcli.com"
-  version "138"
+  version "139"
   license all_of: ["MIT", "FSL-1.1-MIT"]
 
   on_macos do
     on_arm do
-      url "https://github.com/corkcli/cork/releases/download/hooks-v138/cork-aarch64-apple-darwin"
-      sha256 "803efe13401d9191b63b11eb8e7edd0feb592f473ed153569e25c511df0411b6"
+      url "https://github.com/corkcli/cork/releases/download/hooks-v139/cork-aarch64-apple-darwin"
+      sha256 "61af5989fe330b884a35e7c965183768075afef530173d3ae65da45260907605"
     end
     on_intel do
-      url "https://github.com/corkcli/cork/releases/download/hooks-v138/cork-x86_64-apple-darwin"
-      sha256 "533bfca63194b07d7f2c151d6bb0351991686b8ab96f2dbed2a22f4286d718b5"
+      url "https://github.com/corkcli/cork/releases/download/hooks-v139/cork-x86_64-apple-darwin"
+      sha256 "efbe83e5be65f0af5936d48660d1001b217e4534e768168450a62f61bf8076f9"
     end
   end
   on_linux do
     on_arm do
-      url "https://github.com/corkcli/cork/releases/download/hooks-v138/cork-aarch64-unknown-linux-gnu"
-      sha256 "c1d0c55290065a1ab05b5f4049b2c09c34bd66254fceb08c360a787c8f2e5c85"
+      url "https://github.com/corkcli/cork/releases/download/hooks-v139/cork-aarch64-unknown-linux-gnu"
+      sha256 "5b979a627680afe94932dfb8ea97bf5cef28637e233c68f9d5be92e9c8a7bf86"
     end
     on_intel do
-      url "https://github.com/corkcli/cork/releases/download/hooks-v138/cork-x86_64-unknown-linux-gnu"
-      sha256 "edb1e95194392fb763f751693c630403d7e8208b647b2b9c76f739c40508179b"
+      url "https://github.com/corkcli/cork/releases/download/hooks-v139/cork-x86_64-unknown-linux-gnu"
+      sha256 "7c8dd047877eff40fdf7d50c6da773b533ddb109e91fb96946901b13feb042c8"
     end
   end
 
