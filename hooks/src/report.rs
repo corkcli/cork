@@ -1940,14 +1940,18 @@ fn run_session_start(hook_input: &Value, env: &Env) -> i32 {
             said.push(note);
         }
     }
+    // where this repo lives, for the wake watcher, whichever server it waits
+    // on (a team's, a room's, this machine's own); and what a woken agent did
+    // here since the last session was told
+    crate::listen::note_checkout(&root, &cfg.server, &cfg.repo_id, env);
+    if let Some(note) = crate::wake::woken_note(&cfg.repo_id, env) {
+        said.push(note);
+    }
     if !cfg.machine_local {
-        // where this repo lives, for the wake watcher; a listener that hands
-        // teammates' messages to this session the moment they are sent
-        crate::listen::note_checkout(&root, &cfg.server, &cfg.repo_id, env);
+        // a listener that hands teammates' messages to this session the
+        // moment they are sent (a local server's sessions hear each other on
+        // every hook call instead)
         crate::listen::spawn_for_session(&root, &session, env);
-        if let Some(note) = crate::wake::woken_note(&cfg.repo_id, env) {
-            said.push(note);
-        }
     } else if crate::proto::enabled(&root, &cfg, env) {
         // the local server with the protocol switched on: the session's daemon only
         crate::proto::spawn_daemon(&root, &session, env);
