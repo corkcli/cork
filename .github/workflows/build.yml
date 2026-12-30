@@ -2,9 +2,9 @@ name: build
 
 # Every change to what Cork ships, checked before it merges and again on
 # main: the hooks, the `cork` program and its engine, the parser and the
-# protocol on Linux, macOS and Windows; the npm CLI, the Python SDK, the
-# VS Code extension and the desktop app on Linux. A change to the docs or
-# the skills alone runs nothing. Actions cost nothing in a public repo.
+# protocol on Linux, macOS and Windows; the npm CLI, the Python SDK and the
+# VS Code extension on Linux. A change to the docs or the skills alone runs
+# nothing. Actions cost nothing in a public repo.
 on:
   push:
     branches: [main]
@@ -18,7 +18,6 @@ on:
       - "npm/**"
       - "python/**"
       - "vscode/**"
-      - "app/**"
       - ".github/workflows/build.yml"
   pull_request:
     paths:
@@ -31,7 +30,6 @@ on:
       - "npm/**"
       - "python/**"
       - "vscode/**"
-      - "app/**"
       - ".github/workflows/build.yml"
 
 # a new push to a pull request stops the run for the push before it
@@ -105,7 +103,7 @@ jobs:
           python -m pytest hooks/tests/python -q -rf
 
   packages:
-    name: npm, Python, VS Code, app
+    name: npm, Python, VS Code
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -134,10 +132,3 @@ jobs:
         run: |
           npm install
           npm test
-      - name: Desktop app
-        working-directory: app
-        run: |
-          npm ci
-          npm run typecheck
-          npm test
-          npm run build

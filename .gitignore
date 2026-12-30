@@ -5,3 +5,4 @@ plugin/.download/
 # Cork's cloud modules, put here by Cork's server build (never committed here)
 free/cloud
 __pycache__/
+/app/

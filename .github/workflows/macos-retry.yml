@@ -12,7 +12,7 @@ name: macOS retry
 # is re-run whatever came after it: each run is its own version.
 on:
   workflow_run:
-    workflows: [build, release, app]
+    workflows: [build, release]
     types: [completed]
 
 permissions:

@@ -164,19 +164,17 @@ npx skills add corkcli/cork
 | `brew/` | The Homebrew formula (`brew install corkcli/tap/corkcli`) and `formula.py`, which writes it from a release; the release workflow copies it to the tap | MIT |
 | `python/` | `cork-sdk`, Cork's Python SDK for its REST API (`collide_sdk` keeps old imports working) | MIT |
 | `vscode/` | Cork's VS Code extension | MIT |
-| `app/` | Cork, the desktop app | [FSL-1.1-MIT](app/LICENSE.md) |
 | `scripts/` | The smoke and end-to-end runs through the built programs, and the generators for `listings/` and the protocol export | MIT |
 
-Each part keeps its own tests: `hooks/tests/` (end to end in Rust, and `python/` driving the built hook against a recorded server), and `free/`, `core/`, `protocol/`, `python/`, `app/` and `vscode/` each with theirs. `server.json` is Cork's entry in the MCP registry.
+Each part keeps its own tests: `hooks/tests/` (end to end in Rust, and `python/` driving the built hook against a recorded server), and `free/`, `core/`, `protocol/`, `python/` and `vscode/` each with theirs. `server.json` is Cork's entry in the MCP registry.
 
-The engine's and the app's license lets you use, change and share them for anything except offering a competing product or service; each version becomes MIT two years after its release.
+The engine's license lets you use, change and share it for anything except offering a competing product or service; each version becomes MIT two years after its release.
 
 ## Downloads
 
 Everything here is built and released from this repository, in [Releases](https://github.com/corkcli/cork/releases):
 
 - **`cork` and the hooks**, `hooks-vN`: signed builds for macOS, Linux and Windows. `curl -fsSL https://corkcli.com/install.sh | sh` or `npx corkcli` installs the right one and checks its signature.
-- **The desktop app**, `app-vX.Y.Z`: installers for macOS, Windows and Linux.
 - **The VS Code extension**, `vscode-vX.Y.Z`: the .vsix.
 - **The Python SDK**, `python-vX.Y.Z`: the wheel and the sdist.
 - **The npm CLI**: [`corkcli` on npm](https://www.npmjs.com/package/corkcli).

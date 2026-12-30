@@ -3,9 +3,9 @@
 This repository is where everything of Cork you can download is developed
 and released: the hooks that run in agent sessions, the `cork` program and
 its local engine, the code parser, the real-time protocol, the Claude Code
-and Codex plugin, the npm CLI, the Python SDK, the VS Code extension and the
-desktop app. Changes land here by pull request. Cork's cloud (accounts,
-billing, teams across machines, embeddings) and its website are not here.
+and Codex plugin, the npm CLI, the Python SDK and the VS Code extension.
+Changes land here by pull request. Cork's cloud (accounts, billing, teams
+across machines, embeddings) and its website are not here.
 
 ## Layout
 
@@ -21,7 +21,6 @@ billing, teams across machines, embeddings) and its website are not here.
 | `npm/` | `corkcli` on npm: `npx corkcli` installs `cork` on a machine | MIT |
 | `python/` | `cork-sdk`: Cork's Python SDK, and an installer for people with Python but no Node | MIT |
 | `vscode/` | Cork's VS Code extension | MIT |
-| `app/` | Cork, the desktop app (Electron) | FSL-1.1-MIT |
 | `scripts/`, `tests/` | The smoke tests, the hooks' suite against a recorded server, and the scripts that make the listings and the protocol's own export | MIT |
 
 A new file takes the license of the folder it is in.
@@ -41,7 +40,6 @@ python scripts/free_smoke.py free/target/release/cork
 python -m pytest hooks/tests/python
 cd python && pip install -e ".[test]" && python -m pytest
 cd vscode && npm ci && npm run compile
-cd app && npm ci && npm run typecheck && npm test && npm run build
 cd protocol/clients/ts && npm install && npm test
 ```
 
@@ -93,9 +91,8 @@ release here:
 - **The npm CLI** (`npm.yml`): to npm, when `npm/package.json` has a new version.
 - **The Python SDK** (`python.yml`): `python-vX.Y.Z`, and PyPI.
 - **The VS Code extension** (`vscode.yml`): `vscode-vX.Y.Z` with the .vsix, and the Marketplace and Open VSX.
-- **The desktop app** (`app.yml`): `app-vX.Y.Z` with the installers for every platform.
 
-So releasing the npm CLI, the SDK, the extension or the app is raising its
+So releasing the npm CLI, the SDK or the extension is raising its
 version in a pull request.
 
 ## When Cork itself is running here
