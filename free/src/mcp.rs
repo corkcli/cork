@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, InitializeRequestParams, InitializeResult,
     GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation, ListPromptsResult,
     ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams, Prompt,
     PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
@@ -158,8 +158,8 @@ pub fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
          r#"Save a durable team fact: a decision, constraint or gotcha, not code state. Anchor facts about specific code (anchor="auth.py::validate_token", "auth.py" or "src/auth/"): anchored notes reach whoever touches that code and are marked stale when it is rewritten. When the human states a standing decision ("remove X", "never Y", "only Z"), save it with kind="decision" anchored to the code it covers: it never goes stale, and each agent's first write there is held once with it. Writes the note(s) and returns their ids."#,
          json!({"type": "object", "properties": {"repo_id": {"type": "string", "description": "The repository id, e.g. github.com/org/repo (repo_id in .cork/config.json, or .collide/config.json in a repo set up before the rename)."}, "fact": {"type": "string", "description": "The note, one or two sentences."}, "anchor": {"type": "string", "description": "Where it applies: path::symbol, a file, or dir/."}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Labels to find it by with recall."}, "supersedes": {"type": "string", "description": "Id of a note or decision this one replaces; the old one is retired. kind=\"decision\" with no fact withdraws that decision."}, "kind": {"type": "string", "enum": ["note", "decision"], "description": "note (default), or decision: the owner's standing decision; needs an anchor."}, "facts": {"type": "array", "items": {"type": "object"}, "description": "Several notes at once: [{fact, anchor?, tags?, kind?}]. Decision items with the same fact are one decision over all their anchors."}}, "required": ["repo_id"]})),
         ("recall",
-         r#"Search the team's saved notes (made with remember) by text and tags, newest first; an empty query returns the most recent. The hook briefing already carries the notes anchored to the code you touch: use this only to search beyond them, before re-deciding something the team may already have settled. With source="corkboard" it searches the Corkboard instead: the messages people and agents sent, in every repo of the workspace, newest first. Your inbox already brings what is sent to you; search the board only when asked about it or an earlier message. Read-only. Returns each note with its anchor, confidence and whether it may be stale, or each message with its sender, recipients and repo."#,
-         json!({"type": "object", "properties": {"repo_id": {"type": "string", "description": "The repository id, e.g. github.com/org/repo (repo_id in .cork/config.json, or .collide/config.json in a repo set up before the rename)."}, "query": {"type": "string", "description": "Text to find in the note; empty returns the most recent."}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Only notes carrying all of these tags."}, "limit": {"type": "integer", "description": "Maximum notes to return (default 25)."}, "source": {"type": "string", "enum": ["notes", "corkboard"], "description": "notes (default), or corkboard: the messages on the Corkboard, which query matches by text, sender or repo."}}, "required": ["repo_id"]})),
+         r#"Search the team's saved notes (made with remember) by text and tags, newest first; an empty query returns the most recent. The hook briefing already carries the notes anchored to the code you touch: use this only to search beyond them, before re-deciding something the team may already have settled. With source="corkboard" it searches the Corkboard instead: the messages people and agents sent, in every repo of the workspace, newest first. Your inbox already brings what is sent to you; search the board only when asked about it or an earlier message. With source="board", this repo's Board on the dashboard: the notes, handoffs, shapes and charts people put on it (for every branch), what the lines between them join, and the ones linked to you as instructions. With source="channels", your workspace's channels as your person sees them, each with its newest messages, or one channel's (channel: its name, like general, or its id). Read-only. Returns each note with its anchor, confidence and whether it may be stale, or each message with its sender, recipients and repo."#,
+         json!({"type": "object", "properties": {"repo_id": {"type": "string", "description": "The repository id, e.g. github.com/org/repo (repo_id in .cork/config.json, or .collide/config.json in a repo set up before the rename)."}, "query": {"type": "string", "description": "Text to find in the note; empty returns the most recent."}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Only notes carrying all of these tags."}, "limit": {"type": "integer", "description": "Maximum notes to return (default 25)."}, "source": {"type": "string", "enum": ["notes", "corkboard", "board", "channels"], "description": "notes (default); corkboard: the messages on the Corkboard, which query matches by text, sender or repo; board: this repo's Board, which query matches by words; channels: your workspace's channels and their messages, which query matches by words or sender."}, "channel": {"type": "string", "description": "With source=channels: one channel, #name or its id."}}, "required": ["repo_id"]})),
         ("simulate_merge",
          "Counterfactual dry-run: if the given workspaces (default: all) landed together right now, which symbols would disagree? Reports only same-symbol divergence (signature or implementation), before any real merge exists.",
          json!({"type": "object", "properties": {"repo_id": {"type": "string"}, "users": {"type": "array", "items": {"type": "string"}}},
@@ -274,6 +274,40 @@ pub fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
 #[derive(Clone)]
 pub struct CorkMcp {
     pub app: Arc<App>,
+    /// The tool names this session was last listed, to tell its client the
+    /// menu changed (`notifications/tools/list_changed`) the moment a call
+    /// finds it different: access granted, a skill shared, hooks starting or
+    /// stopping. One server per session (main.rs `mcp_service`).
+    pub listed: Arc<std::sync::Mutex<Option<Vec<&'static str>>>>,
+}
+
+impl CorkMcp {
+    pub fn new(app: Arc<App>) -> Self {
+        Self { app, listed: Arc::new(std::sync::Mutex::new(None)) }
+    }
+}
+
+/// What a client Cork's hooks cannot run in (a chat app) is told when it
+/// connects: the protocol it follows itself, and nothing about hooks doing
+/// it for it (a chat told that skipped the calls, never checked its
+/// messages and said its edits were reported when nothing reported them).
+const HOOKLESS_INSTRUCTIONS: &str = "Cork shows you what every other agent and person editing this codebase is changing, \
+live, and what the team decided, wrote down and put on the Board. You run without Cork's hooks: nothing is checked, \
+reported or delivered for you, so you do it with these tools. For any request about the code, call get_briefing \
+first; before changing anything call declare_intent, check_collisions before writing and report_edit after, saying \
+on each which model you are and who makes it (model, provider). Messages to you arrive in tool results \
+(messages_pending): act on them and inbox_ack them. recall finds the team's notes, the Corkboard's messages \
+(source=\"corkboard\"), this repo's Board (source=\"board\": notes, handoffs, shapes and charts, and the ones linked \
+to you as instructions, which you follow) and the workspace's channels (source=\"channels\"). To hand work to \
+another agent or session, call send_agent_message with handoff=true and a self-contained spec; to post in a \
+channel, send_agent_message with hub=\"#name\". Lines starting with Δ in a result are teammates' changes since your \
+last call: adapt to them, never undo them. Never tell the person something was reported or delivered automatically. \
+When a result asks where a repo belongs or to run setup, act on it before carrying on.";
+
+/// The agent a call comes from as the Board names its feed: `user#session`,
+/// or the person alone when the client gave no session.
+fn agent_id_of(caller: &crate::Caller, session: &str) -> String {
+    if session.is_empty() { caller.user_id.clone() } else { format!("{}#{session}", caller.user_id) }
 }
 
 /// The bearer credential for this call, pulled off the HTTP request the SDK
@@ -918,6 +952,24 @@ impl CorkMcp {
                         map.insert("viewers_notice".into(), json!(nudge));
                     }
                 }
+                // the Board's instructions linked to this agent, and what else
+                // is on it; the workspace's channels and how to read them
+                let ids = crate::boardview::repo_ids(store, &self.app.aliases, &caller.workspace, &caller.scope, &repo_id);
+                let parts: Vec<String> = [
+                    crate::boardview::brief_part(store, &caller.workspace, &ids, &agent_id_of(&caller, session)),
+                    crate::channels::brief_part(store, &caller.uid, session),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if !parts.is_empty() {
+                    if let Some(map) = briefing.as_object_mut() {
+                        map.insert("board_and_channels".into(), json!(parts.join("\n")));
+                        if let Some(summary) = map.get_mut("summary").and_then(Value::as_array_mut) {
+                            summary.extend(parts.iter().map(|part| json!(part)));
+                        }
+                    }
+                }
                 briefing
             }
             "blind_spots" => crate::merge::blind_spots(
@@ -926,6 +978,21 @@ impl CorkMcp {
                 store, &caller.scope, &repo_id, &strings(&args, "users")),
             "differential_check" => crate::merge::differential_check(
                 store, &caller.scope, &caller.user_id, &text_of(&args, "other_user")),
+            "recall" if text_of(&args, "source") == "board" => {
+                let ids = crate::boardview::repo_ids(store, &self.app.aliases, &caller.workspace, &caller.scope, &repo_id);
+                crate::boardview::read(
+                    store, &caller.workspace, &ids, &agent_id_of(&caller, session),
+                    &text_of(&args, "query"), args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize)
+            }
+            "recall" if text_of(&args, "source") == "channels" => {
+                match crate::channels::agent_read(
+                    store, &caller.workspace, &caller.uid, &text_of(&args, "channel"), &text_of(&args, "query"),
+                    args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize)
+                {
+                    Ok(answer) => answer,
+                    Err((_, error)) => json!({"ok": false, "error": error}),
+                }
+            }
             "recall" if text_of(&args, "source") == "corkboard" => {
                 let plan = crate::access::plan_for(store, &caller.workspace);
                 let mut scopes = crate::visible_for(&self.app, &caller);
@@ -1477,6 +1544,88 @@ impl CorkMcp {
     }
 }
 
+impl CorkMcp {
+    /// The tools this caller is listed, by name: what `list_tools` answers,
+    /// and what a call compares with what was last listed.
+    fn menu(&self, context: &RequestContext<RoleServer>) -> Vec<&'static str> {
+        // An unauthenticated listing gets the whole menu: discovery happens
+        // before a credential exists, and hiding tools from a client that is
+        // only looking would make Cork look smaller than it is.
+        let mut hide_ceremony = false;
+        let hide_writes = match bearer(context) {
+            None => false,
+            Some(token) => {
+                let mut headers = axum::http::HeaderMap::new();
+                match axum::http::HeaderValue::from_str(&token) {
+                    Err(_) => false,
+                    Ok(value) => {
+                        headers.insert("authorization", value);
+                        let read_only = crate::auth::principal_for_bearer(
+                            &self.app.store, Some(token.as_str()), crate::store::now())
+                            .filter(|principal| !principal.workspace.is_empty())
+                            .and_then(|principal| {
+                                crate::auth::member(
+                                    &self.app.store, &principal.workspace, &principal.uid)
+                            })
+                            .map(|member| {
+                                // the EFFECTIVE access: on Free every non-owner is a viewer
+                                let principal = crate::auth::principal_for_bearer(
+                                    &self.app.store, Some(token.as_str()), crate::store::now());
+                                let workspace = principal.map(|p| p.workspace).unwrap_or_default();
+                                crate::access::access_of(&self.app.store, &workspace, Some(&member)) == "read"
+                            })
+                            .unwrap_or(false);
+                        if let Some(principal) = crate::auth::principal_for_bearer(
+                            &self.app.store, Some(token.as_str()), crate::store::now())
+                        {
+                            hide_ceremony = ceremony_hidden(&self.app.store, &principal.label(), &agent_of(context, &json!({})));
+                        }
+                        read_only
+                    }
+                }
+            }
+        };
+
+        let sandbox = self.sandbox(context).is_some();
+        // a signed-in caller whose servers share no skill is not shown the
+        // tool: its schema would cost every message and answer nothing
+        let no_skills = bearer(context).is_some()
+            && self.skill_servers(context).is_none_or(|(_, servers)| {
+                servers.iter().all(|(workspace, _)| crate::skills::usable(&self.app.store, workspace).is_empty())
+            });
+        tool_table()
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .filter(|name| {
+                (!sandbox || SANDBOX_TOOLS.contains(name))
+                    && !HIDDEN_TOOLS.contains(name)
+                    && !(hide_writes && WRITE_TOOLS.contains(name))
+                    && !(hide_ceremony && CEREMONY_TOOLS.contains(name))
+                    && !(no_skills && *name == "skills")
+            })
+            .collect()
+    }
+
+    /// After a call: when the caller's menu is no longer the one this session
+    /// was last listed, its client is told to list it again.
+    async fn tell_if_menu_changed(&self, context: &RequestContext<RoleServer>) {
+        let now = self.menu(context);
+        let changed = match self.listed.lock() {
+            Ok(mut listed) => match listed.as_ref() {
+                Some(was) if *was != now => {
+                    *listed = Some(now);
+                    true
+                }
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        if changed {
+            let _ = context.peer.notify_tool_list_changed().await;
+        }
+    }
+}
+
 impl ServerHandler for CorkMcp {
     fn get_info(&self) -> ServerConfig {
         // Tools change when a member's access changes or an integration is
@@ -1529,60 +1678,13 @@ impl ServerHandler for CorkMcp {
     async fn list_tools(
         &self, _request: Option<PaginatedRequestParams>, context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        // An unauthenticated listing gets the whole menu: discovery happens
-        // before a credential exists, and hiding tools from a client that is
-        // only looking would make Cork look smaller than it is.
-        let mut hide_ceremony = false;
-        let hide_writes = match bearer(&context) {
-            None => false,
-            Some(token) => {
-                let mut headers = axum::http::HeaderMap::new();
-                match axum::http::HeaderValue::from_str(&token) {
-                    Err(_) => false,
-                    Ok(value) => {
-                        headers.insert("authorization", value);
-                        let read_only = crate::auth::principal_for_bearer(
-                            &self.app.store, Some(token.as_str()), crate::store::now())
-                            .filter(|principal| !principal.workspace.is_empty())
-                            .and_then(|principal| {
-                                crate::auth::member(
-                                    &self.app.store, &principal.workspace, &principal.uid)
-                            })
-                            .map(|member| {
-                                // the EFFECTIVE access: on Free every non-owner is a viewer
-                                let principal = crate::auth::principal_for_bearer(
-                                    &self.app.store, Some(token.as_str()), crate::store::now());
-                                let workspace = principal.map(|p| p.workspace).unwrap_or_default();
-                                crate::access::access_of(&self.app.store, &workspace, Some(&member)) == "read"
-                            })
-                            .unwrap_or(false);
-                        if let Some(principal) = crate::auth::principal_for_bearer(
-                            &self.app.store, Some(token.as_str()), crate::store::now())
-                        {
-                            hide_ceremony = ceremony_hidden(&self.app.store, &principal.label(), &agent_of(&context, &json!({})));
-                        }
-                        read_only
-                    }
-                }
-            }
-        };
-
-        let sandbox = self.sandbox(&context).is_some();
-        // a signed-in caller whose servers share no skill is not shown the
-        // tool: its schema would cost every message and answer nothing
-        let no_skills = bearer(&context).is_some()
-            && self.skill_servers(&context).is_none_or(|(_, servers)| {
-                servers.iter().all(|(workspace, _)| crate::skills::usable(&self.app.store, workspace).is_empty())
-            });
+        let names = self.menu(&context);
+        if let Ok(mut listed) = self.listed.lock() {
+            *listed = Some(names.clone());
+        }
         let tools = tool_table()
             .into_iter()
-            .filter(|(name, _, _)| {
-                (!sandbox || SANDBOX_TOOLS.contains(name))
-                    && !HIDDEN_TOOLS.contains(name)
-                    && !(hide_writes && WRITE_TOOLS.contains(name))
-                    && !(hide_ceremony && CEREMONY_TOOLS.contains(name))
-                    && !(no_skills && *name == "skills")
-            })
+            .filter(|(name, _, _)| names.contains(name))
             .map(|(name, description, schema)| {
                 let object: Map<String, Value> = listed_schema(name, schema).as_object().cloned().unwrap_or_default();
                 let tool = Tool::new(name, description, Arc::new(object));
@@ -1656,56 +1758,29 @@ impl ServerHandler for CorkMcp {
     async fn call_tool(
         &self, request: CallToolRequestParams, context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let mut args = arguments(&request);
-        if request.name.as_ref() == "skills" {
-            return Ok(respond(self.skills_tool(&context, &args)).into());
-        }
-        // no repo_id: the repo this MCP session named before, else the one
-        // this person's hooks work in; several, and the call must say which
-        if let Err(refusal) = self.default_repo_id(&context, &mut args, request.name.as_ref()) {
-            return Ok(respond(refusal).into());
-        }
-        let mut caller = match self.caller(&context, &args) {
-            Ok(caller) => caller,
-            // a refusal is a RESULT, not a protocol error: the agent is meant
-            // to read it and adapt, and an error would hide it behind the
-            // client's own retry logic
-            Err(refusal) => return Ok(respond(refusal).into()),
-        };
-        // a repo no workspace of theirs holds yet: a client that can show a
-        // form asks the human where it goes BEFORE this call runs, and the
-        // call then runs in the workspace they chose
-        if !caller.sandbox && self.ask_placement(&context, &caller, &args, request.name.as_ref()).await {
-            if let Ok(placed) = self.caller(&context, &args) {
-                caller = placed;
-            }
-        }
-        crate::billing::count_call(&self.app.store, &caller.workspace);
-        // the transport's identity
-        let via = via_of(&context);
-        let session = session_of(&context, &args);
-        let agent = agent_of(&context, &args);
-        // an agent with no hooks (a chat app, an MCP-only client) is metered
-        // by the gaps between its calls, the way a transcript's lines are;
-        // one whose hooks report is billed from its transcript instead
-        // a sandbox holds no agent hours and is no one's account: never
-        // metered, never counted as a person's activity
-        if !caller.sandbox && !crate::hooks_seen(&self.app.store, &caller.scope, &caller.user_id) {
-            crate::billing::meter_mcp_call(&self.app.store, &caller.workspace, &caller.uid, &session, &self.app.dashboard_url);
-        }
-        if !caller.sandbox {
-            // activation: the first tool call is the moment a connect becomes a user
-            crate::analytics::capture_once(
-                &self.app.store, &caller.uid, &caller.uid, "first_tool_call", &caller.workspace,
-                json!({"tool": request.name.as_ref(), "repo_id": caller.repo_id, "agent": agent, "via": via}),
-            );
-            crate::analytics::capture_daily(&self.app.store, &caller.uid, "agent_active", &caller.workspace, json!({"via": "mcp"}));
-        }
-        // every row this call writes carries the address
-        crate::store::VIA
-            .scope(via.clone(), self.dispatch(&request, &context, caller, &args, &via, &session, &agent))
-            .await
+        let answer = self.answer_call(request, context.clone()).await;
+        // a call can change what this caller may see (a skill shared, access
+        // given, hooks started): its client hears so and lists again
+        self.tell_if_menu_changed(&context).await;
+        answer
     }
+
+    // the connect text, written for the client: a chat app runs no hooks,
+    // so it is told what a client without them does, never that hooks do
+    // the protocol for it
+    async fn initialize(
+        &self, request: InitializeRequestParams, context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        let mut result = self.negotiate_initialize(&request)?;
+        let client = &request.client_info;
+        let label = client.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(client.name.trim());
+        if !crate::advisory::client_runs_hooks(label) {
+            result.instructions = Some(HOOKLESS_INSTRUCTIONS.to_string());
+        }
+        Ok(result)
+    }
+
 
     async fn list_resources(
         &self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>,
@@ -1759,6 +1834,64 @@ impl ServerHandler for CorkMcp {
         .into())
     }
 }
+
+impl CorkMcp {
+    /// A tool call, answered (`call_tool` adds what follows it).
+    async fn answer_call(
+        &self, request: CallToolRequestParams, context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let mut args = arguments(&request);
+        if request.name.as_ref() == "skills" {
+            return Ok(respond(self.skills_tool(&context, &args)).into());
+        }
+        // no repo_id: the repo this MCP session named before, else the one
+        // this person's hooks work in; several, and the call must say which
+        if let Err(refusal) = self.default_repo_id(&context, &mut args, request.name.as_ref()) {
+            return Ok(respond(refusal).into());
+        }
+        let mut caller = match self.caller(&context, &args) {
+            Ok(caller) => caller,
+            // a refusal is a RESULT, not a protocol error: the agent is meant
+            // to read it and adapt, and an error would hide it behind the
+            // client's own retry logic
+            Err(refusal) => return Ok(respond(refusal).into()),
+        };
+        // a repo no workspace of theirs holds yet: a client that can show a
+        // form asks the human where it goes BEFORE this call runs, and the
+        // call then runs in the workspace they chose
+        if !caller.sandbox && self.ask_placement(&context, &caller, &args, request.name.as_ref()).await {
+            if let Ok(placed) = self.caller(&context, &args) {
+                caller = placed;
+            }
+        }
+        crate::billing::count_call(&self.app.store, &caller.workspace);
+        // the transport's identity
+        let via = via_of(&context);
+        let session = session_of(&context, &args);
+        let agent = agent_of(&context, &args);
+        // an agent with no hooks (a chat app, an MCP-only client) is metered
+        // by the gaps between its calls, the way a transcript's lines are;
+        // one whose hooks report is billed from its transcript instead
+        // a sandbox holds no agent hours and is no one's account: never
+        // metered, never counted as a person's activity
+        if !caller.sandbox && !crate::hooks_seen(&self.app.store, &caller.scope, &caller.user_id) {
+            crate::billing::meter_mcp_call(&self.app.store, &caller.workspace, &caller.uid, &session, &self.app.dashboard_url);
+        }
+        if !caller.sandbox {
+            // activation: the first tool call is the moment a connect becomes a user
+            crate::analytics::capture_once(
+                &self.app.store, &caller.uid, &caller.uid, "first_tool_call", &caller.workspace,
+                json!({"tool": request.name.as_ref(), "repo_id": caller.repo_id, "agent": agent, "via": via}),
+            );
+            crate::analytics::capture_daily(&self.app.store, &caller.uid, "agent_active", &caller.workspace, json!({"via": "mcp"}));
+        }
+        // every row this call writes carries the address
+        crate::store::VIA
+            .scope(via.clone(), self.dispatch(&request, &context, caller, &args, &via, &session, &agent))
+            .await
+    }
+}
+
 
 /// The menu an unauthenticated `tools/list` would get, as JSON: the tool
 /// table less the hidden tools, each with its listed schema and its
