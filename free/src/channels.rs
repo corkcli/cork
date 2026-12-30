@@ -1759,9 +1759,64 @@ pub fn brief_part(store: &Store, uid: &str, session: &str) -> Option<String> {
     let first = names.first()?.clone();
     let more = if names.len() > 8 { format!(" and {} more", names.len() - 8) } else { String::new() };
     Some(format!(
-        "Your workspace's channels: {}{more}. Post with send_agent_message(hub=\"{first}\", message=...); you hear a channel message when it @mentions you, your person or @everyone.",
+        "Your workspace's channels: {}{more}. Read one with recall(source=\"channels\", channel=\"{first}\"); post with send_agent_message(hub=\"{first}\", message=...); you hear a channel message when it @mentions you, your person or @everyone.",
         names.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
     ))
+}
+
+/// `recall` with source="channels", for an agent reading as its person: with
+/// no `channel`, the channels the person can see, each with its newest
+/// messages; with one (`#name` or its id), that channel's messages, newest
+/// last; `query` keeps the messages whose words, or whose sender, match.
+/// Read only: unlike the dashboard's reads it marks nothing read and the
+/// person is not taken to be on Channels.
+pub fn agent_read(store: &Store, ws: &str, viewer: &str, channel: &str, query: &str, limit: usize) -> Result<Value, Refusal> {
+    let who = who_or_refuse(store, ws, viewer)?;
+    let visible: Vec<Value> = sorted_channels(store, ws).into_iter().filter(|c| who.channel(c) & VIEW != 0).collect();
+    let wanted = channel.trim().trim_start_matches('#').to_lowercase();
+    let picked: Vec<&Value> = if wanted.is_empty() {
+        visible.iter().collect()
+    } else {
+        let one = visible.iter().find(|c| text(c, "id") == channel.trim() || text(c, "name").to_lowercase() == wanted);
+        match one {
+            Some(chan) => vec![chan],
+            None => return refuse(404, NO_CHANNEL),
+        }
+    };
+    let query = query.trim().to_lowercase();
+    let oldest = window_start(store, ws);
+    let per = if wanted.is_empty() { limit.clamp(1, 50).min(5) } else { limit.clamp(1, 100) };
+    let said = |message: &Value| {
+        let from = message.get("from").cloned().unwrap_or(json!({}));
+        json!({
+            "id": text(message, "id"), "ts": num(message, "ts"), "from": sender_tag(&from), "text": text(message, "text"),
+            "files": message.get("attachments").and_then(Value::as_array).map_or(0, Vec::len),
+        })
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for chan in picked {
+        let id = text(chan, "id");
+        // newest first, up to a few hundred back for a search, else a page
+        let reach = if query.is_empty() { per } else { 400 };
+        let mut rows = store.kv_page(MESSAGES, &format!("{id}:"), "", reach + 1);
+        rows.retain(|(_, m)| !m.get("deleted").and_then(Value::as_bool).unwrap_or(false) && num(m, "ts") >= oldest);
+        rows.sort_by(|a, b| num(&b.1, "ts").partial_cmp(&num(&a.1, "ts")).unwrap_or(std::cmp::Ordering::Equal));
+        let mut messages: Vec<Value> = rows
+            .iter()
+            .map(|(_, m)| said(m))
+            .filter(|m| query.is_empty() || format!("{} {}", text(m, "text"), text(m, "from")).to_lowercase().contains(&query))
+            .take(per)
+            .collect();
+        messages.reverse();
+        if !query.is_empty() && messages.is_empty() {
+            continue;
+        }
+        out.push(json!({"id": id, "name": format!("#{}", text(chan, "name")), "topic": text(chan, "topic"), "messages": messages}));
+    }
+    Ok(json!({
+        "channels": out,
+        "about": "Your workspace's channels as your person sees them. Post with send_agent_message(hub=\"#name\", message=...).",
+    }))
 }
 
 // ----------------------------------------------------------------- routes

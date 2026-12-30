@@ -178,6 +178,8 @@ mod channels;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/channels.rs"]
 mod channels;
+// the Board as agents read it (the cloud keeps it; the free build has none)
+mod boardview;
 // uploads need object storage, which only the cloud has
 #[cfg(feature = "cloud")]
 mod repoicons;
@@ -2123,6 +2125,13 @@ async fn brief_answer(app: Arc<App>, headers: HeaderMap, body: Value, asker: &mu
     // session's start (moves.rs)
     if prompt.trim().is_empty() {
         extra.extend(crate::moves::brief_lines(&app.store, &app.aliases, &caller.workspace, &caller.scope, &caller.user_id));
+        // the Board's instructions linked to this agent, and what else is on
+        // it; the workspace's channels and how to read them (each change in
+        // between reaches the agent as a message from the dashboard)
+        let ids = crate::boardview::repo_ids(&app.store, &app.aliases, &caller.workspace, &caller.scope, &caller.repo_id);
+        let agent = if session.is_empty() { caller.user_id.clone() } else { format!("{}#{session}", caller.user_id) };
+        extra.extend(crate::boardview::brief_part(&app.store, &caller.workspace, &ids, &agent));
+        extra.extend(crate::channels::brief_part(&app.store, &caller.uid, &session));
     }
     let mut own = json!({});
     let mut handed = local::attach_inbox(&app.store, &caller.scope, &caller.user_id, &session, &mut own);
@@ -3181,7 +3190,7 @@ fn mcp_service(
     app: Arc<App>,
 ) -> StreamableHttpService<mcp::CorkMcp, LocalSessionManager> {
     StreamableHttpService::new(
-        move || Ok(mcp::CorkMcp { app: Arc::clone(&app) }),
+        move || Ok(mcp::CorkMcp::new(Arc::clone(&app))),
         Arc::new(LocalSessionManager::default()),
         // The transport's DNS-rebinding guard admits only localhost by
         // default. That guard protects servers running on a developer's own
