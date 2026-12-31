@@ -679,6 +679,7 @@ dependencies = [
 [[package]]
 name = "cork-protocol"
 version = "0.1.0"
+source = "git+https://github.com/corkcli/cork-protocol?rev=c5931fb40c1e9867956326e842a71bdd16bd6ef1#c5931fb40c1e9867956326e842a71bdd16bd6ef1"
 dependencies = [
  "rustls",
  "serde",
@@ -692,6 +693,7 @@ dependencies = [
 [[package]]
 name = "cork-protocol-code"
 version = "0.1.0"
+source = "git+https://github.com/corkcli/cork-protocol?rev=c5931fb40c1e9867956326e842a71bdd16bd6ef1#c5931fb40c1e9867956326e842a71bdd16bd6ef1"
 dependencies = [
  "cork-protocol",
  "serde_json",

@@ -28,10 +28,10 @@ ureq = { version = "2", default-features = false, features = ["tls", "json", "gz
 # self-updates are accepted only with CI's Ed25519 signature
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 base64 = "0.22"
-# the real-time protocol: one WebSocket per session (proto.rs), wss through
-# the same rustls ureq already brings
-cork-protocol = { path = "../protocol/core", features = ["ws-client-blocking-tls"] }
-cork-protocol-code = { path = "../protocol/domains/code" }
+# the real-time protocol (github.com/corkcli/cork-protocol): one WebSocket per
+# session (proto.rs), wss through the same rustls ureq already brings
+cork-protocol = { git = "https://github.com/corkcli/cork-protocol", rev = "c5931fb40c1e9867956326e842a71bdd16bd6ef1", features = ["ws-client-blocking-tls"] }
+cork-protocol-code = { git = "https://github.com/corkcli/cork-protocol", rev = "c5931fb40c1e9867956326e842a71bdd16bd6ef1" }
 
 [profile.release]
 opt-level = 3

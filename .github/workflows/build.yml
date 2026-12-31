@@ -1,9 +1,9 @@
 name: build
 
 # Every change to what Cork ships, checked before it merges and again on
-# main: the hooks, the `cork` program and its engine, the parser and the
-# protocol on Linux, macOS and Windows; the npm CLI, the Python SDK and the
-# VS Code extension on Linux. A change to the docs or the skills alone runs
+# main: the hooks, the `cork` program and its engine and the parser on
+# Linux, macOS and Windows; the npm CLI, the Python SDK and the VS Code
+# extension on Linux. The protocol is tested in corkcli/cork-protocol. A change to the docs or the skills alone runs
 # nothing. Actions cost nothing in a public repo.
 on:
   push:
@@ -12,7 +12,6 @@ on:
       - "hooks/**"
       - "core/**"
       - "free/**"
-      - "protocol/**"
       - "tests/**"
       - "scripts/*smoke.py"
       - "npm/**"
@@ -24,7 +23,6 @@ on:
       - "hooks/**"
       - "core/**"
       - "free/**"
-      - "protocol/**"
       - "tests/**"
       - "scripts/*smoke.py"
       - "npm/**"
@@ -57,7 +55,6 @@ jobs:
             hooks
             free
             core
-            protocol
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       # The suites are written for Linux and run there; macOS and Windows
@@ -81,10 +78,6 @@ jobs:
       - name: Test the parser
         if: runner.os == 'Linux'
         working-directory: core
-        run: cargo test --release
-      - name: Test the protocol (engine, domains, reference server, conformance)
-        if: runner.os == 'Linux'
-        working-directory: protocol
         run: cargo test --release
       - name: One agent session through the real hook commands
         run: |
@@ -127,8 +120,3 @@ jobs:
         run: |
           npm ci
           npm run compile
-      - name: Protocol TypeScript client
-        working-directory: protocol/clients/ts
-        run: |
-          npm install
-          npm test

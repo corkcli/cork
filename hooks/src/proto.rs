@@ -1,4 +1,4 @@
-//! Cork's real-time protocol, from the hooks' side (server/protocol/SPEC.md).
+//! Cork's real-time protocol, from the hooks' side (SPEC.md in github.com/corkcli/cork-protocol).
 //!
 //! Every write an agent makes becomes typed ops on versioned keys: one per
 //! top-level symbol it changes (`code:<path>::<symbol>`), or one for the
