@@ -13,7 +13,6 @@ across machines, embeddings) and its website are not here.
 |---|---|---|
 | `hooks/` | `cork-hooks`: what runs in agent sessions (briefings, the write gate, landing, messages, the MCP bridge, install) | MIT |
 | `core/` | `cork-core`: the code parser and graph the hooks and the engine share | MIT |
-| `protocol/` | The real-time protocol: spec, schema and golden vectors, the sans-IO engine, the code, notes and tasks domains, a reference server, a TypeScript client, the conformance suite | MIT |
 | `free/` | `cork-free`: the local engine. It builds the one program, `cork`, with the hooks linked in, and runs as `cork local` on 127.0.0.1 | FSL-1.1-MIT |
 | `plugin/` | The Claude Code and Codex plugin | MIT |
 | `listings/` | The plugin as each plugin directory lists it, made from `plugin/` and `skills/` by `scripts/listing_plugin.py` | MIT |
@@ -40,7 +39,6 @@ python scripts/free_smoke.py free/target/release/cork
 python -m pytest hooks/tests/python
 cd python && pip install -e ".[test]" && python -m pytest
 cd vscode && npm ci && npm run compile
-cd protocol/clients/ts && npm install && npm test
 ```
 
 `cd hooks && cargo test --lib` runs only the hooks' unit tests, in seconds.

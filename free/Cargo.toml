@@ -80,17 +80,17 @@ aws-lc-rs = "1.19"
 # the room relay's client: a WebSocket to Cork's server, over Cork's TLS
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 
-# the real-time protocol (protocol_ws.rs): the sans-IO engine and the code
-# domain, both builds
-cork-protocol = { path = "../protocol/core", features = ["pq-tls"] }
-cork-protocol-code = { path = "../protocol/domains/code" }
+# the real-time protocol (protocol_ws.rs; github.com/corkcli/cork-protocol):
+# the sans-IO engine and the code domain, both builds
+cork-protocol = { git = "https://github.com/corkcli/cork-protocol", rev = "c5931fb40c1e9867956326e842a71bdd16bd6ef1", features = ["pq-tls"] }
+cork-protocol-code = { git = "https://github.com/corkcli/cork-protocol", rev = "c5931fb40c1e9867956326e842a71bdd16bd6ef1" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 
 [dev-dependencies]
 # ServiceExt::oneshot: the route tests drive the router (unread_tests.rs)
 tower = { version = "0.5", features = ["util"] }
 # the protocol's blocking client drives the WebSocket tests
-cork-protocol = { path = "../protocol/core", features = ["ws-client-blocking", "pq-tls"] }
+cork-protocol = { git = "https://github.com/corkcli/cork-protocol", rev = "c5931fb40c1e9867956326e842a71bdd16bd6ef1", features = ["ws-client-blocking", "pq-tls"] }
 # a plain WebSocket client for the live room's tests (live.rs), the version
 # already in the tree through cork-protocol
 tungstenite = "0.24"

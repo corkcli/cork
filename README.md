@@ -155,7 +155,6 @@ npx skills add corkcli/cork
 | `hooks/` | The client: what runs in your agent sessions (briefings, the write gate, landing, messages, the MCP bridge, install). It talks to an engine, on this machine or Cork's servers | MIT |
 | `free/` | The engine: the server that keeps the map, the briefings, lint, landing and memory. It also builds `cork`, the one program you install: the hooks and the engine linked together, the engine started as `cork local` | [FSL-1.1-MIT](free/LICENSE.md) |
 | `core/` | The code parser and graph the hooks and the engine share | MIT |
-| `protocol/` | The real-time protocol the hooks speak: spec, schema, engine, domains, a reference server and a TypeScript client | MIT |
 | `plugin/` | The Claude Code and Codex plugin. `.claude-plugin/` and `.codex-plugin/` inside it are each tool's manifest for the same plugin | MIT |
 | `.claude-plugin/`, `.agents/plugins/` | The marketplace catalogs Claude Code and Codex read at this repository's root (`/plugin marketplace add corkcli/cork`); both point at `plugin/` | MIT |
 | `listings/` | Generated from `plugin/` by `scripts/listing_plugin.py`, for the plugin directories, with skills and the MCP server and no hooks: `claude/` for Claude's, `chatgpt/` for ChatGPT's | MIT |
@@ -164,9 +163,11 @@ npx skills add corkcli/cork
 | `brew/` | The Homebrew formula (`brew install corkcli/tap/corkcli`) and `formula.py`, which writes it from a release; the release workflow copies it to the tap | MIT |
 | `python/` | `cork-sdk`, Cork's Python SDK for its REST API (`collide_sdk` keeps old imports working) | MIT |
 | `vscode/` | Cork's VS Code extension | MIT |
-| `scripts/` | The smoke and end-to-end runs through the built programs, and the generators for `listings/` and the protocol export | MIT |
+| `scripts/` | The smoke and end-to-end runs through the built programs, and the generator for `listings/` | MIT |
 
-Each part keeps its own tests: `hooks/tests/` (end to end in Rust, and `python/` driving the built hook against a recorded server), and `free/`, `core/`, `protocol/`, `python/` and `vscode/` each with theirs. `server.json` is Cork's entry in the MCP registry.
+Each part keeps its own tests: `hooks/tests/` (end to end in Rust, and `python/` driving the built hook against a recorded server), and `free/`, `core/`, `python/` and `vscode/` each with theirs. `server.json` is Cork's entry in the MCP registry.
+
+The real-time protocol the hooks and the engine speak is its own repository, [corkcli/cork-protocol](https://github.com/corkcli/cork-protocol) (MIT): its spec, engine, domains, a server and a client, on npm and cargo. Both depend on it by git, at a pinned commit.
 
 The engine's license lets you use, change and share it for anything except offering a competing product or service; each version becomes MIT two years after its release.
 
