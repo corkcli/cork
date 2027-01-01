@@ -173,10 +173,7 @@ mod hubs;
 #[cfg(not(feature = "cloud"))]
 #[path = "free/hubs.rs"]
 mod hubs;
-#[cfg(feature = "cloud")]
-mod channels;
-#[cfg(not(feature = "cloud"))]
-#[path = "free/channels.rs"]
+// every Cork server keeps its channels: this machine's, a room's host, the cloud
 mod channels;
 // the Board as agents read it (the cloud keeps it; the free build has none)
 mod boardview;
@@ -184,6 +181,9 @@ mod boardview;
 #[cfg(feature = "cloud")]
 mod repoicons;
 #[cfg(feature = "cloud")]
+mod uploads;
+#[cfg(not(feature = "cloud"))]
+#[path = "free/uploads.rs"]
 mod uploads;
 #[cfg(feature = "cloud")]
 #[path = "../cloud/crm.rs"]
@@ -1245,9 +1245,10 @@ fn attach_messages(
 
 /// Seat this agent session under its person (its hub number, on first
 /// sight) and hand it the hub messages waiting for it (`hubs.rs`): from
-/// people and agents in other accounts and repos, once per session.
+/// people and agents in other accounts and repos, and from the workspace's
+/// channels (a local server's too), once per session.
 fn hub_messages(app: &App, scope: &str, user_id: &str, uid: &str, session: &str) -> Option<String> {
-    if local::active() || session.is_empty() || uid.is_empty() {
+    if session.is_empty() || uid.is_empty() {
         return None;
     }
     hubs::note_session(&app.store, uid, session, scope, user_id);

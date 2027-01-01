@@ -15,3 +15,9 @@ pub fn allow_sandbox(_workspace: &str) -> bool {
 pub fn allow_embed(_store: &Store, _scope: &str, _texts: usize) -> bool {
     true
 }
+
+/// One person's posts to channels: one machine's person, or a room's few,
+/// are not held back.
+pub fn allow_message(_kind: &str, _uid: &str) -> bool {
+    true
+}

@@ -1168,6 +1168,14 @@ const MEMBER_BUCKET: &str = "room_member";
 /// A room member's uid on the host: `room-` and a hash of their email.
 const MEMBER_UID_PREFIX: &str = "room-";
 
+/// The email a joiner with none (no account, no git email) is known by: its
+/// machine's id, which its Cork keeps, so a rejoin is the same member with
+/// the same channels; a joiner too old to send one gets this join's alone.
+fn stand_in_email(machine_id: &str, member: &str) -> String {
+    let id: String = machine_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(64).collect::<String>().to_lowercase();
+    if id.is_empty() { format!("{member}@room") } else { format!("{id}@machine.room") }
+}
+
 /// Whether `uid` is a room member's (on the host's local server): a person
 /// of their own there, named by their email, not one of the host's agents.
 pub fn is_member_uid(uid: &str) -> bool {
@@ -1201,7 +1209,7 @@ impl RoomStore for StoreKeys {
         let member = hex(&random(6));
         let email = match text("email").to_lowercase() {
             e if e.contains('@') => e,
-            _ => format!("{member}@room"),
+            _ => stand_in_email(&text("machine_id"), &member),
         };
         let uid = format!("{MEMBER_UID_PREFIX}{}", hex(&Sha256::digest(email.as_bytes())[..6]));
         let name = match text("name") {
@@ -1211,6 +1219,8 @@ impl RoomStore for StoreKeys {
         let now = crate::store::now();
         let principal = crate::workspaces::Principal { uid: uid.clone(), email: email.clone(), name: name.clone() };
         crate::workspaces::add_member(&self.store, &self.workspace, &principal, "member", crate::local::LOCAL_UID, now);
+        // a handle, so `@ana` in the host's channels reaches them (kept on rejoin)
+        crate::local::claim_username(&self.store, &uid, &email, &name);
         let token = hex(&random(32));
         let _ = self.store.kv_put(
             crate::auth::TOKEN_BUCKET,
@@ -1551,6 +1561,36 @@ mod tests {
         assert!(b.open(&first).is_err(), "a replay fails: the counter moved on");
         // the other direction's key never opens this one's frames
         assert!(Sealer::new(&key, 2).open(&a.seal(b"x").unwrap()).is_err());
+    }
+
+    /// A joiner with no email is named by its machine's id: joining again
+    /// is the same member of the host's workspace, with its channels; two
+    /// machines are two members; a joiner that sends no id is new each time.
+    #[test]
+    fn a_joiner_with_no_email_keeps_its_uid_across_joins() {
+        let store = Arc::new(crate::store::Store::open(std::path::Path::new(":memory:")).unwrap());
+        let host = crate::workspaces::Principal { uid: crate::local::LOCAL_UID.into(), email: String::new(), name: "you".into() };
+        let workspace = crate::workspaces::create(&store, &host, "This machine", "custom", "").unwrap()["id"].as_str().unwrap().to_string();
+        let keys = StoreKeys { store: Arc::clone(&store), workspace: workspace.clone(), host_label: "the host".into() };
+        let uid_of = |admitted: &Value| {
+            let member = admitted["member"].as_str().unwrap().to_string();
+            store.kv_get(MEMBER_BUCKET, &member).unwrap()["uid"].as_str().unwrap().to_string()
+        };
+        let hello = json!({"email": "", "name": "Ana", "machine": "ana-laptop", "machine_id": "9F3A1C2B7D4E5F60"});
+        let first = uid_of(&keys.admit(&hello, b"s1", "42"));
+        let again = uid_of(&keys.admit(&hello, b"s2", "42"));
+        assert_eq!(first, again, "a rejoin is the same member");
+        let handle = |uid: &str| store.kv_get("profile", uid).unwrap()["username"].as_str().unwrap().to_string();
+        assert_eq!(handle(&first), "ana", "named by the name they joined with, so @ana reaches them");
+        assert!(is_member_uid(&first));
+        assert!(crate::auth::member(&store, &workspace, &first).is_some(), "a member of the host's workspace");
+        let other = uid_of(&keys.admit(&json!({"name": "Bo", "machine_id": "0000aaaa"}), b"s3", "42"));
+        assert_ne!(other, first, "another machine, another member");
+        let old = |n: &str| uid_of(&keys.admit(&json!({"name": n}), b"s4", "42"));
+        assert_ne!(old("Cy"), old("Cy"), "a joiner that sends no id stays new each time, as before");
+        let by_email = uid_of(&keys.admit(&json!({"email": "ana@x.dev", "machine_id": "9F3A1C2B7D4E5F60"}), b"s5", "42"));
+        assert_ne!(by_email, first, "an email, when there is one, names the member");
+        assert_eq!(stand_in_email("../../etc", "ab"), "etc@machine.room");
     }
 
     /// A host's keys in memory, with a member table.

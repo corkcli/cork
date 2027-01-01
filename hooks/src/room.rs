@@ -71,7 +71,8 @@ fn ask(env: &Env, action: &str, body: Value, wait: Duration) -> Result<Value, St
 }
 
 /// Who this machine says it is when it joins: the email its account or git
-/// uses, a name, and the machine.
+/// uses, a name, and the machine, by name and by its id (which names it to
+/// the host when it has no email, the same on every join).
 fn hello(env: &Env) -> Value {
     let account = machine::settings(env).get("account").cloned().unwrap_or(Value::Null);
     let git = |key: &str| {
@@ -83,12 +84,13 @@ fn hello(env: &Env) -> Value {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default()
     };
-    let email = match text(&account, "email") {
-        e if e.contains('@') => e,
-        _ => git("user.email"),
+    // the account's email is kept as its `user`
+    let email = match [text(&account, "email"), text(&account, "user")].into_iter().find(|e| e.contains('@')) {
+        Some(e) => e,
+        None => git("user.email"),
     };
     let host = std::process::Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    json!({"email": email, "name": git("user.name"), "machine": host})
+    json!({"email": email, "name": git("user.name"), "machine": host, "machine_id": machine::machine_id(env)})
 }
 
 /// This machine's Cork sign-in, for the relay: its account's server and

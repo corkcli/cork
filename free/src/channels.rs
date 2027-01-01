@@ -23,6 +23,13 @@
 //!   the channel's "agents hear every message" is on. Like a hub, nothing
 //!   unaddressed comes back to the poster's own agents, and the posting
 //!   session never hears itself.
+//! - **A model's message** is written by a model one person ran on their
+//!   own machine (Corkboard runs it there, on their key or subscription, and
+//!   posts its reply): `from` is that person's, with `model: {provider,
+//!   model, name}` beside it ("Opus · via Kim"), and what the run spent
+//!   (`usage`) is shown to its poster alone. It never wakes its poster's own
+//!   agents, and it reaches other people's only where the channel's "agents
+//!   hear every message" is on: a model's words ping no agent.
 //! - **Files** are uploads (uploads.rs) made for one channel by one person,
 //!   carried by the message that names them; deleting the message deletes
 //!   them. Messages are read within the workspace's history window, as the
@@ -114,6 +121,9 @@ pub const MAX_CHANNELS: usize = 200;
 pub const MAX_CATEGORIES: usize = 50;
 pub const MAX_ROLES: usize = 50;
 pub const MAX_ATTACHMENTS: usize = 10;
+/// A model's provider and id, at most; its shown name, at most.
+pub const MAX_MODEL: usize = 100;
+pub const MAX_MODEL_NAME: usize = 60;
 /// Messages one page holds, unless asked for fewer (or up to `MAX_PAGE`).
 pub const PAGE: usize = 50;
 pub const MAX_PAGE: usize = 100;
@@ -1060,12 +1070,60 @@ pub fn reorder(store: &Store, ws: &str, actor: &str, layout: &Value) -> Result<(
 // --------------------------------------------------------------- messages
 
 /// Who posts: a person on the dashboard (`session` empty) or one of their
-/// agent sessions.
+/// agent sessions; or a model the person ran (`model`, see `model_of`),
+/// with what it spent (`usage`, see `usage_of`).
 pub struct Poster<'a> {
     pub uid: &'a str,
     pub session: &'a str,
     pub agent: &'a str,
     pub via: &'a str,
+    pub model: Option<&'a Value>,
+    pub usage: Option<&'a Value>,
+}
+
+/// The model a message says wrote it, `{provider, model, name}` with its
+/// name defaulting to its id; `None` when it names none.
+pub fn model_of(raw: Option<&Value>) -> Result<Option<Value>, Refusal> {
+    let Some(raw) = raw.filter(|v| !v.is_null()) else { return Ok(None) };
+    if !raw.is_object() {
+        return refuse(400, "model is {provider, model, name}");
+    }
+    let clean = |key: &str| text(raw, key).trim().chars().filter(|c| !c.is_control()).collect::<String>();
+    let (provider, model, name) = (clean("provider"), clean("model"), clean("name"));
+    if provider.is_empty() || model.is_empty() {
+        return refuse(400, "a model's message names its provider and its model");
+    }
+    if provider.chars().count() > MAX_MODEL || model.chars().count() > MAX_MODEL || name.chars().count() > MAX_MODEL_NAME {
+        return refuse(400, format!("a model's provider and id are at most {MAX_MODEL} characters, its name {MAX_MODEL_NAME}"));
+    }
+    let name = if name.is_empty() { model.chars().take(MAX_MODEL_NAME).collect() } else { name };
+    Ok(Some(json!({"provider": provider, "model": model, "name": name})))
+}
+
+/// What a model's run spent, `{input, output, cached, usd}`: counts from 0,
+/// anything else in it dropped; `None` when it says nothing.
+pub fn usage_of(raw: Option<&Value>) -> Option<Value> {
+    let raw = raw.filter(|v| v.is_object())?;
+    let count = |key: &str| raw.get(key).and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))).unwrap_or(0);
+    let usd = raw.get("usd").and_then(Value::as_f64).filter(|f| f.is_finite() && *f >= 0.0).unwrap_or(0.0);
+    Some(json!({"input": count("input"), "output": count("output"), "cached": count("cached"), "usd": usd}))
+}
+
+/// A message's model, when a model wrote it.
+fn model_in(from: &Value) -> Option<&Value> {
+    from.get("model").filter(|m| m.is_object())
+}
+
+/// A message as `viewer` reads it: what a model's run spent is its
+/// poster's alone.
+fn for_viewer(mut message: Value, viewer: &str) -> Value {
+    let poster = message.get("from").map(|f| text(f, "uid")).unwrap_or_default();
+    if poster != viewer {
+        if let Some(map) = message.as_object_mut() {
+            map.remove("usage");
+        }
+    }
+    message
 }
 
 /// Who a message named: `@everyone` (only when the poster may), people,
@@ -1149,16 +1207,24 @@ fn from_of(store: &Store, ws: &str, poster: &Poster) -> Value {
         };
         (json!(crate::hubs::agent_no(store, poster.uid, poster.session)), tool, label, title)
     };
-    json!({
+    let mut from = json!({
         "uid": poster.uid, "username": text(&person, "username"), "name": text(&person, "name"), "avatar": text(&person, "avatar"),
         "session": poster.session, "agent_no": agent_no, "agent": poster.agent, "tool": tool, "tool_label": tool_label,
         "title": title, "via": poster.via,
-    })
+    });
+    if let Some(model) = poster.model {
+        from["model"] = model.clone();
+    }
+    from
 }
 
 /// How a message's sender is written for an agent: `@kim/2`, `@kim`, or by
 /// name when they have no username.
 fn sender_tag(from: &Value) -> String {
+    if let Some(model) = model_in(from) {
+        let person = sender_tag(&json!({"username": text(from, "username"), "name": text(from, "name")}));
+        return format!("{} (via {person})", text(model, "name"));
+    }
     let username = text(from, "username");
     let n = from.get("agent_no").and_then(Value::as_i64);
     match (username.is_empty(), n) {
@@ -1172,6 +1238,10 @@ fn sender_tag(from: &Value) -> String {
 /// How a sender is shown to people: "Kim Lee", or "Kim's Claude Code".
 fn display_name(from: &Value) -> String {
     let name = text(from, "name");
+    if let Some(model) = model_in(from) {
+        let first = name.split_whitespace().next().unwrap_or("someone").to_string();
+        return format!("{} · via {first}", text(model, "name"));
+    }
     if text(from, "session").is_empty() {
         return name;
     }
@@ -1254,6 +1324,7 @@ pub fn post_message(
         json!({
             "id": text(&parent, "id"), "text": text(&parent, "text").chars().take(200).collect::<String>(),
             "from_uid": text(&from, "uid"), "from_name": sender_tag(&from), "from_display": display_name(&from),
+            "from_model": model_in(&from).cloned().unwrap_or(Value::Null),
             "agent_no": from.get("agent_no").cloned().unwrap_or(Value::Null),
             "has_files": !attachment_ids(&parent).is_empty(),
         })
@@ -1272,13 +1343,17 @@ pub fn post_message(
         "attachments": files.iter().map(|(file, record)| crate::uploads::attachment_of(file, record)).collect::<Vec<_>>(),
         "mentions": mentions.to_json(), "edited": null,
     });
+    if let Some(usage) = poster.usage {
+        message["usage"] = usage.clone();
+    }
     let _ = store.kv_put(MESSAGES, &key, &message, stamp);
     let _ = store.kv_put(MESSAGE_IDS, &format!("{chan_id}:{id}"), &json!({"key": key}), stamp);
     {
         let _held = guard();
         if let Some(mut current) = channel_get(store, ws, chan_id) {
             let preview: String = if said.is_empty() { format!("{} file(s)", files.len()) } else { said.chars().take(140).collect() };
-            current["last"] = json!({"ts": stamp, "uid": poster.uid, "session": poster.session, "text": preview, "name": message["from"]["name"]});
+            let name = poster.model.map(|m| m["name"].clone()).unwrap_or_else(|| message["from"]["name"].clone());
+            current["last"] = json!({"ts": stamp, "uid": poster.uid, "session": poster.session, "text": preview, "name": name});
             put_channel(store, ws, &current);
         }
     }
@@ -1310,6 +1385,7 @@ fn deliver(
         from_name: json!(text(&from, "name")), said: &said, labelled: &labelled, sent_ts: num(message, "ts"),
     };
     let hear_all = chan.get("agents_hear_all").and_then(Value::as_bool).unwrap_or(false);
+    let by_model = model_in(&from).is_some();
     let mut reached = 0;
     for member in crate::workspaces::members(store, ws) {
         let uid = text(&member, "uid");
@@ -1323,6 +1399,16 @@ fn deliver(
         // the badge: anyone pinged, but not a person by their own hand
         if (person || !agents.is_empty() || mentions.everyone) && !(own && poster.session.is_empty()) {
             bump_mention(store, &chan_id, &uid);
+        }
+        // a model's message: never to its poster's agents, and to everyone
+        // else's only as the channel's setting has it
+        if by_model {
+            if own || !hear_all {
+                continue;
+            }
+            crate::hubs::hand_over(store, &handed, &uid, "", live);
+            reached += 1;
+            continue;
         }
         if person {
             crate::hubs::hand_over(store, &handed, &uid, "", live);
@@ -1440,7 +1526,7 @@ pub fn page(store: &Store, ws: &str, chan_id: &str, viewer: &str, before: &str, 
                 break 'reads;
             }
             message["cursor"] = json!(cursor_of(&key));
-            shown.push(message);
+            shown.push(for_viewer(message, viewer));
         }
         if exhausted {
             break;
@@ -1473,7 +1559,8 @@ pub fn changes(store: &Store, ws: &str, chan_id: &str, viewer: &str, since: f64)
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     mark_online(store, ws, viewer);
-    Ok(json!({"messages": rows.into_iter().map(|(_, m)| m).collect::<Vec<_>>(), "server_ts": started - CHANGES_SLACK_S}))
+    let messages: Vec<Value> = rows.into_iter().map(|(_, m)| for_viewer(m, viewer)).collect();
+    Ok(json!({"messages": messages, "server_ts": started - CHANGES_SLACK_S}))
 }
 
 /// The member list beside a channel: who can see it, grouped by their
@@ -1727,7 +1814,7 @@ pub fn agent_post(
         .filter(|h| !said.contains(h.as_str()))
         .collect();
     let said = if pings.is_empty() { said.to_string() } else { format!("{} {}", pings.join(" "), said.trim()) };
-    let poster = Poster { uid, session, agent, via: "mcp" };
+    let poster = Poster { uid, session, agent, via: "mcp", model: None, usage: None };
     match post_message(store, &ws, &chan_id, &poster, &said, "", &[], live) {
         Ok(message) => {
             // where it landed, in words an agent can pass on as they are
@@ -1859,8 +1946,8 @@ fn answer(result: Result<Value, Refusal>) -> Answer {
 }
 
 /// The caller, a member of the workspace in the path; `hooks` when they
-/// came with a hooks credential (`cat_…`), which may post as one of
-/// their agent sessions.
+/// came with a hooks credential (`cat_…`, or a local server's own or a
+/// room member's), which may post as one of their agent sessions.
 struct Caller {
     uid: String,
     label: String,
@@ -1868,7 +1955,12 @@ struct Caller {
 }
 
 fn caller(app: &App, headers: &HeaderMap, ws: &str) -> Result<Caller, Answer> {
-    let principal = app.dashboard_auth.principal_of(&app.store, headers, "", now());
+    let stamp = now();
+    // a local server's credential, and a room member's on its host, are
+    // the hooks' kind with no prefix: the dashboard's check passes them by
+    let principal = app.dashboard_auth.principal_of(&app.store, headers, "", stamp).or_else(|| {
+        crate::auth::principal_for_bearer(&app.store, headers.get("authorization").and_then(|v| v.to_str().ok()), stamp)
+    });
     let hooks = principal.as_ref().is_some_and(|p| !p.workspace.is_empty());
     match crate::auth::workspace_auth(&app.store, principal, ws) {
         Ok(auth) if auth.workspace == ws => Ok(Caller { uid: auth.uid, label: auth.user_id, hooks }),
@@ -1998,6 +2090,9 @@ async fn api_messages(
 
 /// `POST …/messages` `{text, reply_to?, attachments?: [upload id]}`; with
 /// a hooks credential also `session` and `agent`, to post as that agent.
+/// `model: {provider, model, name}` posts a model's reply, written for the
+/// caller (never as an agent session), with `usage: {input, output, cached,
+/// usd}` for the caller's eyes.
 async fn api_post(
     State(app): State<Arc<App>>, Path((ws, id)): Path<(String, String)>, headers: HeaderMap, Json(body): Json<Value>,
 ) -> Answer {
@@ -2005,16 +2100,22 @@ async fn api_post(
     if text(&body, "text").trim().chars().count() > MAX_TEXT {
         return answer(refuse(400, format!("a message is at most {MAX_TEXT} characters")));
     }
+    let model = match model_of(body.get("model")) {
+        Ok(model) => model,
+        Err(refused) => return answer(Err(refused)),
+    };
+    let usage = model.as_ref().and_then(|_| usage_of(body.get("usage")));
     if !crate::ratelimit::allow_message("channels", &me.uid) {
         return answer(refuse(429, "a lot of messages at once: wait a few seconds"));
     }
-    let (session, agent) = if me.hooks { (text(&body, "session"), text(&body, "agent")) } else { (String::new(), String::new()) };
+    let (session, agent) =
+        if me.hooks && model.is_none() { (text(&body, "session"), text(&body, "agent")) } else { (String::new(), String::new()) };
     if me.hooks && !session.is_empty() {
         crate::hubs::note_session(&app.store, &me.uid, &session, "", "");
     }
     let via = if me.hooks { "cli" } else { "dashboard" };
     let agent = if agent.is_empty() { via.to_string() } else { agent };
-    let poster = Poster { uid: &me.uid, session: &session, agent: &agent, via };
+    let poster = Poster { uid: &me.uid, session: &session, agent: &agent, via, model: model.as_ref(), usage: usage.as_ref() };
     let live = live_for(&app);
     let files = strings(body.get("attachments"));
     answer(post_message(&app.store, &ws, &id, &poster, &text(&body, "text"), &text(&body, "reply_to"), &files, &live))
@@ -2029,7 +2130,7 @@ async fn api_edit(
         return answer(refuse(400, format!("a message is at most {MAX_TEXT} characters")));
     }
     let session = if me.hooks { text(&body, "session") } else { String::new() };
-    let actor = Poster { uid: &me.uid, session: &session, agent: "", via: "" };
+    let actor = Poster { uid: &me.uid, session: &session, agent: "", via: "", model: None, usage: None };
     answer(edit(&app.store, &ws, &id, &actor, &message_id, &text(&body, "text")))
 }
 
@@ -2182,7 +2283,7 @@ mod tests {
     }
 
     fn person(uid: &str) -> Poster<'_> {
-        Poster { uid, session: "", agent: "dashboard", via: "dashboard" }
+        Poster { uid, session: "", agent: "dashboard", via: "dashboard", model: None, usage: None }
     }
 
     fn say(db: &Store, uid: &str, chan: &str, words: &str) -> Result<Value, Refusal> {
@@ -2340,7 +2441,7 @@ mod tests {
         assert_eq!(edit(&db, WS, &general, &person(&max), &id, "mine now").unwrap_err().0, 403);
         assert_eq!(edit(&db, WS, &general, &person(&kim), &id, "even the owner").unwrap_err().0, 403, "words are their author's");
         // an agent's message is its session's to edit, its person's to delete
-        let agent = Poster { uid: &lee, session: "l1", agent: "claude-code", via: "mcp" };
+        let agent = Poster { uid: &lee, session: "l1", agent: "claude-code", via: "mcp", model: None, usage: None };
         let said = post_message(&db, WS, &general, &agent, "from the agent", "", &[], &none).unwrap();
         let agents = text(&said, "id");
         assert_eq!(edit(&db, WS, &general, &person(&lee), &agents, "x").unwrap_err().0, 403);
@@ -2500,7 +2601,7 @@ mod tests {
         assert_eq!((heard(&lee, "l1").len(), heard(&lee, "l2").len()), (1, 1));
         assert!(heard(&kim, "k1").is_empty(), "not back to the poster's own agents");
         // an agent hands work to its siblings, never to itself
-        let agent = Poster { uid: &lee, session: "l1", agent: "claude-code", via: "mcp" };
+        let agent = Poster { uid: &lee, session: "l1", agent: "claude-code", via: "mcp", model: None, usage: None };
         post_message(&db, WS, &general, &agent, "@lee who takes the tests?", "", &[], &none).unwrap();
         assert!(heard(&lee, "l1").is_empty());
         assert_eq!(heard(&lee, "l2").len(), 1);
@@ -2576,6 +2677,121 @@ mod tests {
         let changed = changes(&db, WS, &general, &kim, since).unwrap();
         assert!(texts(&changed).contains(&"agreed".to_string()));
         assert_eq!(post_message(&db, WS, &general, &person(&lee), "x", "nope", &[], &none).unwrap_err().0, 404);
+    }
+
+    fn by_model<'a>(uid: &'a str, model: &'a Value, usage: Option<&'a Value>) -> Poster<'a> {
+        Poster { uid, session: "", agent: "dashboard", via: "dashboard", model: Some(model), usage }
+    }
+
+    fn opus() -> Value {
+        model_of(Some(&json!({"provider": "anthropic", "model": "claude-opus-5-5", "name": "Opus"}))).unwrap().unwrap()
+    }
+
+    /// A model's reply: written for the person who ran it, named beside
+    /// them, what it spent shown to them alone.
+    #[test]
+    fn a_model_writes_for_its_person_and_only_they_see_what_it_spent() {
+        let (db, [kim, lee, _]) = team("model");
+        let general = channel_id(&db, "general");
+        let asked = say(&db, &kim, &general, "what broke the build?").unwrap();
+        let spent = usage_of(Some(&json!({"input": 1200, "output": 340, "cached": 9800, "usd": 0.0123, "secret": "x"}))).unwrap();
+        let opus = opus();
+        let sent = post_message(&db, WS, &general, &by_model(&kim, &opus, Some(&spent)), "The cache key changed.", &text(&asked, "id"), &[], &none).unwrap();
+        assert_eq!(sent["from"]["uid"], json!(kim));
+        assert_eq!(sent["from"]["name"], json!("KIM"));
+        assert_eq!(sent["from"]["session"], json!(""));
+        assert_eq!(sent["from"]["model"], json!({"provider": "anthropic", "model": "claude-opus-5-5", "name": "Opus"}));
+        assert_eq!(sent["usage"], json!({"input": 1200, "output": 340, "cached": 9800, "usd": 0.0123}), "its poster's answer says what it spent");
+        assert_eq!(sent["reply_to"]["text"], json!("what broke the build?"));
+        assert_eq!(channel_get(&db, WS, &general).unwrap()["last"]["name"], json!("Opus"), "the list names the model");
+        let newest = |uid: &str| page(&db, WS, &general, uid, "", 50).unwrap()["messages"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(newest(&kim)["usage"]["usd"], json!(0.0123), "the poster sees what it spent");
+        assert!(newest(&lee).get("usage").is_none(), "nobody else does");
+        assert_eq!(newest(&lee)["from"]["model"]["name"], json!("Opus"));
+        let changed = changes(&db, WS, &general, &lee, now() - 60.0).unwrap();
+        assert!(changed["messages"].as_array().unwrap().iter().all(|m| m.get("usage").is_none()));
+        assert_eq!(display_name(&sent["from"]), "Opus · via KIM");
+        assert_eq!(sender_tag(&sent["from"]), "Opus (via @kim)");
+        // a reply to it names the model; a person's own message names none
+        let answered = post_message(&db, WS, &general, &person(&lee), "thanks", &text(&sent, "id"), &[], &none).unwrap();
+        assert_eq!(answered["reply_to"]["from_model"]["name"], json!("Opus"));
+        assert_eq!(answered["reply_to"]["from_display"], json!("Opus · via KIM"));
+        assert!(answered["from"].get("model").is_none());
+        assert!(say(&db, &lee, &general, "x").unwrap()["reply_to"].is_null());
+        // its poster may edit it, as any message of theirs
+        assert!(edit(&db, WS, &general, &person(&kim), &text(&sent, "id"), "The cache key changed (fixed).").is_ok());
+        let read = agent_read(&db, WS, &lee, "#general", "", 10).unwrap().to_string();
+        assert!(read.contains("Opus (via @kim)") && !read.contains("0.0123"), "{read}");
+    }
+
+    #[test]
+    fn a_model_is_named_by_its_provider_and_id() {
+        assert_eq!(model_of(None).unwrap(), None);
+        assert_eq!(model_of(Some(&Value::Null)).unwrap(), None);
+        let bare = model_of(Some(&json!({"provider": "openai", "model": " gpt-6-luna "}))).unwrap().unwrap();
+        assert_eq!(bare, json!({"provider": "openai", "model": "gpt-6-luna", "name": "gpt-6-luna"}), "its id stands in for a name");
+        for bad in [
+            json!("opus"),
+            json!({"model": "x"}),
+            json!({"provider": "x", "model": " "}),
+            json!({"provider": "x", "model": "m".repeat(MAX_MODEL + 1)}),
+            json!({"provider": "x", "model": "m", "name": "n".repeat(MAX_MODEL_NAME + 1)}),
+        ] {
+            assert_eq!(model_of(Some(&bad)).unwrap_err().0, 400, "{bad}");
+        }
+        assert_eq!(usage_of(Some(&json!({"input": -5, "output": 2.9, "usd": -1.0}))).unwrap(), json!({"input": 0, "output": 2, "cached": 0, "usd": 0.0}));
+        assert_eq!(usage_of(Some(&json!("lots"))), None);
+        assert_eq!(usage_of(None), None);
+    }
+
+    /// A model's words ping no agent: its poster's own agents never hear
+    /// it, and everyone else's only where the channel says agents hear all.
+    #[test]
+    fn a_models_message_wakes_no_agent_of_its_poster_and_others_only_when_they_hear_all() {
+        let (db, [kim, lee, max]) = team("modelhear");
+        let general = channel_id(&db, "general");
+        let scope = format!("{WS}:r");
+        crate::hubs::note_session(&db, &kim, "k1", &scope, "kim@x.dev");
+        crate::hubs::note_session(&db, &lee, "l1", &scope, "lee@x.dev");
+        let heard = |uid: &str, session: &str| crate::hubs::take_for_session(&db, uid, session).iter().map(|m| text(m, "message")).collect::<Vec<_>>();
+        let opus = opus();
+        let said = |words: &str| post_message(&db, WS, &general, &by_model(&kim, &opus, None), words, "", &[], &none).unwrap();
+        let sent = said("@kim @lee @everyone it's fixed");
+        assert_eq!(sent["delivered_to"], json!(0));
+        assert!(heard(&kim, "k1").is_empty() && heard(&lee, "l1").is_empty(), "a model's words ping no agent");
+        let mentions = |uid: &str| list(&db, WS, uid).unwrap()["channels"][0]["mentions"].clone();
+        assert_eq!((mentions(&lee), mentions(&max), mentions(&kim)), (json!(1), json!(1), json!(0)), "people still see they were named");
+        update_channel(&db, WS, &kim, &general, &json!({"agents_hear_all": true})).unwrap();
+        said("the cache key changed");
+        assert!(heard(&kim, "k1").is_empty(), "never its poster's own agents");
+        let lines = heard(&lee, "l1");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("[#general in Acme · Opus (via @kim)] the cache key changed"), "{}", lines[0]);
+    }
+
+    /// A room's member joins the host's workspace (room.rs admits them so):
+    /// they see the host's channels and write in them, by the name they
+    /// joined with; someone the room never admitted sees nothing.
+    #[test]
+    fn a_room_member_sees_and_writes_in_the_hosts_channels() {
+        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let host = crate::local::LOCAL_UID;
+        let you = crate::workspaces::Principal { uid: host.into(), email: String::new(), name: "you".into() };
+        let ws = text(&crate::workspaces::create(&db, &you, "This machine", "custom", "").unwrap(), "id");
+        let ana = "room-0a1b2c3d4e5f";
+        let joined = crate::workspaces::Principal { uid: ana.into(), email: "ana@x.dev".into(), name: "Ana".into() };
+        crate::workspaces::add_member(&db, &ws, &joined, "member", host, now());
+        let names = |uid: &str| list(&db, &ws, uid).map(|l| l["channels"].as_array().unwrap().iter().map(|c| text(c, "name")).collect::<Vec<_>>());
+        assert_eq!(names(ana).unwrap(), vec!["general"]);
+        let general = channels_of(&db, &ws).into_iter().find(|c| text(c, "name") == "general").map(|c| text(&c, "id")).unwrap();
+        let said = post_message(&db, &ws, &general, &person(ana), "hello from the room", "", &[], &none).unwrap();
+        assert_eq!(said["from"]["name"], json!("Ana"));
+        let made = create_channel(&db, &ws, host, &json!({"name": "standup"})).unwrap();
+        assert_eq!(names(ana).unwrap(), vec!["standup", "general"], "the host's new channel too, in no category above the rest");
+        let read = page(&db, &ws, &general, host, "", 50).unwrap();
+        assert_eq!(read["messages"][0]["text"], json!("hello from the room"));
+        assert!(post_message(&db, &ws, &text(&made, "id"), &person(host), "at ten", "", &[], &none).is_ok());
+        assert_eq!(names("room-ffffffffffff").unwrap_err().0, 403, "not admitted, not a member");
     }
 
     #[test]

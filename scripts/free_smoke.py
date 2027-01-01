@@ -43,6 +43,10 @@ settings = json.loads((home / ".claude" / "settings.json").read_text())["hooks"]
 # where the install put the program: ~/.cork/bin/cork on a new machine
 PROG = home / ".cork" / "bin" / ("cork.exe" if os.name == "nt" else "cork")
 assert PROG.exists(), f"install left no program at {PROG}"
+# the local server the hooks start goes with the run, whatever happens
+if os.name != "nt":
+    import atexit
+    atexit.register(lambda: subprocess.run(["pkill", "-f", f"{PROG} local"]))
 
 def repo(name, origin, files):
     d = home / "code" / name
@@ -299,6 +303,44 @@ assert "systemMessage" not in again[0][1], "once a day"
 
 port = (home / ".cork" / "local" / "port").read_text().strip()
 tok = (home / ".cork" / "local" / "token").read_text().strip()
+
+# channels: the local server keeps them for its one person, a model's reply
+# is written for that person (what it spent shown to them), and their
+# agents hear a message that names them, never a model's
+import urllib.error, urllib.request
+ws = json.loads((home / ".cork" / "local" / "local.json").read_text())["workspace"]
+def call(method, path, body=None):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/workspaces/{ws}{path}", method=method,
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+code, listed = call("GET", "/channels")
+assert code == 200 and [c["name"] for c in listed["channels"]] == ["general"], (code, listed)
+code, made = call("POST", "/channels", {"name": "ops"})
+assert code == 200 and made["name"] == "ops", (code, made)
+ops = made["id"]
+code, asked = call("POST", f"/channels/{ops}/messages", {"text": "why did the build break?"})
+assert code == 200 and asked["from"]["uid"] == "local", (code, asked)
+opus = {"provider": "anthropic", "model": "claude-opus-5-5", "name": "Opus"}
+spent = {"input": 1200, "output": 340, "cached": 9800, "usd": 0.0123}
+code, reply = call("POST", f"/channels/{ops}/messages", {"text": "The cache key changed.", "reply_to": asked["id"], "model": opus, "usage": spent})
+assert code == 200 and reply["from"]["model"] == opus and reply["usage"] == spent, (code, reply)
+code, read = call("GET", f"/channels/{ops}/messages")
+last = read["messages"][-1]
+assert last["from"]["model"]["name"] == "Opus" and last["reply_to"]["id"] == asked["id"] and last["usage"]["usd"] == 0.0123, last
+assert call("POST", f"/channels/{ops}/messages", {"text": "x", "model": {"name": "Opus"}})[0] == 400
+me = asked["from"]["username"]
+call("POST", f"/channels/{ops}/messages", {"text": f"@{me} the model's words wake nobody", "model": opus})
+code, pinged = call("POST", f"/channels/{ops}/messages", {"text": f"@{me} the deploy is frozen"})
+assert code == 200 and pinged["delivered_to"] == 1, (code, pinged)
+heard = ctx(fire("PostToolUse", api, "agent-C", tool="Read", tool_name="Read",
+                 tool_input={"file_path": str(api / "billing.py")}, tool_response={}))
+print("\n[channels] agent-C hears:", heard[:300])
+assert "the deploy is frozen" in heard and "wake nobody" not in heard, heard
 print("\nlocal server port", port, "data", sorted(p.name for p in (home / ".cork" / "local").iterdir()))
 if os.name != "nt":
     subprocess.run(["pkill", "-f", f"{PROG} local"])
