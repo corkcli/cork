@@ -144,6 +144,78 @@ pub fn write_port(port: u16) {
     let _ = std::fs::write(dir().join("port"), format!("{port}\n"));
 }
 
+/// The Cork account this machine is signed in to (`cork login`), by the
+/// email the hooks keep in `machine.json`: empty when it has none.
+fn account_email(data_home: &std::path::Path) -> String {
+    std::fs::read_to_string(data_home.join("machine.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|machine| machine.pointer("/account/user").and_then(Value::as_str).map(str::to_string))
+        .filter(|email| email.contains('@'))
+        .unwrap_or_default()
+}
+
+/// A person's handle on this server, as `@name` in a channel reaches them:
+/// the one they have, kept for good once claimed; else their email's local
+/// part, else their name, as a username is spelled (the cloud's rule:
+/// three to 24 of a-z, 0-9, `_` and `-`), with a number added when another
+/// person here has it. Writes the claim (`usernames`) and the profile.
+pub fn claim_username(store: &Store, uid: &str, email: &str, name: &str) -> String {
+    let profile = store.kv_get("profile", uid).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let owner = |handle: &str| store.kv_get("usernames", handle).and_then(|c| c.get("uid").and_then(Value::as_str).map(str::to_string));
+    let kept = profile.get("username").and_then(Value::as_str).unwrap_or("").to_string();
+    let handle = if username_shaped(&kept) && owner(&kept).is_none_or(|o| o == uid) {
+        kept
+    } else {
+        // a stand-in email (a room member's with none) says nothing of them
+        let local = email.split('@').next().filter(|_| email.contains('@') && !email.ends_with(".room") && !email.ends_with("@room")).unwrap_or("");
+        let base = [slug(local), slug(name)].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| "member".to_string());
+        let mut n = if base.len() < 3 { 1 } else { 0 };
+        loop {
+            let suffix = if n == 0 { String::new() } else { n.to_string() };
+            let cut: String = base.chars().take(24 - suffix.len()).collect();
+            let candidate = format!("{}{suffix}", cut.trim_end_matches(['-', '_']));
+            if candidate.len() >= 3 && owner(&candidate).is_none_or(|o| o == uid) {
+                break candidate;
+            }
+            n = if n == 0 { 2 } else { n + 1 };
+        }
+    };
+    let stamp = now();
+    let _ = store.kv_put("usernames", &handle, &json!({"uid": uid}), stamp);
+    let mut profile = profile;
+    profile["username"] = json!(handle);
+    if !email.is_empty() {
+        profile["email"] = json!(email);
+    }
+    if !name.trim().is_empty() {
+        profile["name"] = json!(name.trim());
+    }
+    let _ = store.kv_put("profile", uid, &profile, stamp);
+    handle
+}
+
+fn username_shaped(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (3..=24).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+}
+
+/// Words as a username is spelled: lower case, a dash for anything else,
+/// no dash at either end.
+fn slug(words: &str) -> String {
+    let mut out = String::new();
+    for c in words.trim().to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').chars().take(24).collect::<String>().trim_end_matches('-').to_string()
+}
+
 fn git_email() -> String {
     std::process::Command::new("git")
         .args(["config", "--global", "user.email"])
@@ -177,9 +249,12 @@ pub fn bootstrap(store: &Store) -> String {
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
     let mut workspace = meta.get("workspace").and_then(Value::as_str).unwrap_or("").to_string();
+    // the one person here: the machine's Cork account when it has one, else
+    // whom it was first (git's email), else "you"
     let email = {
         let known = meta.get("email").and_then(Value::as_str).unwrap_or("").to_string();
-        if !known.is_empty() { known } else { git_email() }
+        let account = account_email(&data_home(&home()));
+        if !account.is_empty() { account } else if !known.is_empty() { known } else { git_email() }
     };
     let label = if email.is_empty() { "you".to_string() } else { email.clone() };
     let principal = crate::workspaces::Principal {
@@ -197,7 +272,8 @@ pub fn bootstrap(store: &Store) -> String {
         }
     }
     let stamp = now();
-    let _ = store.kv_put("profile", LOCAL_UID, &json!({"username": principal.name, "email": email}), stamp);
+    // "you" when there is no email at all
+    claim_username(store, LOCAL_UID, &email, &principal.name);
     // no limits: everything that happens on one machine is free
     let _ = store.kv_put(
         crate::billing::BILLING_BUCKET, &workspace,
@@ -1448,4 +1524,38 @@ pub fn watch_for_update(store: std::sync::Arc<Store>) {
             std::process::exit(0);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn people_here_get_handles_of_their_own_and_keep_them() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        assert_eq!(claim_username(&store, LOCAL_UID, "Kevin.Vera@x.dev", ""), "kevin-vera");
+        assert_eq!(claim_username(&store, "room-a1", "kim@a.dev", "Kim A"), "kim");
+        assert_eq!(claim_username(&store, "room-b2", "kim@b.dev", "Kim B"), "kim2", "taken here: a number");
+        assert_eq!(claim_username(&store, "room-a1", "kim@a.dev", "Kim A"), "kim", "a rejoin keeps it");
+        assert_eq!(claim_username(&store, "room-c3", "9f3a1c2b@machine.room", "Ana María"), "ana-mar-a", "no email: the name");
+        assert_eq!(claim_username(&store, "room-d4", "", ""), "member");
+        assert_eq!(claim_username(&store, "room-e5", "", "Bo"), "bo1", "three characters at least");
+        assert_eq!(claim_username(&store, "room-f6", &format!("{}@x.dev", "x".repeat(40)), ""), "x".repeat(24));
+        assert_eq!(crate::hubs::uid_for_username(&store, "kim2").as_deref(), Some("room-b2"), "@kim2 reaches them");
+        assert_eq!(store.kv_get("profile", "room-c3").unwrap()["name"], json!("Ana María"));
+        // the machine's person keeps their handle when their email changes
+        assert_eq!(claim_username(&store, LOCAL_UID, "kv@y.dev", ""), "kevin-vera");
+    }
+
+    #[test]
+    fn the_local_person_is_the_machines_account_when_it_has_one() {
+        let home = std::env::temp_dir().join(format!("cork-account-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&home);
+        assert_eq!(account_email(&home), "", "no machine file: no account");
+        std::fs::write(home.join("machine.json"), r#"{"account": {"user": "kim@x.dev", "workspace": "w1"}}"#).unwrap();
+        assert_eq!(account_email(&home), "kim@x.dev");
+        std::fs::write(home.join("machine.json"), r#"{"account": {"user": "not-an-email"}, "mode": "local"}"#).unwrap();
+        assert_eq!(account_email(&home), "");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

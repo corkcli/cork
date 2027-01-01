@@ -1523,7 +1523,7 @@ impl CorkMcp {
     /// hooks, whose MCP replies are the only way a message reaches it. An
     /// agent with hooks gets them from its hooks, under its own session.
     fn attach_hub_messages(&self, caller: &crate::Caller, session: &str, agent: &str, tool: &str, value: &mut Value) {
-        if crate::local::active() || caller.uid.is_empty() || !value.is_object() {
+        if caller.uid.is_empty() || !value.is_object() {
             return;
         }
         let store = &self.app.store;
